@@ -2,7 +2,6 @@
 
 use std::num::NonZeroUsize;
 
-use winit::event::KeyEvent;
 use winit::event::MouseScrollDelta;
 use winit::keyboard::KeyCode;
 use winit::keyboard::ModifiersState;
@@ -13,36 +12,20 @@ use crate::app::layout::ReadingMode;
 use crate::book::catalog::Direction;
 
 #[derive(Default)]
-pub enum CommandMode {
-    #[default]
-    Browse,
-    Jump(String),
-}
-
-impl CommandMode {
-    #[must_use]
-    pub fn jump_digits(&self) -> Option<&str> {
-        match self {
-            Self::Browse => None,
-            Self::Jump(digits) => Some(digits.as_str()),
-        }
-    }
-}
-
-#[derive(Default)]
 pub struct PointerState {
     pub position: Option<(f64, f64)>,
     pub dragging: bool,
 }
 
+#[must_use]
 pub fn parse_page_number(
     digits: &str,
-    page_count: usize,
+    page_count: NonZeroUsize,
 ) -> Option<NonZeroUsize> {
     digits
         .parse::<NonZeroUsize>()
         .ok()
-        .filter(|page| page.get() <= page_count)
+        .filter(|&page| page <= page_count)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +151,17 @@ impl Action {
     }
 }
 
+#[must_use]
+pub fn max_jump_digits(page_count: NonZeroUsize) -> usize {
+    const MIN_JUMP_DIGITS: usize = 3;
+
+    usize::try_from(page_count.ilog10())
+        .unwrap_or(0)
+        .saturating_add(2)
+        .max(MIN_JUMP_DIGITS)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JumpOutcome {
     Ignored,
     Edited,
@@ -175,36 +169,41 @@ pub enum JumpOutcome {
     Committed(NonZeroUsize),
 }
 
-pub fn handle_jump_key(
+pub fn step_jump(
     digits: &mut String,
-    key: &KeyEvent,
+    text: Option<&str>,
+    physical_key: PhysicalKey,
+    is_repeat: bool,
     modifiers: ModifiersState,
-    page_count: usize,
+    page_count: NonZeroUsize,
 ) -> JumpOutcome {
     if has_desktop_modifier(modifiers) {
         return JumpOutcome::Ignored;
     }
 
     // Digits and Backspace repeat at the compositor's rate.
-    let digit = key.text.as_deref().and_then(|text| {
-        let [byte] = text.as_bytes() else {
+    let digit = text.and_then(|value| {
+        let [byte] = value.as_bytes() else {
             return None;
         };
         byte.is_ascii_digit().then(|| char::from(*byte))
     });
     if let Some(digit) = digit {
+        if digits.len() >= max_jump_digits(page_count) {
+            return JumpOutcome::Ignored;
+        }
         digits.push(digit);
         return JumpOutcome::Edited;
     }
 
-    let PhysicalKey::Code(key_code) = key.physical_key else {
+    let PhysicalKey::Code(key_code) = physical_key else {
         return JumpOutcome::Ignored;
     };
     if key_code == KeyCode::Backspace {
         digits.pop();
         return JumpOutcome::Edited;
     }
-    if key.repeat {
+    if is_repeat {
         return JumpOutcome::Ignored;
     }
     if matches!(key_code, KeyCode::Enter | KeyCode::NumpadEnter) {
@@ -242,6 +241,10 @@ pub fn wheel_zoom_factor(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "a panic in test code is inconsequential"
+)]
 mod tests {
     use super::*;
 
@@ -280,8 +283,11 @@ mod tests {
                 "{key_code:?} {modifiers:?}"
             );
         }
-        assert!(super::parse_page_number("12", 20).is_some());
-        assert!(super::parse_page_number("21", 20).is_none());
+        let pages = |count: usize| {
+            NonZeroUsize::new(count).expect("non-zero test page count")
+        };
+        assert!(super::parse_page_number("12", pages(20)).is_some());
+        assert!(super::parse_page_number("21", pages(20)).is_none());
         assert!(super::is_jump_trigger(
             Some(":"),
             false,
@@ -297,5 +303,98 @@ mod tests {
             false,
             ModifiersState::CONTROL
         ));
+        assert_eq!(super::max_jump_digits(pages(1)), 3);
+        assert_eq!(super::max_jump_digits(pages(6)), 3);
+        assert_eq!(super::max_jump_digits(pages(99)), 3);
+        assert_eq!(super::max_jump_digits(pages(100)), 4);
+        assert_eq!(super::max_jump_digits(pages(176)), 4);
+        assert_eq!(super::max_jump_digits(pages(999)), 4);
+        assert_eq!(super::max_jump_digits(pages(1000)), 5);
+        assert_eq!(super::max_jump_digits(pages(1200)), 5);
+    }
+
+    #[test]
+    fn jump_digits_respect_cap_and_editing() {
+        let mut digits = String::new();
+        let page_count =
+            NonZeroUsize::new(176).expect("non-zero test page count");
+        for (text, code) in [
+            ("1", KeyCode::Digit1),
+            ("2", KeyCode::Digit2),
+            ("3", KeyCode::Digit3),
+            ("4", KeyCode::Digit4),
+        ] {
+            assert_eq!(
+                super::step_jump(
+                    &mut digits,
+                    Some(text),
+                    PhysicalKey::Code(code),
+                    false,
+                    ModifiersState::empty(),
+                    page_count,
+                ),
+                JumpOutcome::Edited
+            );
+        }
+        assert_eq!(digits, "1234");
+        assert_eq!(
+            super::step_jump(
+                &mut digits,
+                Some("5"),
+                PhysicalKey::Code(KeyCode::Digit5),
+                false,
+                ModifiersState::empty(),
+                page_count,
+            ),
+            JumpOutcome::Ignored
+        );
+        assert_eq!(digits, "1234");
+        assert_eq!(
+            super::step_jump(
+                &mut digits,
+                None,
+                PhysicalKey::Code(KeyCode::Enter),
+                false,
+                ModifiersState::empty(),
+                page_count,
+            ),
+            JumpOutcome::Ignored
+        );
+        assert_eq!(
+            super::step_jump(
+                &mut digits,
+                None,
+                PhysicalKey::Code(KeyCode::Backspace),
+                true,
+                ModifiersState::empty(),
+                page_count,
+            ),
+            JumpOutcome::Edited
+        );
+        assert_eq!(digits, "123");
+        assert_eq!(
+            super::step_jump(
+                &mut digits,
+                None,
+                PhysicalKey::Code(KeyCode::Enter),
+                false,
+                ModifiersState::empty(),
+                page_count,
+            ),
+            JumpOutcome::Committed(
+                NonZeroUsize::new(123).expect("non-zero page")
+            )
+        );
+        assert_eq!(
+            super::step_jump(
+                &mut digits,
+                None,
+                PhysicalKey::Code(KeyCode::Escape),
+                false,
+                ModifiersState::empty(),
+                page_count,
+            ),
+            JumpOutcome::Canceled
+        );
     }
 }

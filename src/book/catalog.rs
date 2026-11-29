@@ -1,5 +1,5 @@
-//! Book catalog: archive detection, page naming, sibling books, and the
-//! natural order shared by listings and sibling walks.
+//! Book catalog: archive detection, sibling books, and the natural order
+//! shared by listings and sibling walks.
 
 use std::cmp::Ordering;
 use std::fs;
@@ -43,6 +43,14 @@ impl PageNames {
     pub fn count(&self) -> NonZeroUsize {
         self.count
     }
+
+    #[must_use]
+    pub fn page(&self, index: usize) -> &str {
+        self.names
+            .get(index)
+            .or_else(|| self.names.first())
+            .map_or("", String::as_str)
+    }
 }
 
 impl Deref for PageNames {
@@ -57,12 +65,6 @@ impl<const N: usize> PartialEq<[&str; N]> for PageNames {
     fn eq(&self, other: &[&str; N]) -> bool {
         self.names == other
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PageName {
-    pub parent_dir: Option<String>,
-    pub file: String,
 }
 
 pub enum ArchiveKind {
@@ -196,52 +198,6 @@ pub fn landing(entries: &[String], name: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// The status line's name segment: the basename plus its immediate parent
-/// directory. Archives carry the inner path; directories use the source
-/// directory's own name.
-#[expect(
-    clippy::indexing_slicing,
-    reason = "the list is non-empty and callers stay below its length; the debug assert restates it"
-)]
-pub fn page_name(
-    names: &[String],
-    is_archive: bool,
-    directory_name: Option<&str>,
-    page: usize,
-) -> PageName {
-    debug_assert!(page < names.len(), "caller clamps the page index");
-    let entry = &names[page];
-    let file =
-        entry.rsplit(['/', '\\']).next().unwrap_or(entry).to_owned();
-    let parent_dir = if is_archive {
-        entry.rsplit_once(['/', '\\']).map(|(path, _)| {
-            path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned()
-        })
-    } else {
-        directory_name.map(str::to_owned)
-    };
-    PageName { parent_dir, file }
-}
-
-/// Status-line display name for a book before its listing arrives.
-pub fn opening_name(path: &Path, land_on: Option<&str>) -> PageName {
-    let book_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned());
-    if let Some(file) = land_on {
-        return PageName {
-            parent_dir: book_name,
-            file: file.to_owned(),
-        };
-    }
-    let parent_dir = path
-        .parent()
-        .and_then(Path::file_name)
-        .map(|name| name.to_string_lossy().into_owned());
-    let file = book_name.unwrap_or_else(|| path.display().to_string());
-    PageName { parent_dir, file }
-}
-
 /// Natural order over UTF-8 names: ASCII digit runs compare numerically
 /// (fewer leading zeros first); remaining text compares by code point.
 /// Only identical names compare equal.
@@ -324,40 +280,15 @@ mod tests {
     use crate::testkit;
 
     #[test]
-    fn page_name_resolves_archive_and_directory_entries() {
-        let names = vec![
+    fn page_names_clamps_out_of_bounds_lookup() {
+        let names = PageNames::new(vec![
             "p1.png".to_owned(),
             "b/010.png".to_owned(),
-            "b/deep/005.png".to_owned(),
-        ];
-        assert_eq!(
-            page_name(&names, true, None, 0),
-            PageName {
-                parent_dir: None,
-                file: "p1.png".into(),
-            }
-        );
-        assert_eq!(
-            page_name(&names, true, None, 1),
-            PageName {
-                parent_dir: Some("b".into()),
-                file: "010.png".into(),
-            }
-        );
-        assert_eq!(
-            page_name(&names, true, None, 2),
-            PageName {
-                parent_dir: Some("deep".into()),
-                file: "005.png".into(),
-            }
-        );
-        assert_eq!(
-            page_name(&names, false, Some("vol"), 0),
-            PageName {
-                parent_dir: Some("vol".into()),
-                file: "p1.png".into(),
-            }
-        );
+        ])
+        .expect("non-empty list");
+        assert_eq!(names.page(0), "p1.png");
+        assert_eq!(names.page(1), "b/010.png");
+        assert_eq!(names.page(99), "p1.png");
     }
 
     #[test]

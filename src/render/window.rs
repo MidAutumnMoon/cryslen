@@ -6,9 +6,8 @@ use std::sync::Arc;
 
 use egui::Color32;
 use egui::Context as EguiContext;
-use egui::Rect;
+use egui::FontProvider;
 use egui::TexturesDelta;
-use egui::Ui;
 use egui::epaint::ClippedShape;
 use egui_glow::Painter;
 #[cfg(debug_assertions)]
@@ -50,11 +49,28 @@ const TRANSLUCENT_BACKGROUND_COLOR: Color32 =
         TRANSLUCENT_BACKGROUND_ALPHA,
     );
 
+const DEFAULT_FONT_WEIGHT: f32 = 450.0;
+
+fn create_font_provider() -> Arc<dyn FontProvider> {
+    use egui::FallbackRequest;
+    use egui::FontInsert;
+    use egui::epaint::text::VariationCoords;
+    use egui_system_font_provider::SystemFontProvider;
+
+    let system_fonts = SystemFontProvider::new();
+    Arc::new(move |request: &FallbackRequest<'_>| -> Option<FontInsert> {
+        let mut insert = system_fonts.font_for(request)?;
+        // Variable CJK fonts such as Noto Sans CJK VF default to weight 100 (Thin).
+        insert.data.tweak.coords =
+            VariationCoords::new([(b"wght", DEFAULT_FONT_WEIGHT)]);
+        Some(insert)
+    })
+}
+
 struct EguiFrame {
     shapes: Vec<ClippedShape>,
     textures_delta: TexturesDelta,
     pixels_per_point: f32,
-    repaint_requested: bool,
 }
 
 struct Egui {
@@ -63,29 +79,22 @@ struct Egui {
 }
 
 impl Egui {
-    fn new(
-        gl: Arc<GlowContext>,
-        panel_fill: Option<Color32>,
-    ) -> eros::Result<Self> {
-        use egui_system_font_provider::SystemFontProvider;
-
+    fn new(gl: Arc<GlowContext>) -> eros::Result<Self> {
         let painter = Painter::new(gl, "", None, true)?;
         let context = EguiContext::default();
-        // System fonts cover filename characters the built-in fonts cannot
-        // render.
-        context.add_font_provider(Arc::new(SystemFontProvider::new()));
-        apply_dark_theme(&context, panel_fill);
+        context.add_font_provider(create_font_provider());
         Ok(Self { context, painter })
     }
 
-    fn layout<UiOutput>(
+    fn layout(
         &self,
         size: PhysicalSize<u32>,
         scale_factor: f64,
-        mut run_ui: impl FnMut(&mut Ui) -> UiOutput,
-    ) -> (EguiFrame, UiOutput) {
+        mut paint_ui: impl FnMut(&EguiContext),
+    ) -> EguiFrame {
         use egui::Pos2;
         use egui::RawInput;
+        use egui::Rect;
         use egui::ViewportId;
         use egui::ViewportIdMap;
         use egui::ViewportInfo;
@@ -119,28 +128,14 @@ impl Egui {
             max_texture_side: Some(self.painter.max_texture_side()),
             ..Default::default()
         };
-        let mut ui_output: Option<UiOutput> = None;
         let output = self.context.run_ui(input, |ui| {
-            ui_output = Some(run_ui(ui));
+            paint_ui(ui.ctx());
         });
-        let repaint_requested = output
-            .viewport_output
-            .get(&ViewportId::ROOT)
-            .is_some_and(|viewport| viewport.repaint_delay.is_zero());
-        #[expect(
-            clippy::expect_used,
-            reason = "egui::Context::run_ui always invokes its ui closure once"
-        )]
-        let ui_output = ui_output.expect("egui ran the ui closure");
-        (
-            EguiFrame {
-                shapes: output.shapes,
-                textures_delta: output.textures_delta,
-                pixels_per_point: output.pixels_per_point,
-                repaint_requested,
-            },
-            ui_output,
-        )
+        EguiFrame {
+            shapes: output.shapes,
+            textures_delta: output.textures_delta,
+            pixels_per_point: output.pixels_per_point,
+        }
     }
 
     fn clear(&self, size: PhysicalSize<u32>, color: [f32; 4]) {
@@ -342,9 +337,7 @@ impl Window {
             event_loop,
             pages.max_texture_edge(),
         );
-        let panel_fill =
-            translucent.then_some(TRANSLUCENT_BACKGROUND_COLOR);
-        let egui = Egui::new(Arc::clone(&gl), panel_fill)?;
+        let egui = Egui::new(Arc::clone(&gl))?;
         Ok(Self {
             egui,
             pages,
@@ -388,45 +381,27 @@ impl Window {
         Some(size)
     }
 
-    /// Lay out UI, clear, draw page quads, paint UI, and swap buffers.
-    /// Returns `Ok(true)` when egui requested an immediate repaint.
-    pub fn present<State, UiOutput>(
+    pub fn present(
         &mut self,
-        state: &mut State,
-        mut build_ui: impl FnMut(
-            &mut Ui,
-            &PageRenderer,
-            &mut State,
-        ) -> UiOutput,
-        build_quads: impl FnOnce(
-            PhysicalSize<u32>,
-            f64,
-            UiOutput,
-            &mut State,
-        ) -> ((u32, u32), Vec<DrawQuad>),
-    ) -> eros::Result<bool> {
+        clip_size: (u32, u32),
+        quads: &[DrawQuad],
+        paint_ui: impl FnMut(&EguiContext),
+    ) -> eros::Result<()> {
         use glutin::prelude::GlSurface as _;
 
         let Some(size) = self.sync_surface_size() else {
-            return Ok(false);
+            return Ok(());
         };
         let scale_factor = self.winit.scale_factor();
-        let (frame, ui_output) =
-            self.egui.layout(size, scale_factor, |ui| {
-                build_ui(ui, &self.pages, state)
-            });
-        let repaint_requested = frame.repaint_requested;
-        let (clip_size, quads) =
-            build_quads(size, scale_factor, ui_output, state);
+        let frame = self.egui.layout(size, scale_factor, paint_ui);
         self.egui.clear(size, clear_color(self.translucent));
         if !quads.is_empty() {
-            self.pages
-                .draw((size.width, size.height), clip_size, &quads);
+            self.pages.draw((size.width, size.height), clip_size, quads);
         }
         self.egui.paint(size, frame);
         self.winit.pre_present_notify();
         self.surface.swap_buffers(&self.context)?;
-        Ok(repaint_requested)
+        Ok(())
     }
 
     /// Resize the surface when the window size changed since the last
@@ -491,45 +466,4 @@ fn clear_color(translucent: bool) -> [f32; 4] {
         OPAQUE_BACKGROUND_COLOR
     };
     color.to_normalized_gamma_f32()
-}
-
-/// A light desktop theme would otherwise pick dark status text over the
-/// dark window.
-fn apply_dark_theme(context: &EguiContext, panel_fill: Option<Color32>) {
-    use egui::Theme;
-
-    context.set_theme(Theme::Dark);
-    if let Some(fill) = panel_fill {
-        context.global_style_mut(|style| {
-            style.visuals.panel_fill = fill;
-        });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn egui_stays_dark_when_the_desktop_is_light() {
-        use egui::RawInput;
-        use egui::Theme;
-
-        let context = EguiContext::default();
-        apply_dark_theme(&context, Some(TRANSLUCENT_BACKGROUND_COLOR));
-        context
-            .run_ui(
-                RawInput {
-                    system_theme: Some(Theme::Light),
-                    ..Default::default()
-                },
-                |_| {},
-            )
-            .drop_without_applying_deltas();
-        assert_eq!(context.theme(), Theme::Dark);
-        assert_eq!(
-            context.global_style().visuals.panel_fill,
-            TRANSLUCENT_BACKGROUND_COLOR
-        );
-    }
 }

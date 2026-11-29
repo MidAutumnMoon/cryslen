@@ -45,24 +45,6 @@ impl ReadingMode {
             Self::Comic => KeyCode::KeyC,
         }
     }
-
-    #[must_use]
-    pub const fn shortcut(self) -> &'static str {
-        match self {
-            Self::Normal => "n",
-            Self::Manga => "m",
-            Self::Comic => "c",
-        }
-    }
-
-    #[must_use]
-    pub const fn description(self) -> &'static str {
-        match self {
-            Self::Normal => "left to right, single page",
-            Self::Manga => "right to left, double page",
-            Self::Comic => "left to right, double page",
-        }
-    }
 }
 
 /// One screen's pages, 0-based: the cover alone, then pairs (`1+2`,
@@ -78,6 +60,14 @@ impl Spread {
         Self {
             first,
             second: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn last(self) -> usize {
+        match self.second {
+            Some(second) => second,
+            None => self.first,
         }
     }
 
@@ -271,6 +261,16 @@ impl FitMode {
             Self::Width => KeyCode::KeyW,
             Self::Height => KeyCode::KeyH,
             Self::Actual => KeyCode::Digit1,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Page => "Fit",
+            Self::Width => "Width",
+            Self::Height => "Height",
+            Self::Actual => "1:1",
         }
     }
 }
@@ -488,6 +488,15 @@ impl Fit {
     #[must_use]
     pub const fn mode(&self) -> FitMode {
         self.mode
+    }
+
+    #[must_use]
+    pub const fn active_mode(&self) -> Option<FitMode> {
+        if self.is_user_pinned {
+            None
+        } else {
+            Some(self.mode)
+        }
     }
 
     pub fn resolve(
@@ -934,10 +943,12 @@ mod tests {
             scale: 2.5,
             offset: (125.0, 0.0),
         };
+        assert_eq!(fit.active_mode(), Some(FitMode::Page));
         assert_eq!(fit.resolve(spread_size, viewport), fitted);
         assert_eq!(fit.resolve(spread_size, viewport), fitted);
 
         fit.zoom(2.0, (10.0, 10.0), spread_size, viewport);
+        assert_eq!(fit.active_mode(), None);
         let zoomed_scale = fit.placement.scale;
         assert!(zoomed_scale > fitted.scale);
         fit.resolve((120.0, 200.0), viewport);
@@ -949,6 +960,7 @@ mod tests {
         zoomed_view.zoom(4.0, (250.0, 250.0), wide_spread, viewport);
         let before = zoomed_view.placement;
         zoomed_view.pan((-100.0, 0.0), wide_spread, viewport);
+        assert_eq!(zoomed_view.active_mode(), None);
         assert_eq!(zoomed_view.placement.scale, before.scale);
         assert!(zoomed_view.placement.offset.0 < before.offset.0);
         assert!(wide_fitted.scale < before.scale);
@@ -957,6 +969,7 @@ mod tests {
         select_view.resolve(spread_size, viewport);
         select_view.zoom(2.0, (10.0, 10.0), spread_size, viewport);
         select_view.select(FitMode::Width);
+        assert_eq!(select_view.active_mode(), Some(FitMode::Width));
         assert_eq!(
             select_view.resolve((250.0, 200.0), viewport),
             Placement {
@@ -970,6 +983,7 @@ mod tests {
         turn_view.zoom(2.0, (0.0, 0.0), spread_size, viewport);
         let pinned_placement = turn_view.placement;
         turn_view.begin_turn();
+        assert_eq!(turn_view.active_mode(), Some(FitMode::Page));
         assert_eq!(
             turn_view.resolve(spread_size, viewport),
             pinned_placement
@@ -982,6 +996,7 @@ mod tests {
         assert_eq!(turn_view.placement.scale, pinned_scale);
 
         turn_view.refit();
+        assert_eq!(turn_view.active_mode(), Some(FitMode::Page));
         assert_eq!(
             turn_view.resolve((200.0, 400.0), viewport),
             Placement {

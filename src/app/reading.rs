@@ -7,8 +7,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
 
-use crate::app::chrome::ReadingStatus;
-use crate::app::chrome::StatusLine;
 use crate::app::layout;
 use crate::app::layout::Fit;
 use crate::app::layout::FitMode;
@@ -17,18 +15,17 @@ use crate::app::layout::Spread;
 use crate::app::layout::Viewport;
 use crate::book::catalog;
 use crate::book::catalog::Direction;
-use crate::book::catalog::PageName;
 use crate::book::catalog::PageNames;
 use crate::book::loader::Request;
 use crate::book::loader::WorkPlan;
 use crate::image::pixels::ImageLimits;
-use crate::image::pixels::PageInfo;
 use crate::image::pixels::TargetRole;
 use crate::image::resample;
 use crate::render::cache::EvictionPriority;
 use crate::render::cache::Role;
 use crate::render::cache::Slot;
 use crate::render::cache::SlotTable;
+use crate::render::textures::DrawQuad;
 
 const VRAM_FIT_BUDGET_BYTES: usize = 384 * 1024 * 1024;
 const VRAM_THUMB_BUDGET_BYTES: usize = 64 * 1024 * 1024;
@@ -98,7 +95,7 @@ impl TargetView {
 pub struct Reading {
     path: PathBuf,
     is_archive: bool,
-    directory_name: Option<String>,
+    book_name: Option<String>,
     page_names: PageNames,
     mode: ReadingMode,
     target: TargetView,
@@ -120,12 +117,9 @@ impl Reading {
         fit_mode: FitMode,
         has_thumbs: bool,
     ) -> (Self, WorkPlan) {
-        let directory_name = (!is_archive)
-            .then(|| {
-                path.file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-            })
-            .flatten();
+        let book_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
         let target_page =
             land_on.map_or(0, |name| catalog::landing(&page_names, name));
         let work = initial_work_plan(
@@ -136,7 +130,7 @@ impl Reading {
         let reading = Self {
             path,
             is_archive,
-            directory_name,
+            book_name,
             page_names,
             mode,
             target: TargetView::new(target_page, fit_mode),
@@ -163,8 +157,43 @@ impl Reading {
         self.target.fit.mode()
     }
 
-    pub const fn fit_mut(&mut self) -> &mut Fit {
-        &mut self.target.fit
+    #[must_use]
+    pub const fn active_fit(&self) -> Option<FitMode> {
+        self.target.fit.active_mode()
+    }
+
+    #[must_use]
+    pub fn book_name(&self) -> Option<&str> {
+        self.book_name.as_deref()
+    }
+
+    #[must_use]
+    pub fn page_entry(&self, page: usize) -> &str {
+        self.page_names.page(page)
+    }
+
+    #[must_use]
+    pub fn on_screen_fault(&self) -> Option<(usize, &str)> {
+        self.on_screen().pages().find_map(|page| {
+            self.faults.get(&page).map(|fault| (page, fault.as_str()))
+        })
+    }
+
+    pub fn resolve_frame<Item>(
+        &mut self,
+        viewport: Viewport,
+        cache: &SlotTable<Item>,
+    ) -> (f64, Vec<DrawQuad>)
+    where
+        Item: Slot,
+    {
+        let spread_layout = layout::layout(self.seat_dims(cache));
+        let placement =
+            self.target.fit.resolve(spread_layout.total(), viewport);
+        let quads = self.shown.map_or_else(Vec::new, |spread| {
+            spread_layout.draw_quads(spread.seats(self.mode), &placement)
+        });
+        (placement.scale, quads)
     }
 
     pub fn zoom<Item>(
@@ -249,8 +278,7 @@ impl Reading {
         self.shown != Some(self.target_spread())
     }
 
-    #[must_use]
-    pub fn is_faulted(&self, page: usize) -> bool {
+    fn is_faulted(&self, page: usize) -> bool {
         self.faults.contains_key(&page)
     }
 
@@ -261,21 +289,6 @@ impl Reading {
     #[must_use]
     pub fn sibling(&self, direction: Direction) -> Option<PathBuf> {
         catalog::sibling(&self.path, self.is_archive, direction)
-    }
-
-    fn page_file_name(&self, page: usize) -> Option<&str> {
-        self.page_names.get(page).map(String::as_str)
-    }
-
-    fn page_name(&self, page: usize) -> PageName {
-        let clamped_page =
-            page.min(self.page_names.count().get().saturating_sub(1));
-        catalog::page_name(
-            &self.page_names,
-            self.is_archive,
-            self.directory_name.as_deref(),
-            clamped_page,
-        )
     }
 
     pub fn turn(
@@ -501,8 +514,7 @@ impl Reading {
         );
     }
 
-    #[must_use]
-    pub fn seat_dims<Item>(
+    fn seat_dims<Item>(
         &self,
         cache: &SlotTable<Item>,
     ) -> [Option<(u32, u32)>; 2]
@@ -513,68 +525,6 @@ impl Reading {
             let page = seat?;
             cache.page_info(page).map(|info| info.dims)
         })
-    }
-
-    #[must_use]
-    pub fn status_line<'fault, Item>(
-        &'fault self,
-        zoom_scale: f64,
-        cache: &SlotTable<Item>,
-    ) -> StatusLine<'fault>
-    where
-        Item: Slot,
-    {
-        use crate::image::decode::codec;
-
-        let on_screen = self.on_screen();
-        let mut failure: Option<(usize, &'fault str)> = None;
-        let mut status_page: Option<(usize, PageInfo)> = None;
-        for page in on_screen.pages() {
-            if failure.is_some() {
-                continue;
-            }
-            if let Some(fault) = self.faults.get(&page) {
-                failure = Some((page, fault.as_str()));
-                continue;
-            }
-            if cache.has_any(page)
-                && let Some(info) = cache.page_info(page)
-            {
-                status_page.get_or_insert((page, info));
-            }
-        }
-        let (named_page, fault) = match failure {
-            Some((page, fault)) => (page, Some(fault)),
-            None => (
-                status_page.map_or(on_screen.first, |(page, _)| page),
-                None,
-            ),
-        };
-        let (page_dims, actual_format) = match status_page {
-            Some((page, info)) => {
-                let claimed_format = self
-                    .page_file_name(page)
-                    .and_then(codec::format_from_name);
-                let actual_format = (claimed_format != Some(info.format))
-                    .then_some(info.format);
-                (Some(info.dims), actual_format)
-            }
-            None => (None, None),
-        };
-        StatusLine {
-            reading: Some(ReadingStatus {
-                page_count: self.page_count().get(),
-                spread: on_screen,
-                page_dims,
-                actual_format,
-                zoom_scale,
-            }),
-            mode: self.mode,
-            show_mode_toast: false,
-            name: self.page_name(named_page),
-            show_loading: failure.is_none() && self.is_waiting(),
-            fault,
-        }
     }
 
     fn resolve_shown<Item>(
@@ -978,6 +928,7 @@ fn full_wanted(
 mod tests {
     use super::*;
     use crate::image::pixels::Format;
+    use crate::image::pixels::PageInfo;
     use crate::testkit;
 
     #[derive(Clone, Copy)]
@@ -1208,7 +1159,7 @@ mod tests {
     }
 
     #[test]
-    fn book_status_blames_page_and_reports_slow_turn_waiting() {
+    fn reading_reports_names_faults_and_resolved_quads() {
         let (mut reading, _) =
             reading_with_pages(10, Some("001.png"), ReadingMode::Manga);
         let spread = Spread {
@@ -1217,36 +1168,27 @@ mod tests {
         };
         reading.shown = Some(spread);
 
-        let cache = SlotTable::<TestSlot>::default();
-        let waiting = reading.status_line(1.0, &cache);
-        assert_eq!(waiting.name.file, "001.png");
-        assert_eq!(waiting.fault, None);
-        assert!(!waiting.show_loading);
+        assert_eq!(reading.book_name(), Some("book"));
+        assert_eq!(reading.page_entry(1), "001.png");
+        assert_eq!(reading.on_screen_fault(), None);
+        assert!(!reading.is_waiting());
 
-        let mut loaded_cache = SlotTable::default();
-        loaded_cache.insert(
-            1,
-            Role::Fit,
-            slot((800, 600), Format::Png, false),
+        let mut cache = SlotTable::default();
+        cache.insert(1, Role::Fit, slot((800, 600), Format::Png, false));
+        cache.insert(2, Role::Fit, slot((800, 600), Format::Png, false));
+        let (scale, quads) = reading.resolve_frame(
+            Viewport::above_bottom_bar((1600, 1200), 1200.0),
+            &cache,
         );
-        let settled = reading.status_line(1.0, &loaded_cache);
-        assert!(!settled.show_loading);
-        assert_eq!(
-            settled.reading.expect("reading status").page_dims,
-            Some((800, 600))
-        );
+        assert!((scale - 1.0).abs() < f64::EPSILON);
+        assert_eq!(quads.len(), 2);
 
-        // Slow turn to next spread keeps spread 1+2 shown while waiting.
         assert!(reading.turn(Direction::Forward, false, Instant::now()));
         assert!(reading.is_waiting());
-        assert!(reading.status_line(1.0, &loaded_cache).show_loading);
 
         reading.target.page = 1;
-        reading.record_fault(2, String::from("page"));
-        let page_faulted = reading.status_line(1.0, &loaded_cache);
-        assert!(!page_faulted.show_loading);
-        assert_eq!(page_faulted.fault, Some("page"));
-        assert_eq!(page_faulted.name.file, "002.png");
+        reading.record_fault(2, String::from("bad page"));
+        assert_eq!(reading.on_screen_fault(), Some((2, "bad page")));
     }
 
     #[test]

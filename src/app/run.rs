@@ -8,13 +8,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 use std::time::Instant;
 
 use crossbeam_channel::Receiver;
 use crossbeam_channel::TryRecvError;
-use egui::Rect;
 use winit::application::ApplicationHandler;
-use winit::dpi::PhysicalSize;
 use winit::event::ElementState;
 use winit::event::KeyEvent;
 use winit::event::WindowEvent;
@@ -26,20 +25,17 @@ use winit::keyboard::PhysicalKey;
 use winit::window::WindowId;
 
 use crate::app::chrome;
+use crate::app::chrome::ReadingStatus;
 use crate::app::chrome::StatusLine;
-use crate::app::chrome::Timers;
 use crate::app::input;
 use crate::app::input::Action;
-use crate::app::input::CommandMode;
 use crate::app::input::JumpOutcome;
 use crate::app::input::PointerState;
-use crate::app::layout;
 use crate::app::layout::FitMode;
 use crate::app::layout::ReadingMode;
 use crate::app::layout::Viewport;
 use crate::app::reading::Reading;
 use crate::book::catalog;
-use crate::book::catalog::PageName;
 use crate::book::loader::DecodePool;
 use crate::book::loader::PageEvent;
 use crate::book::playback::GifPlayer;
@@ -51,6 +47,8 @@ use crate::book::thumbs::ThumbStore;
 use crate::image::pixels::ImageLimits;
 use crate::image::resample;
 use crate::render::cache::InsertOutcome;
+use crate::render::cache::Slot;
+use crate::render::cache::SlotTable;
 use crate::render::textures::PageRenderer;
 use crate::render::window::Window;
 
@@ -96,6 +94,7 @@ struct LoadedBook {
     loader: DecodePool,
     players: [Option<PagePlayer>; 2],
     refused_playback: BTreeSet<usize>,
+    jump: Option<String>,
 }
 
 impl LoadedBook {
@@ -140,6 +139,7 @@ impl LoadedBook {
             loader,
             players: [None, None],
             refused_playback: BTreeSet::new(),
+            jump: None,
         }
     }
 
@@ -368,9 +368,76 @@ impl LoadedBook {
     }
 }
 
+const WAIT_INDICATOR_GRACE: Duration = Duration::from_millis(150);
+
+#[derive(Clone, Copy, Default)]
+enum WaitIndicator {
+    #[default]
+    Hidden,
+    Grace(Instant),
+    Shown,
+}
+
+impl WaitIndicator {
+    const fn is_shown(self) -> bool {
+        matches!(self, Self::Shown)
+    }
+
+    fn tick(
+        &mut self,
+        now: Instant,
+        waiting: bool,
+    ) -> (bool, Option<Instant>) {
+        let was_shown = self.is_shown();
+        *self = if waiting {
+            match *self {
+                Self::Hidden => Self::Grace(now + WAIT_INDICATOR_GRACE),
+                Self::Grace(deadline) if now >= deadline => Self::Shown,
+                state @ (Self::Grace(_) | Self::Shown) => state,
+            }
+        } else {
+            Self::Hidden
+        };
+        let next_deadline = match *self {
+            Self::Grace(deadline) => Some(deadline),
+            Self::Hidden | Self::Shown => None,
+        };
+        (self.is_shown() != was_shown, next_deadline)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpeningLabel {
+    book: Option<String>,
+    entry: String,
+}
+
+impl OpeningLabel {
+    fn from_target(path: &Path, land_on: Option<&str>) -> Self {
+        let book_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        if let Some(entry) = land_on {
+            return Self {
+                book: book_name,
+                entry: entry.to_owned(),
+            };
+        }
+        let parent_dir = path
+            .parent()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned());
+        let entry =
+            book_name.unwrap_or_else(|| path.display().to_string());
+        Self {
+            book: parent_dir,
+            entry,
+        }
+    }
+}
+
 enum ActiveBook {
-    Initial {
-        name: PageName,
+    Unloaded {
         mode: ReadingMode,
         fit_mode: FitMode,
     },
@@ -380,21 +447,21 @@ enum ActiveBook {
 impl ActiveBook {
     fn mode(&self) -> ReadingMode {
         match self {
-            Self::Initial { mode, .. } => *mode,
+            Self::Unloaded { mode, .. } => *mode,
             Self::Loaded(book) => book.reading.mode(),
         }
     }
 
     fn fit_mode(&self) -> FitMode {
         match self {
-            Self::Initial { fit_mode, .. } => *fit_mode,
+            Self::Unloaded { fit_mode, .. } => *fit_mode,
             Self::Loaded(book) => book.reading.fit_mode(),
         }
     }
 
     fn select_mode(&mut self, next: ReadingMode) {
         match self {
-            Self::Initial { mode, .. } => *mode = next,
+            Self::Unloaded { mode, .. } => *mode = next,
             Self::Loaded(book) => {
                 book.reading.select_mode(next);
             }
@@ -403,29 +470,45 @@ impl ActiveBook {
 
     fn select_fit(&mut self, next: FitMode) {
         match self {
-            Self::Initial { fit_mode, .. } => *fit_mode = next,
+            Self::Unloaded { fit_mode, .. } => *fit_mode = next,
             Self::Loaded(book) => book.reading.select_fit(next),
         }
     }
 
     fn reading(&self) -> Option<&Reading> {
         match self {
-            Self::Initial { .. } => None,
+            Self::Unloaded { .. } => None,
             Self::Loaded(book) => Some(&book.reading),
         }
     }
 
     fn reading_mut(&mut self) -> Option<&mut Reading> {
         match self {
-            Self::Initial { .. } => None,
+            Self::Unloaded { .. } => None,
             Self::Loaded(book) => Some(&mut book.reading),
+        }
+    }
+
+    fn take_loaded(&mut self) -> Option<LoadedBook> {
+        use std::mem;
+
+        let previous = mem::replace(
+            self,
+            Self::Unloaded {
+                mode: self.mode(),
+                fit_mode: self.fit_mode(),
+            },
+        );
+        match previous {
+            Self::Unloaded { .. } => None,
+            Self::Loaded(loaded) => Some(*loaded),
         }
     }
 }
 
 struct App {
-    initial_path: PathBuf,
-    initial_land_on: Option<String>,
+    initial_open: Option<(PathBuf, Option<String>)>,
+    opening_label: OpeningLabel,
     wake: Arc<dyn Fn() + Send + Sync>,
     window: Option<Window>,
     thumb_store: Option<ThumbStore>,
@@ -433,10 +516,9 @@ struct App {
     pending_open: Option<PendingOpen>,
     open_fault: Option<String>,
     viewport: Viewport,
-    timers: Timers,
+    wait_indicator: WaitIndicator,
     modifiers: ModifiersState,
     pointer: PointerState,
-    command_mode: CommandMode,
     skimming_turn_keys: HashSet<KeyCode>,
     needs_redraw: bool,
     fatal_error: Option<eros::ErrorUnion>,
@@ -449,23 +531,24 @@ impl App {
         proxy: &EventLoopProxy<Wake>,
     ) -> Self {
         Self {
-            initial_path: open_path.to_path_buf(),
-            initial_land_on: land_on.map(str::to_owned),
+            initial_open: Some((
+                open_path.to_path_buf(),
+                land_on.map(str::to_owned),
+            )),
+            opening_label: OpeningLabel::from_target(open_path, land_on),
             wake: create_wake_notifier(proxy),
             window: None,
             thumb_store: None,
-            book: ActiveBook::Initial {
-                name: catalog::opening_name(open_path, land_on),
+            book: ActiveBook::Unloaded {
                 mode: ReadingMode::default(),
                 fit_mode: FitMode::default(),
             },
             pending_open: None,
             open_fault: None,
             viewport: Viewport::default(),
-            timers: Timers::default(),
+            wait_indicator: WaitIndicator::default(),
             modifiers: ModifiersState::empty(),
             pointer: PointerState::default(),
-            command_mode: CommandMode::default(),
             skimming_turn_keys: HashSet::new(),
             needs_redraw: false,
             fatal_error: None,
@@ -492,7 +575,7 @@ impl App {
         let thumb_store = self.thumb_store.clone();
         let wake = Arc::clone(&self.wake);
         let reclaimable_bytes = match &self.book {
-            ActiveBook::Initial { .. } => 0,
+            ActiveBook::Unloaded { .. } => 0,
             ActiveBook::Loaded(book) => {
                 book.source.archive_resident_bytes()
             }
@@ -577,20 +660,10 @@ impl App {
         book_thumbs: Option<ThumbHandle>,
         limits: ImageLimits,
     ) {
-        use std::mem;
-
         let mode = self.book.mode();
         let fit_mode = self.book.fit_mode();
-        let previous = mem::replace(
-            &mut self.book,
-            ActiveBook::Initial {
-                name: catalog::opening_name(&path, land_on),
-                mode,
-                fit_mode,
-            },
-        );
-        if let ActiveBook::Loaded(previous_book) = previous {
-            previous_book.stop();
+        if let Some(previous) = self.book.take_loaded() {
+            previous.stop();
         }
         if let Some(window) = &mut self.window {
             window.pages_mut().cache_mut().clear();
@@ -608,7 +681,6 @@ impl App {
         self.open_fault = None;
         self.skimming_turn_keys.clear();
         self.set_dragging(false);
-        self.command_mode = CommandMode::Browse;
         self.book = ActiveBook::Loaded(Box::new(loaded));
         self.needs_redraw = true;
     }
@@ -617,6 +689,44 @@ impl App {
         self.window
             .as_ref()
             .is_some_and(|window| window.winit().fullscreen().is_some())
+    }
+
+    fn is_jumping(&self) -> bool {
+        matches!(
+            &self.book,
+            ActiveBook::Loaded(loaded_book) if loaded_book.jump.is_some()
+        )
+    }
+
+    fn show_status_bar(&self) -> bool {
+        !self.is_fullscreen()
+            || self.open_fault.is_some()
+            || self
+                .book
+                .reading()
+                .and_then(Reading::on_screen_fault)
+                .is_some()
+    }
+
+    fn sync_viewport(&mut self) -> bool {
+        let show_bar = self.show_status_bar();
+        let Some(window) = self.window.as_ref() else {
+            return show_bar;
+        };
+        let size = window.winit().inner_size();
+        if size.width == 0 || size.height == 0 {
+            return show_bar;
+        }
+        let next = chrome::page_viewport(
+            (size.width, size.height),
+            window.winit().scale_factor(),
+            show_bar,
+        );
+        if next != self.viewport {
+            self.viewport = next;
+            self.needs_redraw = true;
+        }
+        show_bar
     }
 
     fn set_dragging(&mut self, dragging: bool) {
@@ -649,7 +759,7 @@ impl App {
     }
 
     fn browsing_cursor(&self) -> Option<(f64, f64)> {
-        matches!(self.command_mode, CommandMode::Browse)
+        (!self.is_jumping())
             .then(|| self.cursor_in_viewport())
             .flatten()
     }
@@ -690,12 +800,13 @@ impl App {
             return;
         }
         self.poll_open();
+        let _show_bar = self.sync_viewport();
         let now = Instant::now();
         let Self {
             book,
             window,
             viewport,
-            timers,
+            wait_indicator,
             skimming_turn_keys,
             needs_redraw,
             open_fault,
@@ -710,7 +821,7 @@ impl App {
         let is_skimming = !skimming_turn_keys.is_empty();
 
         let (waiting, reconcile_deadline) = match book {
-            ActiveBook::Initial { .. } => {
+            ActiveBook::Unloaded { .. } => {
                 (pending_open.is_some() && open_fault.is_none(), None)
             }
             ActiveBook::Loaded(loaded_book) => {
@@ -729,11 +840,12 @@ impl App {
             }
         };
 
-        let timer_tick = timers.tick(now, waiting);
-        if timer_tick.changed {
+        let (wait_changed, wait_deadline) =
+            wait_indicator.tick(now, waiting);
+        if wait_changed {
             *needs_redraw = true;
         }
-        let deadline = [reconcile_deadline, timer_tick.next_deadline]
+        let deadline = [reconcile_deadline, wait_deadline]
             .into_iter()
             .flatten()
             .min();
@@ -747,140 +859,44 @@ impl App {
     }
 
     fn draw_frame(&mut self) -> eros::Result<()> {
-        use std::time::Duration;
-
         const SLOW_FRAME_THRESHOLD: Duration = Duration::from_millis(50);
 
-        struct FrameContext<'app> {
-            book: &'app mut ActiveBook,
-            viewport: &'app mut Viewport,
-            open_fault: &'app Option<String>,
-            command_mode: &'app CommandMode,
-            timers: &'app Timers,
-            show_status_bar: bool,
-            viewport_changed: bool,
+        if self.window.is_none() {
+            return Ok(());
         }
-
         self.needs_redraw = false;
+        let show_status_bar = self.sync_viewport();
         let frame_started = Instant::now();
         let Self {
             book,
+            opening_label,
             window,
             viewport,
-            timers,
-            command_mode,
+            wait_indicator,
             open_fault,
-            needs_redraw,
             ..
         } = self;
         let Some(window) = window.as_mut() else {
             return Ok(());
         };
-        let show_status_bar = window.winit().fullscreen().is_none()
-            || timers.is_toasting()
-            || open_fault.is_some();
-        let mut frame_context = FrameContext {
-            book,
-            viewport,
-            open_fault,
-            command_mode,
-            timers,
-            show_status_bar,
-            viewport_changed: false,
+        let cache = window.pages().cache();
+        let (zoom_scale, quads) = match book {
+            ActiveBook::Unloaded { .. } => (1.0, Vec::new()),
+            ActiveBook::Loaded(loaded_book) => {
+                loaded_book.reading.resolve_frame(*viewport, cache)
+            }
         };
-
-        let repaint_requested = window.present(
-            &mut frame_context,
-            |ui, pages, context| match context.book {
-                ActiveBook::Initial { name, mode, .. } => {
-                    let status = StatusLine {
-                        reading: None,
-                        mode: *mode,
-                        show_mode_toast: context.timers.is_toasting(),
-                        name: name.clone(),
-                        show_loading: context.timers.is_waiting()
-                            && context.open_fault.is_none(),
-                        fault: context.open_fault.as_deref(),
-                    };
-                    let _page_area =
-                        chrome::show(ui, &status, context.show_status_bar);
-                    None
-                }
-                ActiveBook::Loaded(loaded_book) => {
-                    let cache = pages.cache();
-                    let seat_dims = loaded_book.reading.seat_dims(cache);
-                    let spread_layout = layout::layout(seat_dims);
-                    let spread_size = spread_layout.total();
-                    let placement = loaded_book
-                        .reading
-                        .fit_mut()
-                        .resolve(spread_size, *context.viewport);
-                    let mut status = loaded_book
-                        .reading
-                        .status_line(placement.scale, cache);
-                    status.show_mode_toast = context.timers.is_toasting();
-                    status.show_loading =
-                        status.show_loading && context.timers.is_waiting();
-                    if let Some(fault) = context.open_fault.as_deref() {
-                        status.fault = Some(fault);
-                    }
-                    let bar_visible =
-                        context.show_status_bar || status.fault.is_some();
-                    let page_count =
-                        loaded_book.reading.page_count().get();
-                    let page_area = chrome::show(ui, &status, bar_visible);
-                    if let Some(digits) =
-                        context.command_mode.jump_digits()
-                    {
-                        let valid =
-                            input::parse_page_number(digits, page_count)
-                                .is_some();
-                        chrome::page_jump(
-                            ui.ctx(),
-                            page_area,
-                            digits,
-                            page_count,
-                            valid,
-                        );
-                    }
-                    Some((page_area, spread_layout, spread_size))
-                }
-            },
-            |window_size, scale_factor, ui_output, context| {
-                let Some((page_area, spread_layout, spread_size)) =
-                    ui_output
-                else {
-                    return (context.viewport.size(), Vec::new());
-                };
-                let ActiveBook::Loaded(loaded_book) = &mut *context.book
-                else {
-                    return (context.viewport.size(), Vec::new());
-                };
-                let measured_viewport =
-                    content_viewport(window_size, page_area, scale_factor);
-                if measured_viewport != *context.viewport {
-                    *context.viewport = measured_viewport;
-                    context.viewport_changed = true;
-                }
-                let placement = loaded_book
-                    .reading
-                    .fit_mut()
-                    .resolve(spread_size, *context.viewport);
-                let quads = loaded_book.reading.shown().map_or_else(
-                    Vec::new,
-                    |spread| {
-                        spread_layout.draw_quads(
-                            spread.seats(loaded_book.reading.mode()),
-                            &placement,
-                        )
-                    },
-                );
-                (context.viewport.size(), quads)
-            },
-        )?;
-        if repaint_requested || frame_context.viewport_changed {
-            *needs_redraw = true;
-        }
+        let status = build_status_line(
+            book,
+            opening_label,
+            zoom_scale,
+            wait_indicator.is_shown(),
+            open_fault.as_deref(),
+            cache,
+        );
+        window.present(viewport.size(), &quads, |egui_ctx| {
+            chrome::paint(egui_ctx, &status, show_status_bar);
+        })?;
         let elapsed = frame_started.elapsed();
         if elapsed >= SLOW_FRAME_THRESHOLD {
             tracing::info!(
@@ -903,36 +919,30 @@ impl App {
         }
         match key.state {
             ElementState::Pressed => {
-                if let CommandMode::Jump(digits) = &mut self.command_mode {
-                    let Some(page_count) = self
-                        .book
-                        .reading()
-                        .map(|reading| reading.page_count().get())
-                    else {
-                        return;
-                    };
-                    match input::handle_jump_key(
+                if let ActiveBook::Loaded(loaded_book) = &mut self.book
+                    && let Some(digits) = &mut loaded_book.jump
+                {
+                    let page_count = loaded_book.reading.page_count();
+                    match input::step_jump(
                         digits,
-                        key,
+                        key.text.as_deref(),
+                        key.physical_key,
+                        key.repeat,
                         self.modifiers,
                         page_count,
                     ) {
                         JumpOutcome::Ignored => {}
                         JumpOutcome::Edited => self.needs_redraw = true,
                         JumpOutcome::Canceled => {
-                            self.command_mode = CommandMode::Browse;
+                            loaded_book.jump = None;
                             self.needs_redraw = true;
                         }
                         JumpOutcome::Committed(target_page) => {
-                            self.command_mode = CommandMode::Browse;
+                            loaded_book.jump = None;
                             self.open_fault = None;
-                            if let Some(reading) = self.book.reading_mut()
-                            {
-                                reading.jump_to_page(
-                                    target_page,
-                                    Instant::now(),
-                                );
-                            }
+                            loaded_book
+                                .reading
+                                .jump_to_page(target_page, Instant::now());
                             self.needs_redraw = true;
                         }
                     }
@@ -943,11 +953,11 @@ impl App {
                     key.repeat,
                     self.modifiers,
                 ) {
-                    if self.book.reading().is_some() {
+                    if let ActiveBook::Loaded(loaded_book) = &mut self.book
+                    {
+                        loaded_book.jump = Some(String::new());
                         self.skimming_turn_keys.clear();
                         self.set_dragging(false);
-                        self.command_mode =
-                            CommandMode::Jump(String::new());
                         self.needs_redraw = true;
                     }
                     return;
@@ -1010,7 +1020,6 @@ impl App {
             }
             Action::SelectMode(mode) => {
                 self.open_fault = None;
-                self.timers.toast(Instant::now());
                 self.book.select_mode(mode);
                 self.needs_redraw = true;
             }
@@ -1071,9 +1080,9 @@ impl ApplicationHandler<Wake> for App {
         self.thumb_store = ThumbStore::open();
         self.window = Some(window);
         self.needs_redraw = true;
-        let initial_path = self.initial_path.clone();
-        let initial_land_on = self.initial_land_on.clone();
-        self.start_open(&initial_path, initial_land_on.as_deref());
+        if let Some((path, land_on)) = self.initial_open.take() {
+            self.start_open(&path, land_on.as_deref());
+        }
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: Wake) {
@@ -1084,22 +1093,8 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        use std::mem;
-
         self.pending_open = None;
-        let (mode, fit_mode) = (self.book.mode(), self.book.fit_mode());
-        let previous = mem::replace(
-            &mut self.book,
-            ActiveBook::Initial {
-                name: catalog::opening_name(
-                    &self.initial_path,
-                    self.initial_land_on.as_deref(),
-                ),
-                mode,
-                fit_mode,
-            },
-        );
-        if let ActiveBook::Loaded(loaded_book) = previous {
+        if let Some(loaded_book) = self.book.take_loaded() {
             loaded_book.stop_and_join();
         }
         self.window = None;
@@ -1125,9 +1120,11 @@ impl ApplicationHandler<Wake> for App {
                 if let Some(window) = &mut self.window {
                     let _size = window.sync_surface_size();
                 }
+                let _show_bar = self.sync_viewport();
                 self.needs_redraw = true;
             }
             WindowEvent::ScaleFactorChanged { .. } => {
+                let _show_bar = self.sync_viewport();
                 self.needs_redraw = true;
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -1145,7 +1142,7 @@ impl ApplicationHandler<Wake> for App {
                 if let Some(previous) =
                     self.pointer.position.replace(current)
                     && self.pointer.dragging
-                    && matches!(self.command_mode, CommandMode::Browse)
+                    && !self.is_jumping()
                 {
                     self.pan_by((
                         current.0 - previous.0,
@@ -1201,15 +1198,75 @@ impl ApplicationHandler<Wake> for App {
     }
 }
 
-/// The page viewport from the chrome egui just laid out: the full-width
-/// window area above the status bar, in physical px.
-fn content_viewport(
-    window: PhysicalSize<u32>,
-    page_area: Rect,
-    scale_factor: f64,
-) -> Viewport {
-    let bar_top_px = f64::from(page_area.max.y) * scale_factor;
-    Viewport::above_bottom_bar((window.width, window.height), bar_top_px)
+fn build_status_line<'book, Item>(
+    book: &'book ActiveBook,
+    opening: &'book OpeningLabel,
+    zoom_scale: f64,
+    wait_shown: bool,
+    open_fault: Option<&'book str>,
+    cache: &SlotTable<Item>,
+) -> StatusLine<'book>
+where
+    Item: Slot,
+{
+    use crate::image::decode::codec;
+
+    let ActiveBook::Loaded(loaded_book) = book else {
+        return StatusLine {
+            reading: None,
+            mode: book.mode(),
+            book: opening.book.as_deref(),
+            entry: &opening.entry,
+            show_loading: open_fault.is_none() && wait_shown,
+            fault: open_fault,
+        };
+    };
+    let reading = &loaded_book.reading;
+    let on_screen = reading.on_screen();
+    let page_fault = reading.on_screen_fault();
+    let status_page = if page_fault.is_some() {
+        None
+    } else {
+        on_screen.pages().find_map(|page| {
+            cache
+                .has_any(page)
+                .then(|| cache.page_info(page).map(|info| (page, info)))
+                .flatten()
+        })
+    };
+    let named_page = page_fault.map_or_else(
+        || status_page.map_or(on_screen.first, |(page, _)| page),
+        |(page, _)| page,
+    );
+    let entry = reading.page_entry(named_page);
+    let (page_dims, actual_format) = match status_page {
+        Some((_, info)) => {
+            let claimed_format = codec::format_from_name(entry);
+            let actual_format = (claimed_format != Some(info.format))
+                .then_some(info.format);
+            (Some(info.dims), actual_format)
+        }
+        None => (None, None),
+    };
+    let fault = open_fault.or_else(|| page_fault.map(|(_, text)| text));
+    StatusLine {
+        reading: Some(ReadingStatus {
+            page_count: reading.page_count(),
+            spread: on_screen,
+            page_dims,
+            actual_format,
+            active_fit: reading.active_fit(),
+            zoom_scale,
+            jump: loaded_book.jump.as_deref(),
+        }),
+        mode: reading.mode(),
+        book: reading.book_name(),
+        entry,
+        show_loading: fault.is_none()
+            && reading.is_waiting()
+            && wait_shown,
+        fault,
+    }
 }
 
 fn min_deadline(current: Option<Instant>, candidate: Instant) -> Instant {
@@ -1363,13 +1420,202 @@ mod tests {
     }
 
     #[test]
-    fn content_viewport_subtracts_the_bar_in_physical_px() {
-        use egui::Pos2;
+    fn wait_indicator_lifecycle() {
+        let start = Instant::now();
+        let mut indicator = WaitIndicator::default();
 
-        let page_area =
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(500.0, 360.25));
-        let viewport =
-            content_viewport(PhysicalSize::new(1000, 750), page_area, 2.0);
-        assert_eq!(viewport.size(), (1000, 721));
+        assert_eq!(
+            indicator.tick(start, true),
+            (false, Some(start + WAIT_INDICATOR_GRACE))
+        );
+        assert!(!indicator.is_shown());
+        assert_eq!(
+            indicator.tick(start + WAIT_INDICATOR_GRACE, true),
+            (true, None)
+        );
+        assert!(indicator.is_shown());
+        assert_eq!(
+            indicator.tick(start + WAIT_INDICATOR_GRACE * 2, false),
+            (true, None)
+        );
+        assert!(!indicator.is_shown());
+    }
+
+    #[test]
+    fn opening_label_handles_archive_and_image_targets() {
+        assert_eq!(
+            OpeningLabel::from_target(Path::new("/shelf/vol.cbz"), None),
+            OpeningLabel {
+                book: Some(String::from("shelf")),
+                entry: String::from("vol.cbz"),
+            }
+        );
+        assert_eq!(
+            OpeningLabel::from_target(
+                Path::new("/shelf/vol"),
+                Some("002.png")
+            ),
+            OpeningLabel {
+                book: Some(String::from("vol")),
+                entry: String::from("002.png"),
+            }
+        );
+    }
+
+    #[test]
+    fn status_line_covers_unloaded_waiting_format_and_faults() {
+        use std::fs;
+        use std::num::NonZeroUsize;
+
+        use crate::app::layout::Spread;
+        use crate::book::catalog::Direction;
+        use crate::image::pixels::Format;
+        use crate::image::pixels::ImageLimits;
+        use crate::image::pixels::PageInfo;
+        use crate::render::cache::Role;
+        use crate::render::cache::Slot;
+        use crate::testkit;
+
+        #[derive(Clone, Copy)]
+        struct TestSlot(PageInfo);
+
+        impl Slot for TestSlot {
+            fn dims(&self) -> (u32, u32) {
+                self.0.dims
+            }
+
+            fn page_info(&self) -> PageInfo {
+                self.0
+            }
+
+            fn bytes(&self) -> usize {
+                1024
+            }
+        }
+
+        let opening =
+            OpeningLabel::from_target(Path::new("/shelf/vol.cbz"), None);
+        let unloaded = ActiveBook::Unloaded {
+            mode: ReadingMode::Manga,
+            fit_mode: FitMode::Page,
+        };
+        let empty_cache = SlotTable::<TestSlot>::default();
+
+        let waiting_open = build_status_line(
+            &unloaded,
+            &opening,
+            1.0,
+            true,
+            None,
+            &empty_cache,
+        );
+        assert!(waiting_open.reading.is_none());
+        assert_eq!(waiting_open.book, Some("shelf"));
+        assert_eq!(waiting_open.entry, "vol.cbz");
+        assert!(waiting_open.show_loading);
+        assert_eq!(waiting_open.fault, None);
+
+        let failed_open = build_status_line(
+            &unloaded,
+            &opening,
+            1.0,
+            true,
+            Some("cannot open"),
+            &empty_cache,
+        );
+        assert!(!failed_open.show_loading);
+        assert_eq!(failed_open.fault, Some("cannot open"));
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let archive_path = temp.path().join("vol_03.cbz");
+        let png = testkit::tiny_png(1, 1, [0, 0, 0, 255]);
+        {
+            use std::io::Write as _;
+
+            use zip::ZipWriter;
+            use zip::write::SimpleFileOptions;
+
+            let file =
+                fs::File::create(&archive_path).expect("zip creates");
+            let mut zip = ZipWriter::new(file);
+            for index in 0..6 {
+                zip.start_file(
+                    format!("ch1/{index:03}.png"),
+                    SimpleFileOptions::default(),
+                )
+                .expect("entry starts");
+                zip.write_all(&png).expect("entry writes");
+            }
+            zip.finish().expect("zip finishes");
+        }
+        let listed = Source::open_listed(&archive_path, 0)
+            .expect("open test archive");
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let limits = ImageLimits::new((1920, 1080), 4096);
+        let mut book = ActiveBook::Loaded(Box::new(LoadedBook::open(
+            archive_path,
+            None,
+            listed,
+            None,
+            limits,
+            (ReadingMode::Manga, FitMode::Page),
+            &wake,
+        )));
+
+        let mut cache = SlotTable::default();
+        cache.insert(
+            0,
+            Role::Fit,
+            TestSlot(PageInfo {
+                dims: (800, 600),
+                format: Format::Jxl,
+                animated: false,
+            }),
+        );
+        if let Some(reading) = book.reading_mut() {
+            let now = Instant::now();
+            let _step = reading.reconcile_view(
+                &mut cache,
+                Viewport::above_bottom_bar((1000, 800), 800.0),
+                limits,
+                false,
+                false,
+                now,
+            );
+            assert!(reading.turn(Direction::Forward, false, now));
+        }
+
+        let slow_turn =
+            build_status_line(&book, &opening, 0.75, true, None, &cache);
+        let slow_reading =
+            slow_turn.reading.expect("loaded reading status");
+        assert_eq!(
+            slow_reading.page_count,
+            NonZeroUsize::new(6).expect("non-zero")
+        );
+        assert_eq!(slow_reading.spread, Spread::single(0));
+        assert_eq!(slow_reading.page_dims, Some((800, 600)));
+        assert_eq!(slow_reading.actual_format, Some(Format::Jxl));
+        assert!(slow_turn.show_loading);
+        assert_eq!(slow_turn.book, Some("vol_03.cbz"));
+        assert_eq!(slow_turn.entry, "ch1/000.png");
+
+        if let ActiveBook::Loaded(loaded) = &mut book {
+            loaded.jump = Some(String::from("3"));
+            loaded.reading.jump_to_first(Instant::now());
+            loaded.reading.record_fault(0, String::from("bad page"));
+        }
+        let faulted =
+            build_status_line(&book, &opening, 0.75, true, None, &cache);
+        assert!(!faulted.show_loading);
+        assert_eq!(faulted.fault, Some("bad page"));
+        let fault_reading =
+            faulted.reading.expect("loaded reading status");
+        assert_eq!(fault_reading.page_dims, None);
+        assert_eq!(fault_reading.jump, Some("3"));
+
+        if let Some(loaded) = book.take_loaded() {
+            loaded.stop_and_join();
+        }
     }
 }
