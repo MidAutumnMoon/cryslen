@@ -4,12 +4,6 @@ cryslen is an image viewer, authored by MidAutumnMoon and licensed under GPL-3.0
 
 - Repository: <https://github.com/MidAutumnMoon/cryslen>
 
-## Make changes
-
-- Make systematic changes. Don't be scoped to the spot you are looking at.
-- Make breaking changes. Trace, find, redesign, from top to bottom.
-- Challenge existing designs.
-
 ## Repo conventions
 
 - Nix devShell: Run cargo commands in `nix develop` devShell. Otherwise build will break.
