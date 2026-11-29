@@ -65,7 +65,7 @@ CARGO_PROFILE_RELEASE_LTO=thin
 
 **Extremely snappy skimming:**
 
-https://github.com/user-attachments/assets/8c140333-8681-464c-b4d2-82594f4115f7
+<https://github.com/user-attachments/assets/d23d6cf2-12fb-4110-b05b-cf1e55076d74>
 
 ## Shortcuts
 
