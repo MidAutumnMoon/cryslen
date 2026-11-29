@@ -45,9 +45,9 @@ impl PageNames {
     }
 
     #[must_use]
-    pub fn page(&self, index: usize) -> &str {
+    pub fn entry(&self, page: usize) -> &str {
         self.names
-            .get(index)
+            .get(page)
             .or_else(|| self.names.first())
             .map_or("", String::as_str)
     }
@@ -286,9 +286,9 @@ mod tests {
             "b/010.png".to_owned(),
         ])
         .expect("non-empty list");
-        assert_eq!(names.page(0), "p1.png");
-        assert_eq!(names.page(1), "b/010.png");
-        assert_eq!(names.page(99), "p1.png");
+        assert_eq!(names.entry(0), "p1.png");
+        assert_eq!(names.entry(1), "b/010.png");
+        assert_eq!(names.entry(99), "p1.png");
     }
 
     #[test]

@@ -49,7 +49,7 @@ pub struct ReadingStatus<'text> {
     pub active_fit: Option<FitMode>,
     /// Placement scale, screen px per image px.
     pub zoom_scale: f64,
-    pub jump: Option<&'text str>,
+    pub jump_digits: Option<&'text str>,
 }
 
 pub struct StatusLine<'text> {
@@ -84,11 +84,11 @@ const RAIL_FAULT_TRACK: Color32 =
     Color32::from_rgba_unmultiplied_const(224, 108, 117, 60);
 
 const JUMP_BACKDROP_DIM: Color32 = Color32::from_black_alpha(140);
-const JUMP_PLATE_FILL: Color32 =
+const JUMP_CARD_FILL: Color32 =
     Color32::from_rgba_unmultiplied_const(20, 20, 24, 232);
-const JUMP_PLATE_BORDER: Color32 =
+const JUMP_CARD_BORDER: Color32 =
     Color32::from_rgba_unmultiplied_const(255, 255, 255, 28);
-const JUMP_PLATE_FAULT_BORDER: Color32 =
+const JUMP_CARD_FAULT_BORDER: Color32 =
     Color32::from_rgba_unmultiplied_const(224, 108, 117, 72);
 const JUMP_CARD_SHADOW: Shadow = Shadow {
     offset: [0, 4],
@@ -140,10 +140,9 @@ pub fn paint(
         return;
     }
 
-    let active_jump = status
-        .reading
-        .as_ref()
-        .and_then(|reading| reading.jump.map(|digits| (reading, digits)));
+    let active_jump = status.reading.as_ref().and_then(|reading| {
+        reading.jump_digits.map(|digits| (reading, digits))
+    });
     let background = context.layer_painter(LayerId::background());
     if active_jump.is_some() {
         // Dim the full window before status text and rails so no seam shows at the borderless bar edge.
@@ -248,8 +247,8 @@ fn paint_status_bar(
                     reading.page_count,
                 ),
                 RAIL_FILL,
-                status.mode.rtl(),
             )),
+            status.mode.rtl(),
         );
     }
 }
@@ -270,25 +269,30 @@ fn paint_view_group(
     let mode_galley =
         context.fonts_mut(|fonts| fonts.layout_job(mode_job));
     let mode_width = mode_galley.size().x;
-    let (mode_left, text_left, arrow) = match status.mode {
+    let (mode_left, text_left, arrow_left) = match status.mode {
         ReadingMode::Normal => {
-            let left = right_edge - mode_width;
-            (left, left, None)
+            let text_left = right_edge - mode_width;
+            (text_left, text_left, None)
         }
         ReadingMode::Manga => {
             let text_left = right_edge - mode_width;
             let arrow_left = text_left - ARROW_GAP - ARROW_WIDTH;
-            (arrow_left, text_left, Some((arrow_left, true)))
+            (arrow_left, text_left, Some(arrow_left))
         }
         ReadingMode::Comic => {
             let arrow_left = right_edge - ARROW_WIDTH;
             let text_left = arrow_left - ARROW_GAP - mode_width;
-            (text_left, text_left, Some((arrow_left, false)))
+            (text_left, text_left, Some(arrow_left))
         }
     };
     paint_centered_galley(painter, mode_galley, text_left, center_y);
-    if let Some((arrow_left, points_left)) = arrow {
-        paint_horizontal_arrow(painter, arrow_left, center_y, points_left);
+    if let Some(arrow_left) = arrow_left {
+        paint_horizontal_arrow(
+            painter,
+            arrow_left,
+            center_y,
+            status.mode.rtl(),
+        );
     }
 
     let Some(reading) = &status.reading else {
@@ -510,7 +514,7 @@ fn paint_jump_card(
         left_job.append(digits, prefix_gap, value_format);
     }
 
-    // Measure the card width against the page-digit cap so typing never resizes the plate.
+    // Measure the card width against the page-digit cap so typing never resizes the card.
     let mut cap_job = LayoutJob::default();
     cap_job.append(
         ":",
@@ -552,15 +556,15 @@ fn paint_jump_card(
     );
 
     let border_color = if is_invalid {
-        JUMP_PLATE_FAULT_BORDER
+        JUMP_CARD_FAULT_BORDER
     } else {
-        JUMP_PLATE_BORDER
+        JUMP_CARD_BORDER
     };
     foreground.add(JUMP_CARD_SHADOW.as_shape(card_rect, corner_radius));
     foreground.rect(
         card_rect,
         corner_radius,
-        JUMP_PLATE_FILL,
+        JUMP_CARD_FILL,
         Stroke::new(border_width, border_color),
         StrokeKind::Inside,
     );
@@ -600,7 +604,6 @@ fn paint_jump_card(
                         reading.page_count,
                     ),
                     RAIL_SUBTLE_FILL,
-                    mode.rtl(),
                 )),
             ),
             (false, Some(target_page)) => (
@@ -611,12 +614,11 @@ fn paint_jump_card(
                         reading.page_count,
                     ),
                     RAIL_FILL,
-                    mode.rtl(),
                 )),
             ),
             (false, None) => (RAIL_FAULT_TRACK, None),
         };
-        paint_rail(&foreground, rail_rect, track_color, fill);
+        paint_rail(&foreground, rail_rect, track_color, fill, mode.rtl());
     }
 }
 
@@ -686,13 +688,14 @@ fn paint_rail(
     painter: &Painter,
     track_rect: Rect,
     track_color: Color32,
-    fill: Option<(f32, Color32, bool)>,
+    fill: Option<(f32, Color32)>,
+    is_rtl: bool,
 ) {
     if track_rect.width() <= 0.0 || track_rect.height() <= 0.0 {
         return;
     }
     painter.rect_filled(track_rect, 0.0, track_color);
-    let Some((fraction, fill_color, is_rtl)) = fill else {
+    let Some((fraction, fill_color)) = fill else {
         return;
     };
     if fraction <= 0.0 {
@@ -716,14 +719,17 @@ fn paint_rail(
 }
 
 fn progress_fraction(page: usize, page_count: NonZeroUsize) -> f32 {
-    let total = page_count.get();
-    let ratio = page
-        .min(total)
-        .saturating_mul(usize::from(u16::MAX))
-        .checked_div(total)
+    // Fixed-point denominator; `u16` converts to `f32` without loss.
+    const PROGRESS_SCALE: u16 = u16::MAX;
+
+    let total_pages = page_count.get();
+    let scaled = page
+        .min(total_pages)
+        .saturating_mul(usize::from(PROGRESS_SCALE))
+        .checked_div(total_pages)
         .unwrap_or(0);
-    f32::from(u16::try_from(ratio).unwrap_or(u16::MAX))
-        / f32::from(u16::MAX)
+    f32::from(u16::try_from(scaled).unwrap_or(PROGRESS_SCALE))
+        / f32::from(PROGRESS_SCALE)
 }
 
 fn first_baseline_offset(galley: &Galley) -> f32 {
@@ -742,14 +748,11 @@ fn split_entry_dir(entry: &str) -> (Option<&str>, &str) {
     if file_name.is_empty() {
         return (None, entry);
     }
-    let immediate_dir = parent_path
+    let inner_dir = parent_path
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(parent_path);
-    (
-        (!immediate_dir.is_empty()).then_some(immediate_dir),
-        file_name,
-    )
+    ((!inner_dir.is_empty()).then_some(inner_dir), file_name)
 }
 
 fn split_file_extension(file_name: &str) -> (&str, &str) {
@@ -806,7 +809,9 @@ mod tests {
         NonZeroUsize::new(count).expect("non-zero test page count")
     }
 
-    fn sample_status(jump: Option<&'static str>) -> StatusLine<'static> {
+    fn sample_status(
+        jump_digits: Option<&'static str>,
+    ) -> StatusLine<'static> {
         StatusLine {
             reading: Some(ReadingStatus {
                 page_count: pages(214),
@@ -818,7 +823,7 @@ mod tests {
                 actual_format: Some(Format::Jxl),
                 active_fit: Some(FitMode::Page),
                 zoom_scale: 0.866,
-                jump,
+                jump_digits,
             }),
             mode: ReadingMode::Manga,
             book: Some("vol.cbz"),
@@ -1120,8 +1125,8 @@ mod tests {
             scene
                 .rects
                 .iter()
-                .find(|item| item.fill == JUMP_PLATE_FILL)
-                .expect("jump card plate")
+                .find(|item| item.fill == JUMP_CARD_FILL)
+                .expect("jump card")
                 .rect
         };
         assert_eq!(card_rect(&empty_scene), card_rect(&valid_scene));

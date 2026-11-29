@@ -154,10 +154,14 @@ impl Action {
 #[must_use]
 pub fn max_jump_digits(page_count: NonZeroUsize) -> usize {
     const MIN_JUMP_DIGITS: usize = 3;
+    // One digit wider than the page count, so a number too large to be a
+    // page is typed in full and rejected, not cut into a valid page.
+    const SPARE_JUMP_DIGITS: usize = 1;
 
-    usize::try_from(page_count.ilog10())
-        .unwrap_or(0)
-        .saturating_add(2)
+    let page_count_digits =
+        usize::try_from(page_count.ilog10()).unwrap_or(0) + 1;
+    page_count_digits
+        .saturating_add(SPARE_JUMP_DIGITS)
         .max(MIN_JUMP_DIGITS)
 }
 

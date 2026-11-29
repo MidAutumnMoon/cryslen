@@ -94,7 +94,7 @@ struct LoadedBook {
     loader: DecodePool,
     players: [Option<PagePlayer>; 2],
     refused_playback: BTreeSet<usize>,
-    jump: Option<String>,
+    jump_digits: Option<String>,
 }
 
 impl LoadedBook {
@@ -139,7 +139,7 @@ impl LoadedBook {
             loader,
             players: [None, None],
             refused_playback: BTreeSet::new(),
-            jump: None,
+            jump_digits: None,
         }
     }
 
@@ -383,11 +383,8 @@ impl WaitIndicator {
         matches!(self, Self::Shown)
     }
 
-    fn tick(
-        &mut self,
-        now: Instant,
-        waiting: bool,
-    ) -> (bool, Option<Instant>) {
+    /// `true` when the shown state flipped.
+    fn tick(&mut self, now: Instant, waiting: bool) -> bool {
         let was_shown = self.is_shown();
         *self = if waiting {
             match *self {
@@ -398,11 +395,14 @@ impl WaitIndicator {
         } else {
             Self::Hidden
         };
-        let next_deadline = match *self {
-            Self::Grace(deadline) => Some(deadline),
+        self.is_shown() != was_shown
+    }
+
+    const fn next_deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Grace(deadline) => Some(*deadline),
             Self::Hidden | Self::Shown => None,
-        };
-        (self.is_shown() != was_shown, next_deadline)
+        }
     }
 }
 
@@ -694,7 +694,7 @@ impl App {
     fn is_jumping(&self) -> bool {
         matches!(
             &self.book,
-            ActiveBook::Loaded(loaded_book) if loaded_book.jump.is_some()
+            ActiveBook::Loaded(book) if book.jump_digits.is_some()
         )
     }
 
@@ -708,25 +708,23 @@ impl App {
                 .is_some()
     }
 
-    fn sync_viewport(&mut self) -> bool {
-        let show_bar = self.show_status_bar();
+    fn sync_viewport(&mut self) {
         let Some(window) = self.window.as_ref() else {
-            return show_bar;
+            return;
         };
         let size = window.winit().inner_size();
         if size.width == 0 || size.height == 0 {
-            return show_bar;
+            return;
         }
         let next = chrome::page_viewport(
             (size.width, size.height),
             window.winit().scale_factor(),
-            show_bar,
+            self.show_status_bar(),
         );
         if next != self.viewport {
             self.viewport = next;
             self.needs_redraw = true;
         }
-        show_bar
     }
 
     fn set_dragging(&mut self, dragging: bool) {
@@ -800,7 +798,7 @@ impl App {
             return;
         }
         self.poll_open();
-        let _show_bar = self.sync_viewport();
+        self.sync_viewport();
         let now = Instant::now();
         let Self {
             book,
@@ -840,15 +838,15 @@ impl App {
             }
         };
 
-        let (wait_changed, wait_deadline) =
-            wait_indicator.tick(now, waiting);
+        let wait_changed = wait_indicator.tick(now, waiting);
         if wait_changed {
             *needs_redraw = true;
         }
-        let deadline = [reconcile_deadline, wait_deadline]
-            .into_iter()
-            .flatten()
-            .min();
+        let deadline =
+            [reconcile_deadline, wait_indicator.next_deadline()]
+                .into_iter()
+                .flatten()
+                .min();
 
         if *needs_redraw {
             window.winit().request_redraw();
@@ -865,7 +863,8 @@ impl App {
             return Ok(());
         }
         self.needs_redraw = false;
-        let show_status_bar = self.sync_viewport();
+        self.sync_viewport();
+        let show_status_bar = self.show_status_bar();
         let frame_started = Instant::now();
         let Self {
             book,
@@ -920,7 +919,7 @@ impl App {
         match key.state {
             ElementState::Pressed => {
                 if let ActiveBook::Loaded(loaded_book) = &mut self.book
-                    && let Some(digits) = &mut loaded_book.jump
+                    && let Some(digits) = &mut loaded_book.jump_digits
                 {
                     let page_count = loaded_book.reading.page_count();
                     match input::step_jump(
@@ -934,11 +933,11 @@ impl App {
                         JumpOutcome::Ignored => {}
                         JumpOutcome::Edited => self.needs_redraw = true,
                         JumpOutcome::Canceled => {
-                            loaded_book.jump = None;
+                            loaded_book.jump_digits = None;
                             self.needs_redraw = true;
                         }
                         JumpOutcome::Committed(target_page) => {
-                            loaded_book.jump = None;
+                            loaded_book.jump_digits = None;
                             self.open_fault = None;
                             loaded_book
                                 .reading
@@ -955,7 +954,7 @@ impl App {
                 ) {
                     if let ActiveBook::Loaded(loaded_book) = &mut self.book
                     {
-                        loaded_book.jump = Some(String::new());
+                        loaded_book.jump_digits = Some(String::new());
                         self.skimming_turn_keys.clear();
                         self.set_dragging(false);
                         self.needs_redraw = true;
@@ -1120,11 +1119,11 @@ impl ApplicationHandler<Wake> for App {
                 if let Some(window) = &mut self.window {
                     let _size = window.sync_surface_size();
                 }
-                let _show_bar = self.sync_viewport();
+                self.sync_viewport();
                 self.needs_redraw = true;
             }
             WindowEvent::ScaleFactorChanged { .. } => {
-                let _show_bar = self.sync_viewport();
+                self.sync_viewport();
                 self.needs_redraw = true;
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -1257,7 +1256,7 @@ where
             actual_format,
             active_fit: reading.active_fit(),
             zoom_scale,
-            jump: loaded_book.jump.as_deref(),
+            jump_digits: loaded_book.jump_digits.as_deref(),
         }),
         mode: reading.mode(),
         book: reading.book_name(),
@@ -1424,20 +1423,17 @@ mod tests {
         let start = Instant::now();
         let mut indicator = WaitIndicator::default();
 
+        assert!(!indicator.tick(start, true));
         assert_eq!(
-            indicator.tick(start, true),
-            (false, Some(start + WAIT_INDICATOR_GRACE))
+            indicator.next_deadline(),
+            Some(start + WAIT_INDICATOR_GRACE)
         );
         assert!(!indicator.is_shown());
-        assert_eq!(
-            indicator.tick(start + WAIT_INDICATOR_GRACE, true),
-            (true, None)
-        );
+        assert!(indicator.tick(start + WAIT_INDICATOR_GRACE, true));
+        assert_eq!(indicator.next_deadline(), None);
         assert!(indicator.is_shown());
-        assert_eq!(
-            indicator.tick(start + WAIT_INDICATOR_GRACE * 2, false),
-            (true, None)
-        );
+        assert!(indicator.tick(start + WAIT_INDICATOR_GRACE * 2, false));
+        assert_eq!(indicator.next_deadline(), None);
         assert!(!indicator.is_shown());
     }
 
@@ -1601,7 +1597,7 @@ mod tests {
         assert_eq!(slow_turn.entry, "ch1/000.png");
 
         if let ActiveBook::Loaded(loaded) = &mut book {
-            loaded.jump = Some(String::from("3"));
+            loaded.jump_digits = Some(String::from("3"));
             loaded.reading.jump_to_first(Instant::now());
             loaded.reading.record_fault(0, String::from("bad page"));
         }
@@ -1612,7 +1608,7 @@ mod tests {
         let fault_reading =
             faulted.reading.expect("loaded reading status");
         assert_eq!(fault_reading.page_dims, None);
-        assert_eq!(fault_reading.jump, Some("3"));
+        assert_eq!(fault_reading.jump_digits, Some("3"));
 
         if let Some(loaded) = book.take_loaded() {
             loaded.stop_and_join();

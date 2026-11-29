@@ -169,7 +169,7 @@ impl Reading {
 
     #[must_use]
     pub fn page_entry(&self, page: usize) -> &str {
-        self.page_names.page(page)
+        self.page_names.entry(page)
     }
 
     #[must_use]
