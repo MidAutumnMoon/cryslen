@@ -51,21 +51,17 @@ CARGO_PROFILE_RELEASE_LTO=thin
 
 ## Screenshots
 
-|![cryslen full window](https://raw.githubusercontent.com/MidAutumnMoon/cryslen/refs/heads/main/assets/screenshot-2026-10/full.avif)|
+|![cryslen full window](https://raw.githubusercontent.com/MidAutumnMoon/cryslen/refs/heads/main/assets/screenshot-2026-11%20redesign/full.avif)|
 |-|
 |Full window with transparent background. Blur effect is by niri.|
 
-|![cryslen left side](https://raw.githubusercontent.com/MidAutumnMoon/cryslen/refs/heads/main/assets/screenshot-2026-10/left-side.avif)|
+|![cryslen left side](https://raw.githubusercontent.com/MidAutumnMoon/cryslen/refs/heads/main/assets/screenshot-2026-11%20redesign/bottom.avif)|
 |-|
-|From left to right: <br/><br/> - `current page`/`total pages`. <br/> - `immediate parent`/`filename`. <br/> - image dimension <br/> - zoom level|
+|From left to right: <br/><br/>• current/total <br/> • parent/filename <br/> • dimension <br/> • fit mode and zoom level <br/> • Mode indicator <br/><br/>Reading progress at the bottom|
 
-|![cryslen right side](https://raw.githubusercontent.com/MidAutumnMoon/cryslen/refs/heads/main/assets/screenshot-2026-10/right-side.avif)|
+|![cryslen page jump popup](https://raw.githubusercontent.com/MidAutumnMoon/cryslen/refs/heads/main/assets/screenshot-2026-11%20redesign/jump.avif)|
 |-|
-|Mode indicators|
-
-|![cryslen page jump popup](https://raw.githubusercontent.com/MidAutumnMoon/cryslen/refs/heads/main/assets/screenshot-2026-11/page-jump-popup.avif)|
-|-|
-|The `:` page jump popup. Background is dimmed.|
+|Page jump menu (key `:`). Background is dimmed.|
 
 **Extremely snappy skimming:**
 
