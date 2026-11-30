@@ -1,7 +1,6 @@
 //! Downscaled page derivation and thumbnail RGBA/WebP generation.
 
 use std::borrow::Cow;
-use std::thread;
 
 use bytemuck::Pod;
 use fast_image_resize::FilterType;
@@ -12,7 +11,6 @@ use fast_image_resize::pixels::PixelComponent;
 
 use crate::image::color;
 use crate::image::color::YuvMatrix;
-use crate::image::decode::webp;
 use crate::image::pixels;
 use crate::image::pixels::Depth;
 use crate::image::pixels::EncodedThumb;
@@ -77,6 +75,8 @@ pub fn derive_thumb(
     page: &Image,
     max_threads: usize,
 ) -> eros::Result<EncodedThumb> {
+    use crate::image::decode::webp;
+
     let thumb = derive_to_box(
         page,
         (THUMB_EDGE, THUMB_EDGE),
@@ -532,6 +532,8 @@ where
         Copy + Default + PartialEq + Pod + PixelComponent + Send + Sync,
     Pixel<Sample, Sample, 1>: PixelTrait,
 {
+    use std::thread;
+
     let Some((&first, rest)) = jobs.split_first() else {
         return Ok(Vec::new());
     };
@@ -661,12 +663,7 @@ where
 )]
 mod tests {
     use super::*;
-    use crate::image::decode::webp as webp_decode;
     use crate::image::pixels::Format;
-    use crate::image::pixels::Matrix;
-    use crate::image::pixels::WideDepth;
-    use crate::image::pixels::YuvSpec;
-    use crate::testkit;
     use crate::testkit::TEST_FIT_BOX;
 
     fn pixel_count(width: u32, height: u32) -> usize {
@@ -696,6 +693,10 @@ mod tests {
         subsampling: Subsampling,
         values: [u16; 4],
     ) -> Image {
+        use crate::image::pixels::Matrix;
+        use crate::image::pixels::WideDepth;
+        use crate::image::pixels::YuvSpec;
+
         let ((_, _), (chroma_width, chroma_height)) =
             pixels::plane_dims((width, height), subsampling);
         let plane = |samples: usize, value: u16| {
@@ -790,6 +791,9 @@ mod tests {
 
     #[test]
     fn derive_keeps_yuv_plane_values() {
+        use crate::image::pixels::Matrix;
+        use crate::testkit;
+
         let page = flat_yuv_page(
             4000,
             100,
@@ -828,6 +832,9 @@ mod tests {
 
     #[test]
     fn derive_thumb_converts_planar_pages_to_8bit_srgb() {
+        use crate::image::decode::webp as webp_decode;
+        use crate::image::pixels::WideDepth;
+
         let assert_rgba_close =
             |bytes: &[u8], expected: [u8; 4], tol: u8| {
                 for pixel in bytes.as_chunks::<4>().0 {

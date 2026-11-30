@@ -12,33 +12,20 @@ use egui_glow::glow;
 use egui_glow::glow::Context;
 use egui_glow::glow::Framebuffer;
 use egui_glow::glow::HasContext as _;
-use egui_glow::glow::PixelUnpackData;
 use egui_glow::glow::Texture;
 use egui_glow::glow::UniformLocation;
 use indoc::indoc;
 
 use crate::image::pixels::Transfer;
 use crate::render::program;
-use crate::render::program::ALPHA_SAMPLER_UNIT;
 use crate::render::program::BASE_MIP_LEVEL;
-use crate::render::program::CB_SAMPLER_UNIT;
-use crate::render::program::CR_SAMPLER_UNIT;
 use crate::render::program::DrawSource;
 use crate::render::program::DrawTarget;
-use crate::render::program::FIRST_VERTEX_INDEX;
-use crate::render::program::FULLSCREEN_VERTEX_SHADER_SOURCE;
-use crate::render::program::GLSL_BAYER4;
-use crate::render::program::GLSL_TRANSFER_HEADER;
 use crate::render::program::GLSL_VERSION;
-use crate::render::program::NO_BORDER;
-use crate::render::program::PixelLayout;
-use crate::render::program::QUAD_VERTEX_COUNT;
 use crate::render::program::QuadUniforms;
-use crate::render::program::RGBA_OR_LUMA_SAMPLER_UNIT;
 use crate::render::program::SeatGeometry;
 use crate::render::program::ShaderPipeline;
 use crate::render::program::StubTextures;
-use crate::render::program::VERTEX_SHADER_SOURCE;
 use crate::render::program::YuvUniforms;
 
 const MINIFY_SCALE_TOLERANCE: f64 = 1e-3;
@@ -465,6 +452,13 @@ impl Resampler {
         gl: Arc<Context>,
         max_texture_edge: i32,
     ) -> eros::Result<Self> {
+        use crate::render::program::ALPHA_SAMPLER_UNIT;
+        use crate::render::program::CB_SAMPLER_UNIT;
+        use crate::render::program::CR_SAMPLER_UNIT;
+        use crate::render::program::FULLSCREEN_VERTEX_SHADER_SOURCE;
+        use crate::render::program::GLSL_TRANSFER_HEADER;
+        use crate::render::program::RGBA_OR_LUMA_SAMPLER_UNIT;
+
         let horizontal_mono_program = link_ewa_program(
             Arc::clone(&gl),
             FULLSCREEN_VERTEX_SHADER_SOURCE,
@@ -696,6 +690,10 @@ impl Resampler {
     ) -> bool {
         use core::slice as slice_ext;
 
+        use crate::render::program::FIRST_VERTEX_INDEX;
+        use crate::render::program::PixelLayout;
+        use crate::render::program::QUAD_VERTEX_COUNT;
+
         const ONE_TEXEL_PER_STEP: (f64, f64) = (1.0, 1.0);
 
         let scratch_dims = (slice.width_px, slice.source_row_count());
@@ -881,6 +879,9 @@ fn create_vertical_program(
     samplers: &[(i32, &str)],
     debug_name: &str,
 ) -> eros::Result<VerticalProgram> {
+    use crate::render::program::GLSL_BAYER4;
+    use crate::render::program::VERTEX_SHADER_SOURCE;
+
     let gl_program = link_ewa_program(
         gl,
         VERTEX_SHADER_SOURCE,
@@ -915,6 +916,9 @@ fn allocate_scratch_texture(
     dims: (i32, i32),
     spec: &ScratchTargetSpec,
 ) -> Texture {
+    use crate::render::program::NO_BORDER;
+    use egui_glow::glow::PixelUnpackData;
+
     // SAFETY: Context is current; caller keeps `dims` within `1..=max_texture_edge`.
     unsafe {
         let texture = existing.unwrap_or_else(|| {
@@ -1097,6 +1101,9 @@ fn ewa_rank2_lut() -> [[f32; EWA_RANK]; EWA_LUT_TEXEL_COUNT] {
 }
 
 fn upload_ewa_lut(gl: &Context) -> Texture {
+    use crate::render::program::NO_BORDER;
+    use egui_glow::glow::PixelUnpackData;
+
     let lut = ewa_rank2_lut();
     // SAFETY: Context is current; `lut` holds `EWA_LUT_TEXEL_COUNT` RG floats.
     unsafe {

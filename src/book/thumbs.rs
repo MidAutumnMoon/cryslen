@@ -3,10 +3,8 @@
 //! lightweight `ThumbHandle` handle shared between UI reads and worker writes.
 
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
 use std::fs;
 use std::fs::File;
-use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::ops::RangeInclusive;
 use std::path::Path;
@@ -15,25 +13,17 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use parking_lot::Mutex;
-use redb::Builder;
-use redb::ConcurrencyMode;
 use redb::Database;
+use redb::Error as RedbError;
 use redb::ReadOnlyTable;
 use redb::ReadTransaction;
 use redb::ReadableDatabase as _;
 use redb::ReadableTable as _;
 use redb::Table;
 use redb::TableDefinition;
-use redb::TableError;
-use redb::backends::FileBackend;
 
-use crate::book::catalog;
-use crate::image::decode::webp;
-use crate::image::pixels;
 use crate::image::pixels::EncodedThumb;
 use crate::image::pixels::Format;
-use crate::image::pixels::PageInfo;
-use crate::image::pixels::THUMB_EDGE;
 use crate::image::pixels::ThumbImage;
 
 const THUMB_PACK_CAP_BYTES: u64 = 512 * 1024 * 1024;
@@ -158,6 +148,8 @@ impl ThumbHandle {
 
     #[must_use]
     pub fn load(&self, page: usize) -> Option<ThumbImage> {
+        use crate::image::pixels;
+
         let pending = {
             let state = self.state.lock();
             if let Some(pending) = state.pending.get(&page) {
@@ -238,7 +230,9 @@ impl ThumbHandle {
         &self,
         now_secs: u64,
         cap_bytes: u64,
-    ) -> Result<(), redb::Error> {
+    ) -> Result<(), RedbError> {
+        use std::collections::btree_map::Entry;
+
         let _flush_guard = self.flush_lock.lock();
         let (items, pruned_once): (Vec<(usize, EncodedThumb)>, bool) = {
             let state = self.state.lock();
@@ -333,6 +327,10 @@ fn decode_thumb_image(
     format: Format,
     webp_bytes: &[u8],
 ) -> Option<ThumbImage> {
+    use crate::image::decode::webp;
+    use crate::image::pixels::PageInfo;
+    use crate::image::pixels::THUMB_EDGE;
+
     let (dims, rgba) = webp::decode_rgba_bounded(webp_bytes, THUMB_EDGE)
         .inspect_err(|error| {
             tracing::debug!(%error, "thumb webp decode failed");
@@ -383,6 +381,7 @@ fn open_or_recreate(path: &Path) -> Option<Database> {
 }
 
 fn open_regular_file(path: &Path) -> Option<File> {
+    use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt as _;
 
     match fs::symlink_metadata(path) {
@@ -415,7 +414,11 @@ fn open_regular_file(path: &Path) -> Option<File> {
         .ok()
 }
 
-fn open_and_verify(file: File) -> Result<Database, redb::Error> {
+fn open_and_verify(file: File) -> Result<Database, RedbError> {
+    use redb::Builder;
+    use redb::ConcurrencyMode;
+    use redb::backends::FileBackend;
+
     let database = Builder::new()
         .set_cache_size(THUMB_DATABASE_CACHE_BYTES)
         .set_concurrency_mode(ConcurrencyMode::MultiWriter)
@@ -432,7 +435,7 @@ fn scan_book(
     database: &Database,
     book_key: [u8; 16],
     page_count: usize,
-) -> Result<(Vec<bool>, Option<u64>), redb::Error> {
+) -> Result<(Vec<bool>, Option<u64>), RedbError> {
     let mut present = vec![false; page_count];
     let read_transaction = database.begin_read()?;
     let books = open_if_exists(&read_transaction, BOOKS_TABLE)?;
@@ -458,11 +461,13 @@ fn scan_book(
 fn open_if_exists<Key, Value>(
     read_transaction: &ReadTransaction,
     definition: TableDefinition<'_, Key, Value>,
-) -> Result<Option<ReadOnlyTable<Key, Value>>, redb::Error>
+) -> Result<Option<ReadOnlyTable<Key, Value>>, RedbError>
 where
     Key: redb::Key + 'static,
     Value: redb::Value + 'static,
 {
+    use redb::TableError;
+
     match read_transaction.open_table(definition) {
         Ok(table) => Ok(Some(table)),
         Err(TableError::TableDoesNotExist(_)) => Ok(None),
@@ -480,7 +485,7 @@ fn touch_book_last_used(
     database: &Database,
     book_key: [u8; 16],
     now_secs: u64,
-) -> Result<(), redb::Error> {
+) -> Result<(), RedbError> {
     let write_transaction = database.begin_write()?;
     let mut updated = false;
     {
@@ -505,7 +510,7 @@ fn prune_old_books(
     thumbs_table: &mut Table<'_, ([u8; 16], u32), StoredThumb<'_>>,
     keep_key: [u8; 16],
     cap_bytes: u64,
-) -> Result<(), redb::Error> {
+) -> Result<(), RedbError> {
     let mut entries = Vec::new();
     let mut total_bytes = 0_u64;
     for entry in books_table.iter()? {
@@ -581,6 +586,7 @@ fn book_key(
     archive: bool,
     names: &[String],
 ) -> Option<[u8; 16]> {
+    use crate::book::catalog;
     use xxhash_rust::xxh3::Xxh3;
 
     const KEY_FIELD_SEPARATOR: &[u8] = b"\0";
@@ -650,15 +656,13 @@ fn make_dir(path: &Path) -> Option<()> {
     reason = "a panic in test code is inconsequential"
 )]
 mod tests {
-    use tempfile::TempDir;
-
     use super::*;
     use crate::image::pixels::Image;
-    use crate::image::pixels::RGBA_BYTES_PER_PIXEL;
-    use crate::image::pixels::Transfer;
-    use crate::image::resample;
 
     fn rgba_page(width: u32, height: u32) -> Image {
+        use crate::image::pixels::RGBA_BYTES_PER_PIXEL;
+        use crate::image::pixels::Transfer;
+
         let bytes = (0..(width as usize)
             * (height as usize)
             * RGBA_BYTES_PER_PIXEL)
@@ -673,6 +677,9 @@ mod tests {
     #[test]
     fn thumb_pack_roundtrips_recovers_corrupt_db_shares_multiwriter_and_prunes()
      {
+        use crate::image::resample;
+        use tempfile::TempDir;
+
         let dir = TempDir::new().expect("temp dir");
         let root = dir.path().join("cache");
         let store = ThumbStore::open_at(&root).expect("store");

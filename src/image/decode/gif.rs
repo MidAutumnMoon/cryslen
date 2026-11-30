@@ -3,12 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::image::pixels;
-use crate::image::pixels::Format;
 use crate::image::pixels::Image;
-use crate::image::pixels::MAX_PIXELS;
-use crate::image::pixels::RGBA_BYTES_PER_PIXEL;
-use crate::image::pixels::Transfer;
+use image::Frames;
 
 /// Pass count. `Finite` counts total passes, including the first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +25,7 @@ pub struct Frame {
 pub struct Animation {
     bytes: Arc<[u8]>,
     loops: Loops,
-    frames: image::Frames<'static>,
+    frames: Frames<'static>,
 }
 
 impl Animation {
@@ -46,6 +42,9 @@ impl Animation {
 
     /// `None` means the pass ended.
     pub fn next_frame(&mut self) -> Option<eros::Result<Frame>> {
+        use crate::image::pixels::Format;
+        use crate::image::pixels::Transfer;
+
         let frame = match self.frames.next() {
             None => return None,
             Some(Ok(frame)) => frame,
@@ -69,6 +68,9 @@ impl Animation {
 pub(super) fn decode(bytes: &[u8]) -> eros::Result<Image> {
     use std::io::Cursor;
 
+    use crate::image::pixels;
+    use crate::image::pixels::Format;
+    use crate::image::pixels::Transfer;
     use image::DynamicImage;
     use image::ImageDecoder as _;
     use image::ImageFormat;
@@ -93,7 +95,9 @@ pub(super) fn decode(bytes: &[u8]) -> eros::Result<Image> {
 fn has_multiple_frames(bytes: &[u8]) -> bool {
     use std::io::Cursor;
 
-    let mut options = gif::DecodeOptions::new();
+    use gif::DecodeOptions;
+
+    let mut options = DecodeOptions::new();
     options.skip_frame_decoding(true);
     let Ok(mut decoder) = options.read_info(Cursor::new(bytes)) else {
         return false;
@@ -102,11 +106,12 @@ fn has_multiple_frames(bytes: &[u8]) -> bool {
         && matches!(decoder.next_frame_info(), Ok(Some(_)))
 }
 
-fn open_gif_frames(
-    bytes: Arc<[u8]>,
-) -> eros::Result<image::Frames<'static>> {
+fn open_gif_frames(bytes: Arc<[u8]>) -> eros::Result<Frames<'static>> {
     use std::io::Cursor;
 
+    use crate::image::pixels;
+    use crate::image::pixels::MAX_PIXELS;
+    use crate::image::pixels::RGBA_BYTES_PER_PIXEL;
     use image::AnimationDecoder as _;
     use image::ImageDecoder as _;
     use image::Limits;
@@ -164,12 +169,12 @@ fn gif_loops(bytes: &[u8]) -> eros::Result<Loops> {
 )]
 mod tests {
     use super::*;
-    use crate::image::decode::codec;
-    use crate::image::pixels::Pixels;
     use crate::testkit;
     use image::codecs::gif::Repeat;
 
     fn first_pixel(image: &Image) -> [u8; 4] {
+        use crate::image::pixels::Pixels;
+
         let Pixels::Rgba8(bytes) = image.pixels() else {
             panic!("a gif frame decodes to rgba");
         };
@@ -180,6 +185,8 @@ mod tests {
 
     #[test]
     fn still_vs_animated_gif_detection() {
+        use crate::image::decode::codec;
+
         let still = testkit::tiny_gif(2, 2, [10, 20, 30]);
         let decoded_still =
             codec::decode(&still, "still.gif").expect("still gif decodes");

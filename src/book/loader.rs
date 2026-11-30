@@ -6,14 +6,11 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::fmt::Display;
-use std::mem::DropGuard;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
-use std::thread::Builder;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -23,15 +20,11 @@ use parking_lot::Condvar;
 use parking_lot::Mutex;
 
 use crate::book::catalog::Direction;
-use crate::book::source;
 use crate::book::source::Source;
 use crate::book::thumbs::ThumbHandle;
-use crate::image::decode::codec;
-use crate::image::decode::codec::DecodeOutcome;
 use crate::image::pixels::Image;
 use crate::image::pixels::ImageLimits;
 use crate::image::pixels::TargetRole;
-use crate::image::resample;
 
 const DEFAULT_CPU_THREADS: usize = 2;
 
@@ -81,6 +74,8 @@ impl DecodePool {
         initial_plan: WorkPlan,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
+        use std::thread::Builder;
+
         let (worker_count, budget) =
             ThreadBudget::for_cpus(available_parallelism());
         let (event_sender, events) = crossbeam_channel::unbounded();
@@ -159,6 +154,8 @@ impl Drop for DecodePool {
 }
 
 fn available_parallelism() -> usize {
+    use std::num::NonZeroUsize;
+
     thread::available_parallelism()
         .map_or(DEFAULT_CPU_THREADS, NonZeroUsize::get)
 }
@@ -622,6 +619,8 @@ impl Shared {
         source: &'source Image,
         threads: usize,
     ) -> Option<Cow<'source, Image>> {
+        use crate::image::resample;
+
         let started = Instant::now();
         match resample::derive(source, role, self.limits, threads) {
             Ok(derived) => {
@@ -706,6 +705,10 @@ impl Shared {
 }
 
 fn decode_page_source(shared: &Shared, job: &PageJob) -> Option<Image> {
+    use crate::book::source;
+    use crate::image::decode::codec;
+    use crate::image::decode::codec::DecodeOutcome;
+
     let page = job.page;
     let bytes = shared.read_source(page)?;
     let Some(name) = shared.source.name(page) else {
@@ -779,6 +782,8 @@ fn record_missing_thumb(
     image: &Image,
     threads: usize,
 ) {
+    use crate::image::resample;
+
     let Some(thumbs) = &shared.thumbs else {
         return;
     };
@@ -871,6 +876,8 @@ fn produce_page(shared: &Shared, job: &PageJob) {
 }
 
 fn worker_loop(shared: &Shared) {
+    use std::mem::DropGuard;
+
     let _exit_guard = DropGuard::new((), |()| shared.on_worker_exit());
     while let Some(job) = shared.next_job() {
         let _job_guard =
@@ -893,16 +900,12 @@ fn worker_loop(shared: &Shared) {
 )]
 mod tests {
     use std::fs;
-    use std::path::Path;
-    use std::time::Duration;
 
     use tempfile::TempDir;
 
     use super::*;
     use crate::book::thumbs::ThumbStore;
-    use crate::image::pixels::THUMB_EDGE;
     use crate::testkit;
-    use crate::testkit::TEST_FIT_BOX;
 
     const UNSCALED_FIT_EDGE: u32 = 1400;
 
@@ -1043,6 +1046,8 @@ mod tests {
 
     #[test]
     fn an_archive_serves_fit_and_records_thumb() {
+        use std::path::Path;
+
         let cache_dir = TempDir::new().expect("cache dir");
         let store = ThumbStore::open_at(cache_dir.path()).expect("store");
         let source = Arc::new(
@@ -1080,6 +1085,9 @@ mod tests {
 
     #[test]
     fn fit_delivery_records_scaled_thumb_and_native_cache_serves_full() {
+        use crate::image::pixels::THUMB_EDGE;
+        use crate::testkit::TEST_FIT_BOX;
+
         const PAGE_WIDTH: u32 = TEST_FIT_BOX.0 + 40;
         const PAGE_HEIGHT: u32 = 100;
 
@@ -1179,6 +1187,8 @@ mod tests {
 
     #[test]
     fn a_fit_leaving_plan_is_served_again_when_readded() {
+        use std::time::Duration;
+
         const REDUNDANT_DELIVERY_WAIT: Duration =
             Duration::from_millis(50);
 
@@ -1219,6 +1229,8 @@ mod tests {
 
     #[test]
     fn unready_archive_slots_do_not_starve_and_wake_when_filled() {
+        use std::time::Duration;
+
         const WORKER_PARK_SETTLE: Duration = Duration::from_millis(20);
 
         let names = ["p000.png", "p001.png", "p002.png"]

@@ -278,7 +278,6 @@ impl<Item: Slot> SlotTable<Item> {
 )]
 mod tests {
     use super::*;
-    use crate::image::pixels::Format;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct TestSlot {
@@ -308,6 +307,8 @@ mod tests {
         bytes: usize,
         tag: &'static str,
     ) -> TestSlot {
+        use crate::image::pixels::Format;
+
         TestSlot {
             dims,
             info: PageInfo {

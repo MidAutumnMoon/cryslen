@@ -8,8 +8,7 @@ use jxl::api::JxlParallelRunnerFun;
 use jxl::error::Error as JxlError;
 use jxl::error::Result as JxlResult;
 
-use crate::image::pixels;
-use crate::image::pixels::Image;
+use crate::image::pixels::Format;
 
 use super::codec::DecodeOutcome;
 
@@ -31,8 +30,9 @@ pub(super) fn decode(
     use jxl::api::JxlOutputBuffer;
     use jxl::api::JxlPixelFormat;
 
+    use crate::image::pixels;
     use crate::image::pixels::Depth;
-    use crate::image::pixels::Format;
+    use crate::image::pixels::Image;
     use crate::image::pixels::Transfer;
 
     if cancel.load(Ordering::Relaxed) {
@@ -158,10 +158,10 @@ pub(super) fn decode(
 }
 
 fn canceled_error() -> JxlError {
-    use std::io;
+    use std::io::Error;
     use std::io::ErrorKind;
 
-    JxlError::IOError(io::Error::new(ErrorKind::Interrupted, "canceled"))
+    JxlError::IOError(Error::new(ErrorKind::Interrupted, "canceled"))
 }
 
 /// Scoped-thread runner. A failing task fails the whole run, which is
@@ -270,14 +270,14 @@ impl JxlParallelRunner for Pool<'_> {
 mod tests {
     use super::*;
     use crate::image::decode::codec;
-    use crate::image::pixels::Format;
-    use crate::image::pixels::Pixels;
-    use crate::image::pixels::SamplePlanes;
 
     // wide.jxl and animated.jxl are verbatim copies of exif.jxl and
     // 5_frames_numbered_jxli.jxl from jxl 0.8.0's tests/testdata.
     #[test]
     fn jxl_fixtures_decode() {
+        use crate::image::pixels::Pixels;
+        use crate::image::pixels::SamplePlanes;
+
         let gray = codec::decode(
             include_bytes!("../../../tests/fixtures/gray.jxl"),
             "a.jxl",

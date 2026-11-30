@@ -1,6 +1,5 @@
 //! 7z block scheduling, LZMA dictionary peak estimation, and `/proc/meminfo` memory guard.
 
-use std::fs;
 use std::num::NonZeroUsize;
 
 use sevenz_rust2::Archive;
@@ -173,6 +172,8 @@ fn parse_mem_available_bytes(meminfo: &str) -> Option<u64> {
 }
 
 pub(super) fn mem_available_bytes() -> Option<u64> {
+    use std::fs;
+
     parse_mem_available_bytes(&fs::read_to_string("/proc/meminfo").ok()?)
 }
 

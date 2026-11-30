@@ -15,13 +15,11 @@ use libwebp_sys::WebPAnimDecoder;
 use libwebp_sys::WebPAnimDecoderOptions;
 use libwebp_sys::WebPAnimInfo;
 use libwebp_sys::WebPBitstreamFeatures;
-use libwebp_sys::WebPData;
 use libwebp_sys::WebPDecoderConfig;
 
 use crate::image::pixels;
 use crate::image::pixels::Format;
 use crate::image::pixels::Image;
-use crate::image::pixels::SamplePlanes;
 use crate::image::pixels::Subsampling;
 
 /// `features.format` value for lossy VP8 bitstreams (`decode.h`).
@@ -214,6 +212,7 @@ fn decode_yuv(
     use libwebp_sys::WebPYUVABuffer;
 
     use crate::image::pixels::Matrix;
+    use crate::image::pixels::SamplePlanes;
     use crate::image::pixels::Transfer;
     use crate::image::pixels::YuvSpec;
 
@@ -412,6 +411,7 @@ impl<'bytes> AnimDecoderGuard<'bytes> {
         options: &WebPAnimDecoderOptions,
     ) -> eros::Result<Self> {
         use libwebp_sys::WebPAnimDecoderNew;
+        use libwebp_sys::WebPData;
 
         let data = WebPData {
             bytes: bytes.as_ptr(),
@@ -537,8 +537,6 @@ fn find_exif_chunk(bytes: &[u8]) -> Option<&[u8]> {
 mod tests {
     use super::*;
     use crate::image::decode::codec;
-    use crate::image::pixels::Matrix;
-    use crate::image::pixels::Pixels;
 
     fn encode_rgba(
         width: u32,
@@ -706,6 +704,10 @@ mod tests {
 
     #[test]
     fn webp_decodes_yuv_rgba_and_animation() {
+        use crate::image::pixels::Matrix;
+        use crate::image::pixels::Pixels;
+        use crate::image::pixels::SamplePlanes;
+
         let lossy =
             encode_rgba(5, 3, &[200_u8, 120, 60, 255].repeat(15), false);
         let decoded_lossy =

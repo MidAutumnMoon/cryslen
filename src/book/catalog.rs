@@ -271,13 +271,9 @@ fn compare_digit_runs(left: &[u8], right: &[u8]) -> Ordering {
     reason = "a panic in test code is inconsequential"
 )]
 mod tests {
-    use std::fs::File;
-
     use tempfile::TempDir;
-    use zip::ZipWriter;
 
     use super::*;
-    use crate::testkit;
 
     #[test]
     fn page_names_clamps_out_of_bounds_lookup() {
@@ -461,6 +457,8 @@ mod tests {
 
     #[test]
     fn sibling_books_step_between_their_own_kind() {
+        use crate::testkit;
+
         let parent = TempDir::new().expect("create temp dir");
         let volume = |name: &str| {
             let dir = parent.path().join(name);
@@ -496,8 +494,10 @@ mod tests {
 
         let shelf = TempDir::new().expect("create temp dir");
         let write_cbz = |name: &str| {
+            use std::fs::File;
             use std::io::Write as _;
 
+            use zip::ZipWriter;
             use zip::write::SimpleFileOptions;
 
             let path = shelf.path().join(name);

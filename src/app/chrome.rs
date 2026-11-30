@@ -13,7 +13,6 @@ use egui::Rect;
 use egui::Shadow;
 use egui::Stroke;
 use egui::TextFormat;
-use egui::epaint::text::VariationCoords;
 use egui::text::LayoutJob;
 
 use crate::app::input;
@@ -623,6 +622,8 @@ fn paint_jump_card(
 }
 
 fn primary_format(font: FontId) -> TextFormat {
+    use egui::epaint::text::VariationCoords;
+
     TextFormat {
         coords: VariationCoords::new([(b"wght", PRIMARY_FONT_WEIGHT)]),
         ..TextFormat::simple(font, TEXT_PRIMARY)

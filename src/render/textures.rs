@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use bytemuck::Pod;
 use egui_glow::glow;
 use egui_glow::glow::Context;
 use egui_glow::glow::HasContext as _;
@@ -16,14 +17,10 @@ use egui_glow::glow::UniformLocation;
 use indoc::indoc;
 
 use crate::image::color;
-use crate::image::color::YuvMatrix;
-use crate::image::pixels;
 use crate::image::pixels::Depth;
 use crate::image::pixels::Image;
 use crate::image::pixels::PageInfo;
 use crate::image::pixels::Pixels;
-use crate::image::pixels::SamplePlanes;
-use crate::image::pixels::THUMB_EDGE;
 use crate::image::pixels::TargetRole;
 use crate::image::pixels::TextureFault;
 use crate::image::pixels::ThumbImage;
@@ -33,31 +30,17 @@ use crate::render::cache::InsertOutcome;
 use crate::render::cache::Role;
 use crate::render::cache::Slot;
 use crate::render::cache::SlotTable;
-use crate::render::ewa;
 use crate::render::ewa::Resampler;
 use crate::render::program;
-use crate::render::program::ALPHA_SAMPLER_UNIT;
 use crate::render::program::BASE_MIP_LEVEL;
-use crate::render::program::CB_SAMPLER_UNIT;
-use crate::render::program::CR_SAMPLER_UNIT;
 use crate::render::program::DrawSource;
 use crate::render::program::DrawTarget;
 use crate::render::program::EmptyVao;
-use crate::render::program::FIRST_VERTEX_INDEX;
-use crate::render::program::GLSL_BAYER4;
-use crate::render::program::GLSL_TRANSFER_HEADER;
-use crate::render::program::GLSL_VERSION;
-use crate::render::program::NO_BORDER;
-use crate::render::program::PIXEL_LAYOUT_MONO;
 use crate::render::program::PixelLayout;
-use crate::render::program::QUAD_VERTEX_COUNT;
 use crate::render::program::QuadUniforms;
-use crate::render::program::RGBA_OR_LUMA_SAMPLER_UNIT;
 use crate::render::program::SeatGeometry;
 use crate::render::program::ShaderPipeline;
 use crate::render::program::StubTextures;
-use crate::render::program::VERTEX_SHADER_SOURCE;
-use crate::render::program::YuvTexture;
 use crate::render::program::YuvUniforms;
 
 const RGBA_BYTES_PER_PIXEL: usize = 4;
@@ -184,6 +167,15 @@ struct Pipeline {
 }
 
 fn create_pipeline(gl: Arc<Context>) -> eros::Result<Pipeline> {
+    use crate::render::program::ALPHA_SAMPLER_UNIT;
+    use crate::render::program::CB_SAMPLER_UNIT;
+    use crate::render::program::CR_SAMPLER_UNIT;
+    use crate::render::program::GLSL_BAYER4;
+    use crate::render::program::GLSL_TRANSFER_HEADER;
+    use crate::render::program::GLSL_VERSION;
+    use crate::render::program::RGBA_OR_LUMA_SAMPLER_UNIT;
+    use crate::render::program::VERTEX_SHADER_SOURCE;
+
     let shader = program::link(
         gl,
         VERTEX_SHADER_SOURCE,
@@ -305,6 +297,8 @@ pub struct PageRenderer {
 
 impl PageRenderer {
     pub fn new(gl: Arc<Context>) -> eros::Result<Self> {
+        use crate::image::pixels::THUMB_EDGE;
+
         // SAFETY: MAX_TEXTURE_SIZE is a pure query on the current context.
         let gl_max_edge =
             unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) };
@@ -442,6 +436,8 @@ impl PageRenderer {
         clip_size: (u32, u32),
         quads: &[DrawQuad],
     ) {
+        use crate::render::ewa;
+
         let Some(target) = DrawTarget::new(window_size, clip_size) else {
             return;
         };
@@ -529,6 +525,10 @@ fn draw_page(
     seat: SeatGeometry,
     source_per_screen_px: (f64, f64),
 ) {
+    use crate::render::program::FIRST_VERTEX_INDEX;
+    use crate::render::program::PIXEL_LAYOUT_MONO;
+    use crate::render::program::QUAD_VERTEX_COUNT;
+
     // SAFETY: Context is current; `pipeline` and `page_texture` own live objects
     // and `begin_frame` bound the empty VAO.
     unsafe {
@@ -656,7 +656,7 @@ fn magnification_filter(
     }
 }
 
-trait GlSample: bytemuck::Pod {
+trait GlSample: Pod {
     const INTERNAL_FORMAT: u32;
     const PIXEL_TYPE: u32;
 }
@@ -683,6 +683,8 @@ fn upload_rgba(
     texture_dims: (u32, u32),
     magnification: MagnificationFilter,
 ) -> Texture {
+    use crate::render::program::NO_BORDER;
+
     assert_eq!(
         data.len(),
         texture_dims.0 as usize
@@ -756,6 +758,8 @@ fn upload_plane<Sample>(
 where
     Sample: GlSample,
 {
+    use crate::render::program::NO_BORDER;
+
     assert_eq!(
         samples.len(),
         plane_dims.0 as usize * plane_dims.1 as usize,
@@ -801,6 +805,9 @@ fn upload_gray_layout<Sample>(
 where
     Sample: GlSample,
 {
+    use crate::image::color::YuvMatrix;
+    use crate::render::program::YuvTexture;
+
     const UNUSED_CHROMA_UV_PER_LUMA_TEXEL: (f64, f64) = (1.0, 1.0);
 
     let luma_texture = upload_plane(gl, luma, texture_dims, magnification);
@@ -844,6 +851,9 @@ fn upload_yuv_layout<Sample>(
 where
     Sample: GlSample,
 {
+    use crate::image::pixels;
+    use crate::render::program::YuvTexture;
+
     let ((luma_width, luma_height), (chroma_width, chroma_height)) =
         pixels::plane_dims(texture_dims, spec.subsampling);
     let luma_texture =
@@ -887,6 +897,8 @@ where
 }
 
 fn upload_page_texture(gl: Arc<Context>, image: &Image) -> PageTexture {
+    use crate::image::pixels::SamplePlanes;
+
     let texture_dims = (image.width(), image.height());
     let page_dims = image.page_dims();
     let magnification = magnification_filter(texture_dims, page_dims);

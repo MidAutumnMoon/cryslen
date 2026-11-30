@@ -13,14 +13,12 @@ use crate::app::layout::FitMode;
 use crate::app::layout::ReadingMode;
 use crate::app::layout::Spread;
 use crate::app::layout::Viewport;
-use crate::book::catalog;
 use crate::book::catalog::Direction;
 use crate::book::catalog::PageNames;
 use crate::book::loader::Request;
 use crate::book::loader::WorkPlan;
 use crate::image::pixels::ImageLimits;
 use crate::image::pixels::TargetRole;
-use crate::image::resample;
 use crate::render::cache::EvictionPriority;
 use crate::render::cache::Role;
 use crate::render::cache::Slot;
@@ -117,6 +115,8 @@ impl Reading {
         fit_mode: FitMode,
         has_thumbs: bool,
     ) -> (Self, WorkPlan) {
+        use crate::book::catalog;
+
         let book_name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned());
@@ -288,6 +288,8 @@ impl Reading {
 
     #[must_use]
     pub fn sibling(&self, direction: Direction) -> Option<PathBuf> {
+        use crate::book::catalog;
+
         catalog::sibling(&self.path, self.is_archive, direction)
     }
 
@@ -908,6 +910,8 @@ fn full_wanted(
     page_dims: (u32, u32),
     limits: ImageLimits,
 ) -> bool {
+    use crate::image::resample;
+
     const ROUNDING_MARGIN_PX: f64 = 1.0;
 
     let fit_dims = resample::fit_dims(page_dims, limits.fit_box());

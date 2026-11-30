@@ -3,22 +3,16 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::thread::Builder;
 use std::time::Duration;
 use std::time::Instant;
 
 use crossbeam_channel::Receiver;
-use crossbeam_channel::TryRecvError;
+use crossbeam_channel::Sender;
 
-use crate::book::source;
-use crate::image::decode::gif;
 use crate::image::decode::gif::Animation;
 use crate::image::decode::gif::Frame;
-use crate::image::decode::gif::Loops;
 use crate::image::pixels::Image;
 use crate::image::pixels::ImageLimits;
-use crate::image::pixels::TargetRole;
-use crate::image::resample;
 
 /// Below this a GIF delay is a stuck frame.
 const MIN_FRAME_DELAY: Duration = Duration::from_millis(20);
@@ -51,6 +45,8 @@ impl GifPlayer {
         limits: ImageLimits,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
+        use std::thread::Builder;
+
         let (sender, receiver) = crossbeam_channel::bounded(1);
         let waiting_wake = Arc::new(AtomicBool::new(false));
         let producer_wake = Arc::clone(&waiting_wake);
@@ -103,6 +99,8 @@ impl GifPlayer {
     }
 
     fn try_pop_frame(&mut self, now: Instant) -> Option<GifTick> {
+        use crossbeam_channel::TryRecvError;
+
         match self.receiver.try_recv() {
             Ok(ProducerMessage::Frame(frame)) => {
                 let next_due = now + frame_delay(frame.delay);
@@ -137,10 +135,15 @@ fn frame_delay(delay: Duration) -> Duration {
 fn run_producer(
     bytes: &Arc<[u8]>,
     limits: ImageLimits,
-    sender: &crossbeam_channel::Sender<ProducerMessage>,
+    sender: &Sender<ProducerMessage>,
     waiting_wake: &AtomicBool,
     wake: &dyn Fn(),
 ) {
+    use crate::book::source;
+    use crate::image::decode::gif;
+    use crate::image::pixels::TargetRole;
+    use crate::image::resample;
+
     const PLAYBACK_RESAMPLE_THREADS: usize = 1;
 
     let emit = |message: ProducerMessage| -> bool {
@@ -221,6 +224,8 @@ impl PlaybackSession {
     }
 
     fn should_repeat(&self) -> bool {
+        use crate::image::decode::gif::Loops;
+
         match self.animation.loops() {
             Loops::Infinite => true,
             Loops::Finite(total_passes) => self.passes < total_passes,
@@ -235,13 +240,12 @@ impl PlaybackSession {
     reason = "a panic in test code is inconsequential"
 )]
 mod tests {
-    use image::codecs::gif::Repeat;
-
     use super::*;
-    use crate::image::pixels::Pixels;
     use crate::testkit;
 
     fn first_pixel(image: &Image) -> [u8; 4] {
+        use crate::image::pixels::Pixels;
+
         let Pixels::Rgba8(bytes) = image.pixels() else {
             panic!("a gif frame decodes to rgba");
         };
@@ -262,6 +266,8 @@ mod tests {
 
     #[test]
     fn animation_frames_stream_in_order_and_loop() {
+        use image::codecs::gif::Repeat;
+
         let colors =
             [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
         let bytes: Arc<[u8]> = Arc::from(testkit::tiny_animated_gif(
@@ -290,6 +296,8 @@ mod tests {
 
     #[test]
     fn a_finite_animation_finishes_after_its_last_pass() {
+        use image::codecs::gif::Repeat;
+
         let colors =
             [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
         let bytes: Arc<[u8]> = Arc::from(testkit::tiny_animated_gif(

@@ -1,16 +1,9 @@
 //! Format sniffing, extension matching, and decoder dispatch.
 
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 
 use crate::image::pixels::Format;
 use crate::image::pixels::Image;
-
-use super::avif;
-use super::gif;
-use super::jxl;
-use super::raster;
-use super::webp;
 
 pub enum DecodeOutcome {
     Ready(Image),
@@ -35,6 +28,14 @@ pub fn decode_cancellable(
     max_threads: usize,
     cancel: &AtomicBool,
 ) -> eros::Result<DecodeOutcome> {
+    use std::sync::atomic::Ordering;
+
+    use super::avif;
+    use super::gif;
+    use super::jxl;
+    use super::raster;
+    use super::webp;
+
     if cancel.load(Ordering::Relaxed) {
         return Ok(DecodeOutcome::Canceled);
     }

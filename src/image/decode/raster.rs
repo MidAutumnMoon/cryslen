@@ -1,6 +1,5 @@
 //! Raster still decoders via the `image` crate (JPEG, PNG, BMP, TIFF).
 
-use crate::image::pixels;
 use crate::image::pixels::Format;
 use crate::image::pixels::Image;
 
@@ -14,6 +13,7 @@ pub(super) fn decode(bytes: &[u8], format: Format) -> eros::Result<Image> {
     use image::ImageFormat;
     use image::ImageReader;
 
+    use crate::image::pixels;
     use crate::image::pixels::Transfer;
     use crate::image::pixels::WideDepth;
 
@@ -75,7 +75,6 @@ mod tests {
     use super::*;
     use crate::image::decode::codec;
     use crate::image::pixels::Pixels;
-    use crate::image::pixels::SamplePlanes;
 
     #[test]
     fn encoder_roundtrips() {
@@ -127,6 +126,8 @@ mod tests {
         use image::ImageBuffer;
         use image::ImageFormat;
         use image::Luma;
+
+        use crate::image::pixels::SamplePlanes;
 
         {
             let mut png = Vec::new();
