@@ -135,7 +135,7 @@ pub fn paint(
     use egui::LayerId;
 
     let screen = context.content_rect();
-    if screen.width() <= 0.0 || screen.height() <= 0.0 {
+    if !screen.is_positive() {
         return;
     }
 
@@ -148,28 +148,21 @@ pub fn paint(
         background.rect_filled(screen, 0.0, JUMP_BACKDROP_DIM);
     }
 
-    let bar_top = (screen.bottom() - BAR_HEIGHT).max(screen.top());
-    if show_status_bar {
-        let bar_rect = Rect::from_min_max(
-            Pos2::new(screen.left(), bar_top),
-            screen.max,
-        );
+    let (page_area, bar_rect) = if show_status_bar {
+        let bar_top = (screen.bottom() - BAR_HEIGHT).max(screen.top());
+        let (above, bar) = screen.split_top_bottom_at_y(bar_top);
+        (above, Some(bar))
+    } else {
+        (screen, None)
+    };
+    if let Some(bar_rect) = bar_rect {
         if active_jump.is_none() {
             paint_bottom_feather(&background, bar_rect);
         }
-        paint_status_bar(context, &background, bar_rect, status);
+        paint_status_bar(&background, bar_rect, status);
     }
 
     if let Some((reading, digits)) = active_jump {
-        let page_bottom = if show_status_bar {
-            bar_top
-        } else {
-            screen.bottom()
-        };
-        let page_area = Rect::from_min_max(
-            screen.min,
-            Pos2::new(screen.right(), page_bottom),
-        );
         paint_jump_card(context, page_area, reading, digits, status.mode);
     }
 }
@@ -188,35 +181,25 @@ fn paint_bottom_feather(painter: &Painter, bar_rect: Rect) {
 }
 
 fn paint_status_bar(
-    context: &Context,
     painter: &Painter,
     bar_rect: Rect,
     status: &StatusLine<'_>,
 ) {
     let text_center_y = bar_rect.center().y - BAR_TEXT_UPWARD_BIAS;
-    let right_edge = bar_rect.right() - BAR_SIDE_INSET;
-    let right_group_left = paint_view_group(
-        context,
-        painter,
-        right_edge,
-        text_center_y,
-        status,
-    );
+    let content_x = bar_rect.x_range().shrink(BAR_SIDE_INSET);
+    let right_group_left =
+        paint_view_group(painter, content_x.max, text_center_y, status);
 
-    let left_start = bar_rect.left() + BAR_SIDE_INSET;
     let available_left_width =
-        (right_group_left - SECTION_GAP - left_start).max(0.0);
+        (right_group_left - SECTION_GAP - content_x.min).max(0.0);
     if available_left_width > 0.0 {
-        let left_job = status_content_job(status, available_left_width);
-        let left_galley =
-            context.fonts_mut(|fonts| fonts.layout_job(left_job));
-        paint_shadowed_galley(
+        let left_galley = painter
+            .layout_job(status_content_job(status, available_left_width));
+        paint_centered_galley(
             painter,
-            Pos2::new(
-                left_start,
-                text_center_y - left_galley.size().y / 2.0,
-            ),
             left_galley,
+            content_x.min,
+            text_center_y,
         );
     }
 
@@ -224,49 +207,44 @@ fn paint_status_bar(
         && reading.page_count.get() > 1
     {
         let rail_bottom = bar_rect.bottom() - BAR_RAIL_BOTTOM_OFFSET;
-        let rail_rect = Rect::from_min_max(
-            Pos2::new(
-                bar_rect.left() + BAR_SIDE_INSET,
-                rail_bottom - RAIL_HEIGHT,
-            ),
-            Pos2::new(right_edge, rail_bottom),
+        let rail_rect = Rect::from_x_y_ranges(
+            content_x,
+            (rail_bottom - RAIL_HEIGHT)..=rail_bottom,
         );
-        painter.rect_filled(
-            rail_rect.translate(egui::vec2(0.0, RAIL_BACKING_OFFSET_Y)),
-            0.0,
-            RAIL_BACKING,
-        );
-        paint_rail(
-            painter,
-            rail_rect,
-            RAIL_TRACK,
-            Some((
-                progress_fraction(
-                    reading.spread.last() + 1,
-                    reading.page_count,
-                ),
-                RAIL_FILL,
-            )),
-            status.mode.rtl(),
-        );
+        if rail_rect.is_positive() {
+            painter.rect_filled(
+                rail_rect
+                    .translate(egui::vec2(0.0, RAIL_BACKING_OFFSET_Y)),
+                0.0,
+                RAIL_BACKING,
+            );
+            paint_rail(
+                painter,
+                rail_rect,
+                RAIL_TRACK,
+                Some((
+                    progress_fraction(
+                        reading.spread.last() + 1,
+                        reading.page_count,
+                    ),
+                    RAIL_FILL,
+                )),
+                status.mode.rtl(),
+            );
+        }
     }
 }
 
 fn paint_view_group(
-    context: &Context,
     painter: &Painter,
     right_edge: f32,
     center_y: f32,
     status: &StatusLine<'_>,
 ) -> f32 {
-    let mut mode_job = LayoutJob::default();
-    mode_job.append(
-        &status.mode.to_string(),
-        0.0,
+    let mode_galley = painter.layout_job(LayoutJob::single_section(
+        status.mode.to_string(),
         primary_format(FontId::proportional(STATUS_SANS_SIZE)),
-    );
-    let mode_galley =
-        context.fonts_mut(|fonts| fonts.layout_job(mode_job));
+    ));
     let mode_width = mode_galley.size().x;
     let (mode_left, text_left, arrow_left) = match status.mode {
         ReadingMode::Normal => {
@@ -298,10 +276,10 @@ fn paint_view_group(
         return mode_left;
     };
 
-    let mut zoom_job = LayoutJob::default();
     let zoom_text = format!("{:.0}%", reading.zoom_scale * 100.0);
-    if let Some(fit_mode) = reading.active_fit {
-        zoom_job.append(
+    let zoom_job = if let Some(fit_mode) = reading.active_fit {
+        let mut job = LayoutJob::default();
+        job.append(
             fit_mode.label(),
             0.0,
             TextFormat::simple(
@@ -309,7 +287,7 @@ fn paint_view_group(
                 TEXT_DIM,
             ),
         );
-        zoom_job.append(
+        job.append(
             &zoom_text,
             FIT_VALUE_GAP,
             TextFormat::simple(
@@ -317,15 +295,14 @@ fn paint_view_group(
                 TEXT_SECONDARY,
             ),
         );
+        job
     } else {
-        zoom_job.append(
-            &zoom_text,
-            0.0,
+        LayoutJob::single_section(
+            zoom_text,
             primary_format(FontId::monospace(STATUS_MONO_SIZE)),
-        );
-    }
-    let zoom_galley =
-        context.fonts_mut(|fonts| fonts.layout_job(zoom_job));
+        )
+    };
+    let zoom_galley = painter.layout_job(zoom_job);
     let zoom_left = mode_left - SECTION_GAP - zoom_galley.size().x;
     paint_centered_galley(painter, zoom_galley, zoom_left, center_y);
     zoom_left
@@ -338,12 +315,7 @@ fn status_content_job(
     use egui::text::TextWrapping;
 
     let mut job = LayoutJob {
-        wrap: TextWrapping {
-            max_width,
-            max_rows: 1,
-            break_anywhere: false,
-            overflow_character: Some('…'),
-        },
+        wrap: TextWrapping::truncate_at_width(max_width),
         ..Default::default()
     };
     let mono = FontId::monospace(STATUS_MONO_SIZE);
@@ -529,7 +501,7 @@ fn paint_jump_card(
     let slash_text =
         (!is_empty).then(|| format!("/{}", reading.page_count));
     let (left_galley, cap_left_galley, range_galley, right_galley) =
-        context.fonts_mut(|fonts| {
+        foreground.fonts_mut(|fonts| {
             let left = fonts.layout_job(left_job);
             let cap_left = fonts.layout_job(cap_job);
             let range = fonts.layout_no_wrap(
@@ -553,6 +525,7 @@ fn paint_jump_card(
         page_area.center(),
         egui::vec2(card_width, card_height),
     );
+    let content_x = card_rect.x_range().shrink(inset_x);
 
     let border_color = if is_invalid {
         JUMP_CARD_FAULT_BORDER
@@ -574,11 +547,11 @@ fn paint_jump_card(
     let right_top_y = baseline_y - first_baseline_offset(&right_galley);
 
     foreground.galley(
-        Pos2::new(card_rect.left() + inset_x, left_top_y),
+        Pos2::new(content_x.min, left_top_y),
         left_galley,
         TEXT_PRIMARY,
     );
-    let right_x = card_rect.right() - inset_x - right_galley.size().x;
+    let right_x = content_x.max - right_galley.size().x;
     foreground.galley(
         Pos2::new(right_x, right_top_y),
         right_galley,
@@ -587,12 +560,9 @@ fn paint_jump_card(
 
     if reading.page_count.get() > 1 {
         let rail_bottom = card_rect.bottom() - rail_bottom_offset;
-        let rail_rect = Rect::from_min_max(
-            Pos2::new(
-                card_rect.left() + inset_x,
-                rail_bottom - rail_height,
-            ),
-            Pos2::new(card_rect.right() - inset_x, rail_bottom),
+        let rail_rect = Rect::from_x_y_ranges(
+            content_x,
+            (rail_bottom - rail_height)..=rail_bottom,
         );
         let (track_color, fill) = match (is_empty, target) {
             (true, _) => (
@@ -692,7 +662,7 @@ fn paint_rail(
     fill: Option<(f32, Color32)>,
     is_rtl: bool,
 ) {
-    if track_rect.width() <= 0.0 || track_rect.height() <= 0.0 {
+    if !track_rect.is_positive() {
         return;
     }
     painter.rect_filled(track_rect, 0.0, track_color);
@@ -706,15 +676,9 @@ fn paint_rail(
     let fill_width = (span * fraction.clamp(0.0, 1.0))
         .max(track_rect.height().min(span));
     let fill_rect = if is_rtl {
-        Rect::from_min_max(
-            Pos2::new(track_rect.right() - fill_width, track_rect.top()),
-            track_rect.max,
-        )
+        track_rect.with_min_x(track_rect.right() - fill_width)
     } else {
-        Rect::from_min_max(
-            track_rect.min,
-            Pos2::new(track_rect.left() + fill_width, track_rect.bottom()),
-        )
+        track_rect.with_max_x(track_rect.left() + fill_width)
     };
     painter.rect_filled(fill_rect, 0.0, fill_color);
 }
@@ -917,8 +881,8 @@ mod tests {
             )),
             ..Default::default()
         };
-        let mut output = egui_context.run_ui(input, |ui| {
-            paint(ui.ctx(), status, show_status_bar);
+        let mut output = egui_context.run_pass(input, |context| {
+            paint(context, status, show_status_bar);
         });
         let shapes = mem::take(&mut output.shapes);
         output.drop_without_applying_deltas();
@@ -1082,6 +1046,29 @@ mod tests {
         assert!(narrow_left.elided);
         assert!(narrow_left.text.ends_with('…'));
         assert!(narrow_left.bounds.right() <= narrow_fit.bounds.left());
+
+        let spaceless_status = StatusLine {
+            reading: None,
+            mode: ReadingMode::Normal,
+            book: None,
+            entry: "0123456789_very_long_spaceless_archive_filename_vol_01_special_edition.cbz",
+            show_loading: false,
+            fault: None,
+        };
+        let spaceless_scene = render_scene(
+            NARROW_SCREEN_WIDTH,
+            SCREEN_HEIGHT,
+            &spaceless_status,
+            true,
+        );
+        let spaceless_left =
+            find_text(&spaceless_scene.texts, "0123456789");
+        let spaceless_mode = find_text(&spaceless_scene.texts, "Normal");
+        assert!(spaceless_left.elided);
+        assert!(spaceless_left.text.ends_with('…'));
+        assert!(
+            spaceless_left.bounds.right() <= spaceless_mode.bounds.left()
+        );
     }
 
     #[test]

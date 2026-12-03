@@ -90,14 +90,12 @@ impl Egui {
         &self,
         size: PhysicalSize<u32>,
         scale_factor: f64,
-        mut paint_ui: impl FnMut(&EguiContext),
+        paint_ui: impl FnMut(&EguiContext),
     ) -> EguiFrame {
         use egui::Pos2;
         use egui::RawInput;
         use egui::Rect;
         use egui::ViewportId;
-        use egui::ViewportIdMap;
-        use egui::ViewportInfo;
 
         #[expect(
             clippy::cast_possible_truncation,
@@ -105,32 +103,22 @@ impl Egui {
         )]
         let pixels_per_point = scale_factor as f32;
         let logical_size = size.to_logical::<f32>(scale_factor);
-        let screen_rect = (logical_size.width > 0.0
-            && logical_size.height > 0.0)
-            .then(|| {
-                Rect::from_min_size(
-                    Pos2::ZERO,
-                    egui::vec2(logical_size.width, logical_size.height),
-                )
-            });
-        let mut viewports = ViewportIdMap::default();
-        viewports.insert(
-            ViewportId::ROOT,
-            ViewportInfo {
-                native_pixels_per_point: Some(pixels_per_point),
-                ..Default::default()
-            },
+        let screen = Rect::from_min_size(
+            Pos2::ZERO,
+            egui::vec2(logical_size.width, logical_size.height),
         );
-        let input = RawInput {
-            viewport_id: ViewportId::ROOT,
-            viewports,
+        let screen_rect = screen.is_positive().then_some(screen);
+        let mut input = RawInput {
             screen_rect,
             max_texture_side: Some(self.painter.max_texture_side()),
             ..Default::default()
         };
-        let output = self.context.run_ui(input, |ui| {
-            paint_ui(ui.ctx());
-        });
+        input
+            .viewports
+            .entry(ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(pixels_per_point);
+        let output = self.context.run_pass(input, paint_ui);
         EguiFrame {
             shapes: output.shapes,
             textures_delta: output.textures_delta,
