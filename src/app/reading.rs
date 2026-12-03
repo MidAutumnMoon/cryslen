@@ -1145,6 +1145,11 @@ mod tests {
             reading.animated_targets(false, &cache),
             [Some(4), None]
         );
+        cache.set_playback(4, slot((2, 2), Format::Gif, false));
+        assert_eq!(
+            reading.animated_targets(false, &cache),
+            [Some(4), None]
+        );
     }
 
     #[test]

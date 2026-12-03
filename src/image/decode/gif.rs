@@ -25,6 +25,7 @@ pub struct Frame {
 pub struct Animation {
     bytes: Arc<[u8]>,
     loops: Loops,
+    animated: bool,
     frames: Frames<'static>,
 }
 
@@ -58,7 +59,10 @@ impl Animation {
         let rgba = buffer.into_raw().into_boxed_slice();
         Some(
             Image::rgba(width, height, Format::Gif, Transfer::Srgb, rgba)
-                .map(|image| Frame { image, delay })
+                .map(|image| Frame {
+                    image: image.with_animated(self.animated),
+                    delay,
+                })
                 .map_err(Into::into),
         )
     }
@@ -89,21 +93,9 @@ pub(super) fn decode(bytes: &[u8]) -> eros::Result<Image> {
         Transfer::Srgb,
         rgba.into_raw().into_boxed_slice(),
     )?;
-    Ok(image.with_animated(has_multiple_frames(bytes)))
-}
-
-fn has_multiple_frames(bytes: &[u8]) -> bool {
-    use std::io::Cursor;
-
-    use gif::DecodeOptions;
-
-    let mut options = DecodeOptions::new();
-    options.skip_frame_decoding(true);
-    let Ok(mut decoder) = options.read_info(Cursor::new(bytes)) else {
-        return false;
-    };
-    matches!(decoder.next_frame_info(), Ok(Some(_)))
-        && matches!(decoder.next_frame_info(), Ok(Some(_)))
+    let animated =
+        gif_stream_info(bytes).is_ok_and(|(_, is_animated)| is_animated);
+    Ok(image.with_animated(animated))
 }
 
 fn open_gif_frames(bytes: Arc<[u8]>) -> eros::Result<Frames<'static>> {
@@ -135,30 +127,37 @@ fn open_gif_frames(bytes: Arc<[u8]>) -> eros::Result<Frames<'static>> {
 
 /// Open a GIF animation stream; a still GIF streams one frame.
 pub fn open_animation(bytes: Arc<[u8]>) -> eros::Result<Animation> {
-    let loops = gif_loops(&bytes)?;
+    let (loops, animated) = gif_stream_info(&bytes)?;
     let frames = open_gif_frames(Arc::clone(&bytes))?;
-    tracing::debug!(?loops, "animation opened");
+    tracing::debug!(?loops, animated, "animation opened");
     Ok(Animation {
         bytes,
         loops,
+        animated,
         frames,
     })
 }
 
-/// GIF's NETSCAPE repeat field. A file without the extension reports
-/// `Finite(0)`; the `image` wrapper would call that a forever loop.
-fn gif_loops(bytes: &[u8]) -> eros::Result<Loops> {
+/// GIF's NETSCAPE repeat field and whether a second frame exists. A file
+/// without the extension reports `Finite(0)`; the `image` wrapper would
+/// call that a forever loop.
+fn gif_stream_info(bytes: &[u8]) -> eros::Result<(Loops, bool)> {
     use std::io::Cursor;
 
     use gif::DecodeOptions;
     use gif::Repeat;
 
-    let decoder = DecodeOptions::new().read_info(Cursor::new(bytes))?;
-    Ok(match decoder.repeat() {
+    let mut options = DecodeOptions::new();
+    options.skip_frame_decoding(true);
+    let mut decoder = options.read_info(Cursor::new(bytes))?;
+    let loops = match decoder.repeat() {
         Repeat::Infinite => Loops::Infinite,
         Repeat::Finite(0) => Loops::Finite(1),
         Repeat::Finite(repeats) => Loops::Finite(u32::from(repeats) + 1),
-    })
+    };
+    let animated = matches!(decoder.next_frame_info(), Ok(Some(_)))
+        && matches!(decoder.next_frame_info(), Ok(Some(_)));
+    Ok((loops, animated))
 }
 
 #[cfg(test)]
@@ -229,6 +228,7 @@ mod tests {
                 "frames use the logical screen"
             );
             assert_eq!(first_pixel(&frame.image), color);
+            assert!(frame.image.animated());
             assert_eq!(frame.delay, Duration::from_millis(50));
         }
         assert!(animation.next_frame().is_none(), "pass ended");
@@ -240,7 +240,11 @@ mod tests {
         let mut once =
             open_animation(Arc::from(still)).expect("still gif decodes");
         assert_eq!(once.loops(), Loops::Finite(1));
-        assert!(once.next_frame().is_some());
+        let single_frame = once
+            .next_frame()
+            .expect("frame present")
+            .expect("frame decodes");
+        assert!(!single_frame.image.animated());
         assert!(once.next_frame().is_none());
 
         let finite = testkit::tiny_animated_gif(
@@ -282,6 +286,7 @@ mod tests {
             .expect("frame 0 again")
             .expect("valid");
         assert_eq!(first_pixel(&rewound.image), colors[0]);
+        assert!(rewound.image.animated());
     }
 
     #[test]

@@ -246,15 +246,16 @@ impl LoadedBook {
         }
 
         self.sync_playback(view_step.animated_pages, limits, wake);
-        pages.cache_mut().retain_playback(&|page| {
-            self.players
-                .iter()
-                .flatten()
-                .any(|player| player.page == page)
-        });
         let (playback_deadline, playback_updated) =
             self.tick_playback(now, pages);
-        if playback_updated {
+        let playback_dropped =
+            pages.cache_mut().retain_playback(&|page| {
+                self.players
+                    .iter()
+                    .flatten()
+                    .any(|player| player.page == page)
+            });
+        if playback_updated || playback_dropped {
             needs_redraw = true;
         }
         let next_deadline = [playback_deadline, view_step.grace_deadline]

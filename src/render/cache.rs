@@ -88,11 +88,10 @@ impl<Item: Slot> PageSlots<Item> {
     }
 
     fn page_info(&self) -> Option<PageInfo> {
-        if let Some(playback) = &self.playback {
-            return Some(playback.page_info());
-        }
-        let best = self.best_role()?;
-        self.roles[best].as_ref().map(Slot::page_info)
+        self.best_role()
+            .and_then(|role| self.roles[role].as_ref())
+            .or(self.playback.as_ref())
+            .map(Slot::page_info)
     }
 
     /// Keep `Fit` whenever it covers `quad_size_px` so zooming back out
@@ -261,13 +260,16 @@ impl<Item: Slot> SlotTable<Item> {
     pub fn retain_playback(
         &mut self,
         keep_playback: &dyn Fn(usize) -> bool,
-    ) {
+    ) -> bool {
+        let mut removed = false;
         self.pages.retain(|&page, slots| {
             if slots.playback.is_some() && !keep_playback(page) {
                 slots.playback = None;
+                removed = true;
             }
             slots.has_any()
         });
+        removed
     }
 }
 
@@ -358,6 +360,21 @@ mod tests {
             "pb0",
             "playback overrides static roles"
         );
+
+        let mut anim_slot = slot((500, 500), (1000, 1000), 100, "f7");
+        anim_slot.info.animated = true;
+        cache.insert(7, Role::Fit, anim_slot);
+        cache
+            .set_playback(7, slot((1000, 1000), (1000, 1000), 400, "pb7"));
+        assert_eq!(
+            cache.best_slot(7, (400.0, 400.0)).expect("slot").tag,
+            "pb7"
+        );
+        assert!(cache.page_info(7).expect("info").animated);
+        assert!(!cache.retain_playback(&|page| page == 0 || page == 7));
+        assert!(cache.retain_playback(&|page| page == 0));
+        assert!(!cache.retain_playback(&|page| page == 0));
+        assert!(cache.has(7, Role::Fit));
 
         // Stale thumb with wrong page_dims gets evicted when Fit arrives.
         cache.insert(
