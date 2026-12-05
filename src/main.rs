@@ -1,5 +1,3 @@
-//! Usage: cy <dir | archive | image-file>.
-
 mod app;
 mod book;
 mod image;
@@ -12,21 +10,24 @@ mod render;
 )]
 mod testkit;
 
-use std::process::ExitCode;
-
 use rustfs_mimalloc::MiMalloc;
 
 #[global_allocator]
 static ALLOC: MiMalloc = MiMalloc;
 
-fn main() -> ExitCode {
+fn main() -> eros::Result<()> {
     use std::env;
+    use std::path::Path;
+
+    use app::run::App;
 
     // Dropping the guard stops the non-blocking log writer, so it must
     // live for the whole process.
     let _log_guard = ino_tracing::init_tracing_subscriber();
 
     // env::args panics on non-UTF-8 argv, which file managers pass.
-    let args: Vec<_> = env::args_os().collect();
-    app::run::main(&args)
+    let Some(argument) = env::args_os().nth(1) else {
+        eros::bail!("usage: cy <dir | archive | image-file>");
+    };
+    App::run(Path::new(&argument))
 }

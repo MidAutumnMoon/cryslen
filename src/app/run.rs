@@ -1,11 +1,7 @@
-//! Windowed application runner, CLI entry, event loop, and book switching.
-
 use std::collections::BTreeSet;
 use std::collections::HashSet;
-use std::ffi::OsString;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::ExitCode;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -18,7 +14,6 @@ use winit::event::ElementState;
 use winit::event::KeyEvent;
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
-use winit::event_loop::EventLoopProxy;
 use winit::keyboard::KeyCode;
 use winit::keyboard::ModifiersState;
 use winit::keyboard::PhysicalKey;
@@ -53,20 +48,7 @@ use crate::render::textures::PageRenderer;
 use crate::render::window::Window;
 
 #[derive(Debug, Clone, Copy)]
-enum Wake {
-    Notify,
-}
-
-fn create_wake_notifier(
-    proxy: &EventLoopProxy<Wake>,
-) -> Arc<dyn Fn() + Send + Sync> {
-    let proxy = proxy.clone();
-    Arc::new(move || {
-        if proxy.send_event(Wake::Notify).is_err() {
-            tracing::trace!("event loop closed");
-        }
-    })
-}
+struct Wake;
 
 type OpenResult = eros::Result<(ListedBook, Option<ThumbHandle>)>;
 
@@ -414,26 +396,17 @@ struct OpeningLabel {
 }
 
 impl OpeningLabel {
-    fn from_target(path: &Path, land_on: Option<&str>) -> Self {
-        let book_name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned());
-        if let Some(entry) = land_on {
-            return Self {
-                book: book_name,
-                entry: entry.to_owned(),
-            };
-        }
-        let parent_dir = path
+    fn from_path(path: &Path) -> Self {
+        let normalized = catalog::normalize_path(path);
+        let book = normalized
             .parent()
             .and_then(Path::file_name)
             .map(|name| name.to_string_lossy().into_owned());
-        let entry =
-            book_name.unwrap_or_else(|| path.display().to_string());
-        Self {
-            book: parent_dir,
-            entry,
-        }
+        let entry = normalized.file_name().map_or_else(
+            || normalized.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        Self { book, entry }
     }
 }
 
@@ -507,7 +480,7 @@ impl ActiveBook {
     }
 }
 
-struct App {
+pub struct App {
     initial_open: Option<(PathBuf, Option<String>)>,
     opening_label: OpeningLabel,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -526,18 +499,22 @@ struct App {
 }
 
 impl App {
-    fn new(
-        open_path: &Path,
-        land_on: Option<&str>,
-        proxy: &EventLoopProxy<Wake>,
-    ) -> Self {
-        Self {
-            initial_open: Some((
-                open_path.to_path_buf(),
-                land_on.map(str::to_owned),
-            )),
-            opening_label: OpeningLabel::from_target(open_path, land_on),
-            wake: create_wake_notifier(proxy),
+    pub fn run(path: &Path) -> eros::Result<()> {
+        use winit::event_loop::EventLoop;
+
+        let opening_label = OpeningLabel::from_path(path);
+        let initial_open = resolve_source_target(path);
+        let event_loop = EventLoop::<Wake>::with_user_event().build()?;
+        let proxy = event_loop.create_proxy();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if proxy.send_event(Wake).is_err() {
+                tracing::trace!("event loop closed");
+            }
+        });
+        let mut app = Self {
+            initial_open: Some(initial_open),
+            opening_label,
+            wake,
             window: None,
             thumb_store: None,
             book: ActiveBook::Unloaded {
@@ -553,11 +530,9 @@ impl App {
             skimming_turn_keys: HashSet::new(),
             needs_redraw: false,
             fatal_error: None,
-        }
-    }
-
-    fn take_fatal_error(&mut self) -> Option<eros::ErrorUnion> {
-        self.fatal_error.take()
+        };
+        event_loop.run_app(&mut app)?;
+        app.fatal_error.map_or(Ok(()), Err)
     }
 
     fn fail(
@@ -569,10 +544,9 @@ impl App {
         event_loop.exit();
     }
 
-    fn start_open(&mut self, path: &Path, land_on: Option<&str>) {
+    fn start_open(&mut self, path: PathBuf, land_on: Option<String>) {
         self.open_fault = None;
-        let path_owned = path.to_path_buf();
-        let path_for_thread = path_owned.clone();
+        let path_for_thread = path.clone();
         let thumb_store = self.thumb_store.clone();
         let wake = Arc::clone(&self.wake);
         let reclaimable_bytes = match &self.book {
@@ -612,8 +586,8 @@ impl App {
             return;
         }
         self.pending_open = Some(PendingOpen {
-            path: path_owned,
-            land_on: land_on.map(str::to_owned),
+            path,
+            land_on,
             result_receiver,
         });
     }
@@ -1049,7 +1023,7 @@ impl App {
                     return;
                 };
                 tracing::debug!(path = %path.display(), "book switch");
-                self.start_open(&path, None);
+                self.start_open(path, None);
             }
             Action::Turn(turn) => {
                 self.open_fault = None;
@@ -1081,7 +1055,7 @@ impl ApplicationHandler<Wake> for App {
         self.window = Some(window);
         self.needs_redraw = true;
         if let Some((path, land_on)) = self.initial_open.take() {
-            self.start_open(&path, land_on.as_deref());
+            self.start_open(path, land_on);
         }
     }
 
@@ -1273,70 +1247,22 @@ fn min_deadline(current: Option<Instant>, candidate: Instant) -> Instant {
     current.map_or(candidate, |deadline| deadline.min(candidate))
 }
 
-#[expect(
-    clippy::use_debug,
-    reason = "the fatal exit prints the full error report"
-)]
-pub fn main(args: &[OsString]) -> ExitCode {
-    const USAGE_EXIT_CODE: u8 = 2;
-
-    let Some(argument) = args.get(1) else {
-        eprintln!("usage: cy <dir | archive | image-file>");
-        return ExitCode::from(USAGE_EXIT_CODE);
-    };
-    let (open_path, land_on) =
-        match resolve_source_target(Path::new(argument)) {
-            Ok(target) => target,
-            Err(error) => {
-                eprintln!("cy: {error}");
-                return ExitCode::FAILURE;
-            }
-        };
-
-    match run(&open_path, land_on.as_deref()) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            // `RUST_BACKTRACE` arms the backtrace in the Debug report.
-            eprintln!("cy: {error:?}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn resolve_source_target(
-    path: &Path,
-) -> eros::Result<(PathBuf, Option<String>)> {
+fn resolve_source_target(path: &Path) -> (PathBuf, Option<String>) {
     use crate::image::decode::codec;
 
-    let normalized_path = catalog::normalize_path(path);
-    let Some(name) = normalized_path.file_name() else {
-        return Ok((normalized_path, None));
-    };
-    if !normalized_path.is_file() || catalog::is_archive(&normalized_path)
-    {
-        return Ok((normalized_path, None));
+    let normalized = catalog::normalize_path(path);
+    if let Some(name) = normalized.file_name() {
+        let name = name.to_string_lossy();
+        if codec::format_from_name(&name).is_some() && normalized.is_file()
+        {
+            let parent = normalized
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            return (parent.to_path_buf(), Some(name.into_owned()));
+        }
     }
-    let name = name.to_string_lossy().into_owned();
-    if codec::format_from_name(&name).is_none() {
-        eros::bail!("unsupported source: {}", normalized_path.display());
-    }
-    let parent_directory = normalized_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    Ok((parent_directory.to_path_buf(), Some(name)))
-}
-
-fn run(open_path: &Path, land_on: Option<&str>) -> eros::Result<()> {
-    use winit::event_loop::EventLoop;
-
-    let event_loop = EventLoop::<Wake>::with_user_event().build()?;
-    let mut app = App::new(open_path, land_on, &event_loop.create_proxy());
-    event_loop.run_app(&mut app)?;
-    if let Some(error) = app.take_fatal_error() {
-        return Err(error);
-    }
-    Ok(())
+    (normalized, None)
 }
 
 #[cfg(test)]
@@ -1401,22 +1327,22 @@ mod tests {
                 (dir.path().join("broken.png"), None),
             ),
             (
+                dir.path().join("notes.txt"),
+                (dir.path().join("notes.txt"), None),
+            ),
+            (
                 PathBuf::from("."),
                 (env::current_dir().expect("current dir"), None),
             ),
         ];
         for (path, expected) in cases {
             assert_eq!(
-                resolve_source_target(&path).ok(),
-                Some(expected),
+                resolve_source_target(&path),
+                expected,
                 "{}",
                 path.display()
             );
         }
-        let unsupported =
-            resolve_source_target(&dir.path().join("notes.txt"))
-                .expect_err("non-image file must refuse");
-        assert!(unsupported.to_string().contains("unsupported source"));
     }
 
     #[test]
@@ -1441,17 +1367,14 @@ mod tests {
     #[test]
     fn opening_label_handles_archive_and_image_targets() {
         assert_eq!(
-            OpeningLabel::from_target(Path::new("/shelf/vol.cbz"), None),
+            OpeningLabel::from_path(Path::new("/shelf/vol.cbz")),
             OpeningLabel {
                 book: Some(String::from("shelf")),
                 entry: String::from("vol.cbz"),
             }
         );
         assert_eq!(
-            OpeningLabel::from_target(
-                Path::new("/shelf/vol"),
-                Some("002.png")
-            ),
+            OpeningLabel::from_path(Path::new("/shelf/vol/002.png")),
             OpeningLabel {
                 book: Some(String::from("vol")),
                 entry: String::from("002.png"),
@@ -1490,8 +1413,7 @@ mod tests {
             }
         }
 
-        let opening =
-            OpeningLabel::from_target(Path::new("/shelf/vol.cbz"), None);
+        let opening = OpeningLabel::from_path(Path::new("/shelf/vol.cbz"));
         let unloaded = ActiveBook::Unloaded {
             mode: ReadingMode::Manga,
             fit_mode: FitMode::Page,
