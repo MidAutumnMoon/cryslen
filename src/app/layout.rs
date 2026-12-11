@@ -10,18 +10,8 @@ use crate::book::catalog::Direction;
 use crate::book::catalog::PageNames;
 use crate::render::textures::DrawQuad;
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Display,
-    VariantArray
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Display, VariantArray)]
 pub enum ReadingMode {
-    #[default]
     Normal,
     Manga,
     Comic,

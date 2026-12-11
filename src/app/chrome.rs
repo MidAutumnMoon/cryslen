@@ -42,6 +42,7 @@ pub fn page_viewport(
 pub struct ReadingStatus<'text> {
     pub page_count: NonZeroUsize,
     pub spread: Spread,
+    pub mode: ReadingMode,
     pub page_dims: Option<(u32, u32)>,
     /// Set only when the decoded format differs from the filename extension.
     pub actual_format: Option<Format>,
@@ -53,7 +54,6 @@ pub struct ReadingStatus<'text> {
 
 pub struct StatusLine<'text> {
     pub reading: Option<ReadingStatus<'text>>,
-    pub mode: ReadingMode,
     pub book: Option<&'text str>,
     pub entry: &'text str,
     pub show_loading: bool,
@@ -163,7 +163,7 @@ pub fn paint(
     }
 
     if let Some((reading, digits)) = active_jump {
-        paint_jump_card(context, page_area, reading, digits, status.mode);
+        paint_jump_card(context, page_area, reading, digits);
     }
 }
 
@@ -187,11 +187,11 @@ fn paint_status_bar(
 ) {
     let text_center_y = bar_rect.center().y - BAR_TEXT_UPWARD_BIAS;
     let content_x = bar_rect.x_range().shrink(BAR_SIDE_INSET);
-    let right_group_left =
-        paint_view_group(painter, content_x.max, text_center_y, status);
-
-    let available_left_width =
-        (right_group_left - SECTION_GAP - content_x.min).max(0.0);
+    let left_max_x = status.reading.as_ref().map_or(content_x.max, |reading| {
+        paint_view_group(painter, content_x.max, text_center_y, reading)
+            - SECTION_GAP
+    });
+    let available_left_width = (left_max_x - content_x.min).max(0.0);
     if available_left_width > 0.0 {
         let left_galley = painter
             .layout_job(status_content_job(status, available_left_width));
@@ -229,7 +229,7 @@ fn paint_status_bar(
                     ),
                     RAIL_FILL,
                 )),
-                status.mode.rtl(),
+                reading.mode.rtl(),
             );
         }
     }
@@ -239,14 +239,14 @@ fn paint_view_group(
     painter: &Painter,
     right_edge: f32,
     center_y: f32,
-    status: &StatusLine<'_>,
+    reading: &ReadingStatus<'_>,
 ) -> f32 {
     let mode_galley = painter.layout_job(LayoutJob::single_section(
-        status.mode.to_string(),
+        reading.mode.to_string(),
         primary_format(FontId::proportional(STATUS_SANS_SIZE)),
     ));
     let mode_width = mode_galley.size().x;
-    let (mode_left, text_left, arrow_left) = match status.mode {
+    let (mode_left, text_left, arrow_left) = match reading.mode {
         ReadingMode::Normal => {
             let text_left = right_edge - mode_width;
             (text_left, text_left, None)
@@ -268,13 +268,9 @@ fn paint_view_group(
             painter,
             arrow_left,
             center_y,
-            status.mode.rtl(),
+            reading.mode.rtl(),
         );
     }
-
-    let Some(reading) = &status.reading else {
-        return mode_left;
-    };
 
     let zoom_text = format!("{:.0}%", reading.zoom_scale * 100.0);
     let zoom_job = if let Some(fit_mode) = reading.active_fit {
@@ -322,7 +318,7 @@ fn status_content_job(
     let sans = FontId::proportional(STATUS_SANS_SIZE);
 
     if let Some(reading) = &status.reading {
-        match reading.spread.seats(status.mode) {
+        match reading.spread.seats(reading.mode) {
             [Some(left_page), Some(right_page)] => {
                 job.append(
                     &format!("{}", left_page + 1),
@@ -438,7 +434,6 @@ fn paint_jump_card(
     page_area: Rect,
     reading: &ReadingStatus<'_>,
     digits: &str,
-    mode: ReadingMode,
 ) {
     use egui::CornerRadius;
     use egui::Id;
@@ -587,7 +582,13 @@ fn paint_jump_card(
             ),
             (false, None) => (RAIL_FAULT_TRACK, None),
         };
-        paint_rail(&foreground, rail_rect, track_color, fill, mode.rtl());
+        paint_rail(
+            &foreground,
+            rail_rect,
+            track_color,
+            fill,
+            reading.mode.rtl(),
+        );
     }
 }
 
@@ -784,13 +785,13 @@ mod tests {
                     first: 11,
                     second: Some(12),
                 },
+                mode: ReadingMode::Manga,
                 page_dims: Some((6000, 4000)),
                 actual_format: Some(Format::Jxl),
                 active_fit: Some(FitMode::Page),
                 zoom_scale: 0.866,
                 jump_digits,
             }),
-            mode: ReadingMode::Manga,
             book: Some("vol.cbz"),
             entry: "b/010.png",
             show_loading: false,
@@ -983,8 +984,8 @@ mod tests {
         );
 
         let mut comic_status = sample_status(None);
-        comic_status.mode = ReadingMode::Comic;
         if let Some(reading) = &mut comic_status.reading {
+            reading.mode = ReadingMode::Comic;
             reading.active_fit = None;
         }
         let comic_scene = render_scene(
@@ -1013,8 +1014,8 @@ mod tests {
         );
 
         let mut single_page_status = sample_status(None);
-        single_page_status.mode = ReadingMode::Normal;
         if let Some(reading) = &mut single_page_status.reading {
+            reading.mode = ReadingMode::Normal;
             reading.page_count = pages(1);
             reading.spread = Spread::single(0);
         }
@@ -1049,7 +1050,6 @@ mod tests {
 
         let spaceless_status = StatusLine {
             reading: None,
-            mode: ReadingMode::Normal,
             book: None,
             entry: "0123456789_very_long_spaceless_archive_filename_vol_01_special_edition.cbz",
             show_loading: false,
@@ -1063,11 +1063,11 @@ mod tests {
         );
         let spaceless_left =
             find_text(&spaceless_scene.texts, "0123456789");
-        let spaceless_mode = find_text(&spaceless_scene.texts, "Normal");
         assert!(spaceless_left.elided);
         assert!(spaceless_left.text.ends_with('…'));
         assert!(
-            spaceless_left.bounds.right() <= spaceless_mode.bounds.left()
+            spaceless_left.bounds.right()
+                <= NARROW_SCREEN_WIDTH - BAR_SIDE_INSET + LAYOUT_TOLERANCE
         );
     }
 
