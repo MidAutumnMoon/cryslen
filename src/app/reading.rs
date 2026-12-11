@@ -12,6 +12,7 @@ use crate::app::layout::Fit;
 use crate::app::layout::FitMode;
 use crate::app::layout::ReadingMode;
 use crate::app::layout::Spread;
+use crate::app::layout::Spreads;
 use crate::app::layout::Viewport;
 use crate::book::catalog::Direction;
 use crate::book::catalog::PageNames;
@@ -96,6 +97,7 @@ pub struct Reading {
     book_name: Option<String>,
     page_names: PageNames,
     mode: ReadingMode,
+    spreads: Spreads,
     target: TargetView,
     shown: Option<Spread>,
     /// Sticky page faults so later uploads cannot hide a decode/upload failure.
@@ -122,18 +124,17 @@ impl Reading {
             .map(|name| name.to_string_lossy().into_owned());
         let target_page =
             land_on.map_or(0, |name| catalog::landing(&page_names, name));
-        let work = initial_work_plan(
-            layout::spread_for(target_page, mode, page_names.count()),
-            mode,
-            has_thumbs,
-        );
+        let spreads = Spreads::from_names(&page_names);
+        let target_spread = spreads.for_page(target_page, mode);
+        let work = initial_work_plan(target_spread, mode, has_thumbs);
         let reading = Self {
             path,
             is_archive,
             book_name,
             page_names,
             mode,
-            target: TargetView::new(target_page, fit_mode),
+            spreads,
+            target: TargetView::new(target_spread.first, fit_mode),
             shown: None,
             faults: BTreeMap::new(),
             wait_log: WaitLogState::Idle,
@@ -265,7 +266,7 @@ impl Reading {
 
     #[must_use]
     pub fn target_spread(&self) -> Spread {
-        layout::spread_for(self.target.page, self.mode, self.page_count())
+        self.spreads.for_page(self.target.page, self.mode)
     }
 
     #[must_use]
@@ -299,32 +300,21 @@ impl Reading {
         is_repeat: bool,
         now: Instant,
     ) -> bool {
-        let page_count = self.page_count();
-        let next_page = layout::advance(
-            self.target.page,
-            direction,
-            self.mode,
-            page_count,
-        );
+        let current = self.target_spread();
+        let next =
+            self.spreads.advance(current.first, direction, self.mode);
         if is_repeat {
-            let Some(spread) = self.shown else {
+            let Some(shown) = self.shown else {
                 return false;
             };
             // Pace held key repeats so target stays within one spread of screen.
-            let shown_start =
-                layout::spread_for(spread.first, self.mode, page_count)
-                    .first;
-            let target_start = layout::spread_for(
-                self.target.page,
-                self.mode,
-                page_count,
-            )
-            .first;
-            if target_start != shown_start && next_page != shown_start {
+            let shown_spread =
+                self.spreads.for_page(shown.first, self.mode);
+            if current != shown_spread && next != shown_spread {
                 return false;
             }
         }
-        self.target.move_to(next_page, direction, now);
+        self.target.move_to(next.first, direction, now);
         true
     }
 
@@ -334,7 +324,7 @@ impl Reading {
 
     pub fn jump_to_last(&mut self, now: Instant) {
         self.target.move_to(
-            layout::last_spread(self.mode, self.page_count()),
+            self.spreads.last(self.mode).first,
             Direction::Backward,
             now,
         );
@@ -345,22 +335,20 @@ impl Reading {
         page_number: NonZeroUsize,
         now: Instant,
     ) -> bool {
-        let page = page_number.get() - 1;
-        let page_count = self.page_count();
-        let target_start =
-            layout::spread_for(page, self.mode, page_count).first;
-        let current_start =
-            layout::spread_for(self.target.page, self.mode, page_count)
-                .first;
-        if target_start == current_start {
+        let target_page = self
+            .spreads
+            .for_page(page_number.get() - 1, self.mode)
+            .first;
+        let current_page = self.target_spread().first;
+        if target_page == current_page {
             return false;
         }
-        let direction = if target_start > current_start {
+        let direction = if target_page > current_page {
             Direction::Forward
         } else {
             Direction::Backward
         };
-        self.target.move_to(target_start, direction, now);
+        self.target.move_to(target_page, direction, now);
         true
     }
 
@@ -375,12 +363,7 @@ impl Reading {
         let pairing_changed = self.mode.pairs() != next.pairs();
         self.mode = next;
         if pairing_changed {
-            let page = layout::spread_for(
-                self.target.page,
-                next,
-                self.page_count(),
-            )
-            .first;
+            let page = self.spreads.for_page(self.target.page, next).first;
             self.target.snap_for_mode(page);
         } else {
             self.target.direction = Direction::Forward;
@@ -400,15 +383,11 @@ impl Reading {
         let target_spread = self.target_spread();
         let next_spread = is_skimming
             .then(|| {
-                layout::step(
+                self.spreads.step(
                     target_spread.first,
                     self.target.direction,
                     self.mode,
-                    self.page_count(),
                 )
-                .map(|start| {
-                    layout::spread_for(start, self.mode, self.page_count())
-                })
             })
             .flatten();
         let mut pages = Vec::new();
@@ -662,7 +641,6 @@ impl Reading {
     {
         let target_spread = self.target_spread();
         let on_screen = self.on_screen();
-        let page_count = self.page_count();
         let needs_fit = |page: usize| {
             !self.is_faulted(page) && !cache.has_settled_image(page)
         };
@@ -725,18 +703,16 @@ impl Reading {
             .map_or(VRAM_FIT_BUDGET_BYTES, |fifth| {
                 fifth.saturating_mul(LOOKAHEAD_VRAM_NUMERATOR)
             });
-        let ahead = walk_spreads(
+        let ahead = self.spreads.walk(
             target_spread.first,
             self.target.direction,
             self.mode,
-            page_count,
             LOOKAHEAD_FORWARD_DISTANCE,
         );
-        let behind = walk_spreads(
+        let behind = self.spreads.walk(
             target_spread.first,
             self.target.direction.opposite(),
             self.mode,
-            page_count,
             LOOKAHEAD_BACKWARD_DISTANCE,
         );
         let guaranteed_spreads = usize::from(!ahead.is_empty())
@@ -815,7 +791,7 @@ impl Reading {
     fn vram_eviction_priority(&self, page: usize) -> EvictionPriority {
         let target_first = self.target_spread().first;
         let spread_distance =
-            layout::spread_distance(page, target_first, self.mode);
+            self.spreads.distance(page, target_first, self.mode);
         let is_behind = match self.target.direction {
             Direction::Forward => page < target_first,
             Direction::Backward => page > target_first,
@@ -849,27 +825,6 @@ impl Reading {
                 .then_some(page)
         })
     }
-}
-
-fn walk_spreads(
-    start: usize,
-    direction: Direction,
-    mode: ReadingMode,
-    page_count: NonZeroUsize,
-    max_page_distance: usize,
-) -> Vec<Spread> {
-    let mut spreads = Vec::new();
-    let mut current = start;
-    while let Some(next) =
-        layout::step(current, direction, mode, page_count)
-    {
-        if next.abs_diff(start) > max_page_distance {
-            break;
-        }
-        spreads.push(layout::spread_for(next, mode, page_count));
-        current = next;
-    }
-    spreads
 }
 
 fn initial_work_plan(
@@ -1100,8 +1055,7 @@ mod tests {
         assert!(reading.turn(Direction::Forward, false, now));
         assert_eq!(reading.target.page, 3);
 
-        reading.shown =
-            Some(layout::spread_for(3, mode, reading.page_count()));
+        reading.shown = Some(reading.target_spread());
         assert!(reading.turn(Direction::Forward, true, now));
         assert_eq!(reading.target.page, 5);
         assert!(!reading.turn(Direction::Forward, true, now));

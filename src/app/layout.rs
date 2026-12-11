@@ -7,6 +7,7 @@ use strum::VariantArray;
 use winit::keyboard::KeyCode;
 
 use crate::book::catalog::Direction;
+use crate::book::catalog::PageNames;
 use crate::render::textures::DrawQuad;
 
 #[derive(
@@ -47,8 +48,7 @@ impl ReadingMode {
     }
 }
 
-/// One screen's pages, 0-based: the cover alone, then pairs (`1+2`,
-/// `3+4`, ...).
+/// One screen's pages, 0-based: either a single page or a paired spread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Spread {
     pub first: usize,
@@ -90,100 +90,151 @@ impl Spread {
     }
 }
 
-/// Spread containing `page` under `mode`, clamped to the book. An
-/// odd tail shows one page (`second: None`).
-pub fn spread_for(
-    page: usize,
-    mode: ReadingMode,
-    page_count: NonZeroUsize,
-) -> Spread {
-    let total_pages = page_count.get();
-    let clamped_page = page.min(total_pages - 1);
-    if !mode.pairs() {
-        return Spread::single(clamped_page);
-    }
-    if clamped_page == 0 {
-        return Spread::single(0);
-    }
-    let first = spread_start(spread_index(clamped_page, mode));
-    Spread {
-        first,
-        second: (first + 1 < total_pages).then_some(first + 1),
-    }
+fn parent_dir(entry: &str) -> &str {
+    entry.rsplit_once(['/', '\\']).map_or("", |(dir, _)| dir)
 }
 
-/// Next/previous spread start from `page`, wrapping at the ends.
-/// Always returns a spread *start*.
-pub fn advance(
-    page: usize,
-    direction: Direction,
-    mode: ReadingMode,
+/// Spread partition of a book (`0..page_count`), built once from its page
+/// names. In paired modes, each contiguous directory section opens on a
+/// solo cover followed by pairs (`1+2`, `3+4`, ...).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spreads {
     page_count: NonZeroUsize,
-) -> usize {
-    step(page, direction, mode, page_count).unwrap_or_else(|| {
+    paired: Vec<Spread>,
+}
+
+impl Spreads {
+    #[must_use]
+    pub fn from_names(names: &PageNames) -> Self {
+        let mut paired = Vec::new();
+        let mut start = 0;
+        for section in names
+            .chunk_by(|left, right| parent_dir(left) == parent_dir(right))
+        {
+            paired.push(Spread::single(start));
+            let end = start + section.len();
+            for first in (start + 1..end).step_by(2) {
+                paired.push(Spread {
+                    first,
+                    second: (first + 1 < end).then_some(first + 1),
+                });
+            }
+            start = end;
+        }
+        Self {
+            page_count: names.count(),
+            paired,
+        }
+    }
+
+    fn count(&self, mode: ReadingMode) -> usize {
+        if mode.pairs() {
+            self.paired.len()
+        } else {
+            self.page_count.get()
+        }
+    }
+
+    fn at_index(&self, index: usize, mode: ReadingMode) -> Spread {
+        if !mode.pairs() {
+            return Spread::single(index);
+        }
+        self.paired.get(index).copied().unwrap_or(Spread::single(0))
+    }
+
+    fn index_of(&self, page: usize, mode: ReadingMode) -> usize {
+        if !mode.pairs() {
+            return page.min(self.page_count.get() - 1);
+        }
+        self.paired
+            .partition_point(|spread| spread.first <= page)
+            .saturating_sub(1)
+    }
+
+    fn step_index(
+        &self,
+        index: usize,
+        direction: Direction,
+        mode: ReadingMode,
+    ) -> Option<usize> {
         match direction {
-            Direction::Forward => 0,
-            Direction::Backward => last_spread(mode, page_count),
+            Direction::Forward => {
+                (index + 1 < self.count(mode)).then_some(index + 1)
+            }
+            Direction::Backward => index.checked_sub(1),
         }
-    })
-}
-
-/// Next/previous spread start from `page`, or `None` at the book ends.
-pub fn step(
-    page: usize,
-    direction: Direction,
-    mode: ReadingMode,
-    page_count: NonZeroUsize,
-) -> Option<usize> {
-    let total_pages = page_count.get();
-    let clamped_page = page.min(total_pages - 1);
-    if !mode.pairs() {
-        return match direction {
-            Direction::Forward => (clamped_page + 1 < total_pages)
-                .then_some(clamped_page + 1),
-            Direction::Backward => clamped_page.checked_sub(1),
-        };
     }
-    let current_spread = spread_index(clamped_page, mode);
-    let next_spread = match direction {
-        Direction::Forward => {
-            let candidate = current_spread + 1;
-            (candidate < spread_count(total_pages)).then_some(candidate)?
+
+    #[must_use]
+    pub fn for_page(&self, page: usize, mode: ReadingMode) -> Spread {
+        self.at_index(self.index_of(page, mode), mode)
+    }
+
+    #[must_use]
+    pub fn step(
+        &self,
+        page: usize,
+        direction: Direction,
+        mode: ReadingMode,
+    ) -> Option<Spread> {
+        let next_index =
+            self.step_index(self.index_of(page, mode), direction, mode)?;
+        Some(self.at_index(next_index, mode))
+    }
+
+    #[must_use]
+    pub fn advance(
+        &self,
+        page: usize,
+        direction: Direction,
+        mode: ReadingMode,
+    ) -> Spread {
+        self.step(page, direction, mode)
+            .unwrap_or_else(|| match direction {
+                Direction::Forward => self.at_index(0, mode),
+                Direction::Backward => self.last(mode),
+            })
+    }
+
+    #[must_use]
+    pub fn last(&self, mode: ReadingMode) -> Spread {
+        self.at_index(self.count(mode).saturating_sub(1), mode)
+    }
+
+    #[must_use]
+    pub fn distance(
+        &self,
+        from_page: usize,
+        to_page: usize,
+        mode: ReadingMode,
+    ) -> usize {
+        self.index_of(from_page, mode)
+            .abs_diff(self.index_of(to_page, mode))
+    }
+
+    #[must_use]
+    pub fn walk(
+        &self,
+        from_page: usize,
+        direction: Direction,
+        mode: ReadingMode,
+        max_page_distance: usize,
+    ) -> Vec<Spread> {
+        let mut current_index = self.index_of(from_page, mode);
+        let start_page = self.at_index(current_index, mode).first;
+        let mut spreads = Vec::new();
+        while let Some(next_index) =
+            self.step_index(current_index, direction, mode)
+        {
+            let spread = self.at_index(next_index, mode);
+            if spread.first.abs_diff(start_page) > max_page_distance {
+                break;
+            }
+            spreads.push(spread);
+            current_index = next_index;
         }
-        Direction::Backward => current_spread.checked_sub(1)?,
-    };
-    Some(spread_start(next_spread))
-}
-
-const fn spread_index(page: usize, mode: ReadingMode) -> usize {
-    if mode.pairs() { page.div_ceil(2) } else { page }
-}
-
-const fn spread_start(spread_index: usize) -> usize {
-    if spread_index > 0 {
-        2 * spread_index - 1
-    } else {
-        0
+        spreads
     }
-}
-
-const fn spread_count(page_count: usize) -> usize {
-    1 + (page_count - 1).div_ceil(2)
-}
-
-pub fn last_spread(mode: ReadingMode, page_count: NonZeroUsize) -> usize {
-    if !mode.pairs() {
-        return page_count.get() - 1;
-    }
-    spread_start(spread_count(page_count.get()) - 1)
-}
-
-pub fn spread_distance(
-    from_page: usize,
-    to_page: usize,
-    mode: ReadingMode,
-) -> usize {
-    spread_index(from_page, mode).abs_diff(spread_index(to_page, mode))
 }
 
 /// Where pages live: the window area left after egui chrome, in physical
@@ -569,14 +620,22 @@ impl Fit {
 mod tests {
     use super::*;
 
-    fn pages(count: usize) -> NonZeroUsize {
-        NonZeroUsize::new(count).expect("test book is non-empty")
+    fn page_names(names: &[&str]) -> PageNames {
+        let owned = names.iter().map(|&name| String::from(name)).collect();
+        PageNames::new(owned).expect("test book is non-empty")
+    }
+
+    fn flat_names(count: usize) -> PageNames {
+        let owned =
+            (0..count).map(|index| format!("{index:03}.png")).collect();
+        PageNames::new(owned).expect("test book is non-empty")
     }
 
     #[test]
     fn spread_structure() {
         assert_eq!(
-            spread_for(1, ReadingMode::Manga, pages(10)),
+            Spreads::from_names(&flat_names(10))
+                .for_page(1, ReadingMode::Manga),
             Spread {
                 first: 1,
                 second: Some(2)
@@ -584,15 +643,16 @@ mod tests {
         );
         for &mode in ReadingMode::VARIANTS {
             for page_count in 1_usize..=10 {
+                let spreads = Spreads::from_names(&flat_names(page_count));
                 for page in 0..=(page_count + 2) {
                     let clamped = page.min(page_count - 1);
-                    let spread = spread_for(page, mode, pages(page_count));
+                    let spread = spreads.for_page(page, mode);
                     assert!(
                         spread.contains(clamped),
                         "mode {mode:?} page_count {page_count} page {page}"
                     );
                     assert_eq!(
-                        spread_distance(clamped, spread.first, mode),
+                        spreads.distance(clamped, spread.first, mode),
                         0,
                         "mode {mode:?} page_count {page_count} page {page}"
                     );
@@ -625,44 +685,33 @@ mod tests {
     #[test]
     fn advance_steps_between_spread_starts() {
         for page_count in [1_usize, 2, 3, 6, 9, 10, 11, 12] {
+            let spreads = Spreads::from_names(&flat_names(page_count));
             for &mode in ReadingMode::VARIANTS {
                 for page in 0..=page_count {
                     for &direction in Direction::VARIANTS {
-                        let start =
-                            spread_for(page, mode, pages(page_count))
-                                .first;
-                        let stepped = advance(
-                            page,
-                            direction,
-                            mode,
-                            pages(page_count),
-                        );
+                        let start = spreads.for_page(page, mode).first;
+                        let stepped =
+                            spreads.advance(page, direction, mode).first;
                         assert_eq!(
-                            spread_for(stepped, mode, pages(page_count))
-                                .first,
+                            spreads.for_page(stepped, mode).first,
                             stepped,
                             "stepped page must be a spread start: page_count {page_count} mode {mode:?} page {page} direction {direction:?}"
                         );
                         let back = direction.opposite();
                         assert_eq!(
-                            advance(
-                                stepped,
-                                back,
-                                mode,
-                                pages(page_count)
-                            ),
+                            spreads.advance(stepped, back, mode).first,
                             start,
                             "step then step back must round-trip: page_count {page_count} mode {mode:?} page {page} direction {direction:?}"
                         );
                         let at_end = match direction {
                             Direction::Forward => {
-                                start
-                                    == last_spread(mode, pages(page_count))
+                                start == spreads.last(mode).first
                             }
                             Direction::Backward => start == 0,
                         };
-                        let bounded =
-                            step(page, direction, mode, pages(page_count));
+                        let bounded = spreads
+                            .step(page, direction, mode)
+                            .map(|spread| spread.first);
                         assert_eq!(
                             bounded,
                             (!at_end).then_some(stepped),
@@ -670,7 +719,7 @@ mod tests {
                         );
                         if let Some(next) = bounded {
                             assert_eq!(
-                                spread_distance(start, next, mode),
+                                spreads.distance(start, next, mode),
                                 1,
                                 "bounded step moves one spread: page_count {page_count} mode {mode:?} page {page} direction {direction:?}"
                             );
@@ -679,17 +728,74 @@ mod tests {
                 }
             }
         }
+        let spreads = Spreads::from_names(&flat_names(10));
         assert_eq!(
-            advance(1, Direction::Forward, ReadingMode::Manga, pages(10)),
+            spreads
+                .advance(1, Direction::Forward, ReadingMode::Manga)
+                .first,
             3
         );
         assert_eq!(
-            advance(4, Direction::Forward, ReadingMode::Normal, pages(10)),
+            spreads
+                .advance(4, Direction::Forward, ReadingMode::Normal)
+                .first,
             5
         );
         assert_eq!(
-            advance(0, Direction::Forward, ReadingMode::Manga, pages(10)),
+            spreads
+                .advance(0, Direction::Forward, ReadingMode::Manga)
+                .first,
             1
+        );
+    }
+
+    #[test]
+    fn directory_boundaries_reset_pairing() {
+        let volumes = Spreads::from_names(&page_names(&[
+            "a/01/1.jpg",
+            "a/01/2.jpg",
+            "a/01/3.jpg",
+            "a/02/1.jpg",
+            "a/02/2.jpg",
+            "a/02/3.jpg",
+            "a/02/4.jpg",
+            "a/03/1.jpg",
+            "a/03/2.jpg",
+            "a/03/3.jpg",
+        ]));
+        assert_eq!(
+            volumes.paired,
+            [
+                Spread::single(0),
+                Spread {
+                    first: 1,
+                    second: Some(2),
+                },
+                Spread::single(3),
+                Spread {
+                    first: 4,
+                    second: Some(5),
+                },
+                Spread::single(6),
+                Spread::single(7),
+                Spread {
+                    first: 8,
+                    second: Some(9),
+                },
+            ]
+        );
+
+        let nested_paths = Spreads::from_names(&page_names(&[
+            "vol1/ch1/1.jpg",
+            "vol1/ch1/2.jpg",
+            "vol2/ch1/1.jpg",
+            "win\\01\\1.jpg",
+            "win\\01\\2.jpg",
+            "win\\02\\1.jpg",
+        ]));
+        assert_eq!(
+            nested_paths.paired,
+            (0..6).map(Spread::single).collect::<Vec<_>>()
         );
     }
 
