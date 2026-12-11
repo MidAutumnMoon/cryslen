@@ -187,10 +187,15 @@ fn paint_status_bar(
 ) {
     let text_center_y = bar_rect.center().y - BAR_TEXT_UPWARD_BIAS;
     let content_x = bar_rect.x_range().shrink(BAR_SIDE_INSET);
-    let left_max_x = status.reading.as_ref().map_or(content_x.max, |reading| {
-        paint_view_group(painter, content_x.max, text_center_y, reading)
-            - SECTION_GAP
-    });
+    let left_max_x =
+        status.reading.as_ref().map_or(content_x.max, |reading| {
+            paint_view_group(
+                painter,
+                content_x.max,
+                text_center_y,
+                reading,
+            ) - SECTION_GAP
+        });
     let available_left_width = (left_max_x - content_x.min).max(0.0);
     if available_left_width > 0.0 {
         let left_galley = painter

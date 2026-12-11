@@ -357,7 +357,8 @@ impl LoadedBook {
     where
         Item: Slot,
     {
-        let (zoom_scale, quads) = self.reading.resolve_frame(viewport, cache);
+        let (zoom_scale, quads) =
+            self.reading.resolve_frame(viewport, cache);
         let status =
             self.status_line(zoom_scale, wait_shown, open_fault, cache);
         (quads, status)
@@ -384,7 +385,9 @@ impl LoadedBook {
             on_screen.pages().find_map(|page| {
                 cache
                     .has_any(page)
-                    .then(|| cache.page_info(page).map(|info| (page, info)))
+                    .then(|| {
+                        cache.page_info(page).map(|info| (page, info))
+                    })
                     .flatten()
             })
         };
@@ -402,7 +405,8 @@ impl LoadedBook {
             }
             None => (None, None),
         };
-        let fault = open_fault.or_else(|| page_fault.map(|(_, text)| text));
+        let fault =
+            open_fault.or_else(|| page_fault.map(|(_, text)| text));
         StatusLine {
             reading: Some(ReadingStatus {
                 page_count: reading.page_count(),
@@ -1063,7 +1067,8 @@ impl App {
                 };
                 self.open_fault = None;
                 let direction = turn.direction(book.reading.mode());
-                if book.reading.turn(direction, is_repeat, Instant::now()) {
+                if book.reading.turn(direction, is_repeat, Instant::now())
+                {
                     self.needs_redraw = true;
                 }
             }
