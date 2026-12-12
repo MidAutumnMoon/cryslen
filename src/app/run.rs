@@ -239,13 +239,12 @@ impl LoadedBook {
         self.sync_playback(view_step.animated_pages, limits, wake);
         let (playback_deadline, playback_updated) =
             self.tick_playback(now, pages);
-        let playback_dropped =
-            pages.cache_mut().retain_playback(&|page| {
-                self.players
-                    .iter()
-                    .flatten()
-                    .any(|player| player.page == page)
-            });
+        let playback_dropped = pages.cache_mut().retain_playback(|page| {
+            self.players
+                .iter()
+                .flatten()
+                .any(|player| player.page == page)
+        });
         if playback_updated || playback_dropped {
             needs_redraw = true;
         }
@@ -1372,10 +1371,6 @@ mod tests {
 
             fn page_info(&self) -> PageInfo {
                 self.0
-            }
-
-            fn bytes(&self) -> usize {
-                1024
             }
         }
 

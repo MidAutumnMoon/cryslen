@@ -1,31 +1,16 @@
-//! Role-keyed VRAM cache with per-role byte budgets and priority eviction.
+//! Role-keyed VRAM cache with predicate-based retention.
 
 use std::collections::HashMap;
 
 use enum_map::Enum;
 use enum_map::EnumMap;
-use strum::Display;
 use strum::IntoStaticStr;
-use strum::VariantArray;
 
 use crate::image::pixels::PageInfo;
 
 const ROLE_COVER_MARGIN_PX: f64 = 1.0;
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Display,
-    Enum,
-    IntoStaticStr,
-    VariantArray
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Enum, IntoStaticStr)]
 pub enum Role {
     #[strum(serialize = "thumb")]
     Thumb,
@@ -49,16 +34,9 @@ pub enum InsertOutcome {
     EvictedStaleThumb,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct EvictionPriority {
-    pub spread_distance: usize,
-    pub is_behind: bool,
-}
-
 pub trait Slot {
     fn dims(&self) -> (u32, u32);
     fn page_info(&self) -> PageInfo;
-    fn bytes(&self) -> usize;
 }
 
 struct PageSlots<Item> {
@@ -113,18 +91,16 @@ impl<Item: Slot> PageSlots<Item> {
     }
 }
 
-/// Pure role/budget cache parameterized by slot type (`PageTexture` in
+/// Pure role cache parameterized by slot type (`PageTexture` in
 /// production, lightweight test slots in unit tests).
 pub struct SlotTable<Item> {
     pages: HashMap<usize, PageSlots<Item>>,
-    role_bytes: EnumMap<Role, usize>,
 }
 
 impl<Item> Default for SlotTable<Item> {
     fn default() -> Self {
         Self {
             pages: HashMap::new(),
-            role_bytes: EnumMap::default(),
         }
     }
 }
@@ -171,16 +147,6 @@ impl<Item: Slot> SlotTable<Item> {
         self.pages.get(&page)?.playback.as_ref()
     }
 
-    #[must_use]
-    pub fn average_role_bytes(&self, role: Role) -> Option<usize> {
-        let count = self
-            .pages
-            .values()
-            .filter(|slots| slots.roles[role].is_some())
-            .count();
-        self.role_bytes[role].checked_div(count)
-    }
-
     /// Insert `slot` at `(page, role)`. When a fresh `Fit`/`Full` disagrees
     /// with a cached `Thumb` (e.g. an in-place directory edit), the stale
     /// `Thumb` is evicted so layout and status adopt the real dimensions.
@@ -191,26 +157,17 @@ impl<Item: Slot> SlotTable<Item> {
         slot: Item,
     ) -> InsertOutcome {
         let incoming_info = slot.page_info();
-        let incoming_bytes = slot.bytes();
         let entry = self.pages.entry(page).or_default();
-        if let Some(previous) = entry.roles[role].replace(slot) {
-            self.role_bytes[role] =
-                self.role_bytes[role].saturating_sub(previous.bytes());
-        }
-        self.role_bytes[role] =
-            self.role_bytes[role].saturating_add(incoming_bytes);
+        entry.roles[role] = Some(slot);
 
         if role != Role::Thumb
             && let Some(thumb) = &entry.roles[Role::Thumb]
         {
             let thumb_info = thumb.page_info();
-            if (thumb_info.dims != incoming_info.dims
-                || thumb_info.format != incoming_info.format)
-                && let Some(removed) = entry.roles[Role::Thumb].take()
+            if thumb_info.dims != incoming_info.dims
+                || thumb_info.format != incoming_info.format
             {
-                self.role_bytes[Role::Thumb] = self.role_bytes
-                    [Role::Thumb]
-                    .saturating_sub(removed.bytes());
+                entry.roles[Role::Thumb] = None;
                 return InsertOutcome::EvictedStaleThumb;
             }
         }
@@ -223,47 +180,26 @@ impl<Item: Slot> SlotTable<Item> {
 
     pub fn clear(&mut self) {
         self.pages.clear();
-        self.role_bytes = EnumMap::default();
     }
 
-    pub fn evict_to_budget(
-        &mut self,
-        role: Role,
-        budget_bytes: usize,
-        is_pinned: &dyn Fn(usize) -> bool,
-        priority: &dyn Fn(usize) -> EvictionPriority,
-    ) {
-        while self.role_bytes[role] > budget_bytes {
-            let victim = self
-                .pages
-                .iter()
-                .filter(|&(&page, slots)| {
-                    slots.roles[role].is_some() && !is_pinned(page)
-                })
-                .max_by_key(|&(&page, _)| (priority(page), page))
-                .map(|(&page, _)| page);
-            let Some(page) = victim else {
-                break;
-            };
-            if let Some(slots) = self.pages.get_mut(&page) {
-                if let Some(removed) = slots.roles[role].take() {
-                    self.role_bytes[role] = self.role_bytes[role]
-                        .saturating_sub(removed.bytes());
-                }
-                if !slots.has_any() {
-                    self.pages.remove(&page);
+    pub fn retain(&mut self, mut keep: impl FnMut(usize, Role) -> bool) {
+        self.pages.retain(|&page, slots| {
+            for (role, slot) in &mut slots.roles {
+                if slot.is_some() && !keep(page, role) {
+                    *slot = None;
                 }
             }
-        }
+            slots.has_any()
+        });
     }
 
     pub fn retain_playback(
         &mut self,
-        keep_playback: &dyn Fn(usize) -> bool,
+        mut keep: impl FnMut(usize) -> bool,
     ) -> bool {
         let mut removed = false;
         self.pages.retain(|&page, slots| {
-            if slots.playback.is_some() && !keep_playback(page) {
+            if slots.playback.is_some() && !keep(page) {
                 slots.playback = None;
                 removed = true;
             }
@@ -285,7 +221,6 @@ mod tests {
     struct TestSlot {
         dims: (u32, u32),
         info: PageInfo,
-        bytes: usize,
         tag: &'static str,
     }
 
@@ -297,16 +232,11 @@ mod tests {
         fn page_info(&self) -> PageInfo {
             self.info
         }
-
-        fn bytes(&self) -> usize {
-            self.bytes
-        }
     }
 
     fn slot(
         dims: (u32, u32),
         page_dims: (u32, u32),
-        bytes: usize,
         tag: &'static str,
     ) -> TestSlot {
         use crate::image::pixels::Format;
@@ -318,28 +248,19 @@ mod tests {
                 format: Format::Png,
                 animated: false,
             },
-            bytes,
             tag,
         }
     }
 
     #[test]
-    fn best_slot_and_eviction_honor_coverage_pinning_and_stale_thumbs() {
+    fn best_slot_and_retention_honor_coverage_roles_and_stale_thumbs() {
         let mut cache = SlotTable::default();
-        cache.insert(
-            0,
-            Role::Thumb,
-            slot((100, 100), (1000, 1000), 10, "t0"),
-        );
-        cache.insert(
-            0,
-            Role::Fit,
-            slot((500, 500), (1000, 1000), 100, "f0"),
-        );
+        cache.insert(0, Role::Thumb, slot((100, 100), (1000, 1000), "t0"));
+        cache.insert(0, Role::Fit, slot((500, 500), (1000, 1000), "f0"));
         cache.insert(
             0,
             Role::Full,
-            slot((1000, 1000), (1000, 1000), 400, "u0"),
+            slot((1000, 1000), (1000, 1000), "u0"),
         );
 
         assert_eq!(
@@ -353,68 +274,44 @@ mod tests {
             "Full takes over once screen_size exceeds Fit"
         );
 
-        cache
-            .set_playback(0, slot((1000, 1000), (1000, 1000), 400, "pb0"));
+        cache.set_playback(0, slot((1000, 1000), (1000, 1000), "pb0"));
         assert_eq!(
             cache.best_slot(0, (400.0, 400.0)).expect("slot").tag,
             "pb0",
             "playback overrides static roles"
         );
 
-        let mut anim_slot = slot((500, 500), (1000, 1000), 100, "f7");
+        let mut anim_slot = slot((500, 500), (1000, 1000), "f7");
         anim_slot.info.animated = true;
         cache.insert(7, Role::Fit, anim_slot);
-        cache
-            .set_playback(7, slot((1000, 1000), (1000, 1000), 400, "pb7"));
+        cache.set_playback(7, slot((1000, 1000), (1000, 1000), "pb7"));
         assert_eq!(
             cache.best_slot(7, (400.0, 400.0)).expect("slot").tag,
             "pb7"
         );
         assert!(cache.page_info(7).expect("info").animated);
-        assert!(!cache.retain_playback(&|page| page == 0 || page == 7));
-        assert!(cache.retain_playback(&|page| page == 0));
-        assert!(!cache.retain_playback(&|page| page == 0));
+        assert!(!cache.retain_playback(|page| page == 0 || page == 7));
+        assert!(cache.retain_playback(|page| page == 0));
+        assert!(!cache.retain_playback(|page| page == 0));
         assert!(cache.has(7, Role::Fit));
 
         // Stale thumb with wrong page_dims gets evicted when Fit arrives.
-        cache.insert(
-            1,
-            Role::Thumb,
-            slot((100, 100), (500, 500), 10, "t1"),
-        );
+        cache.insert(1, Role::Thumb, slot((100, 100), (500, 500), "t1"));
         assert_eq!(
-            cache.insert(
-                1,
-                Role::Fit,
-                slot((600, 600), (800, 800), 100, "f1"),
-            ),
+            cache
+                .insert(1, Role::Fit, slot((600, 600), (800, 800), "f1"),),
             InsertOutcome::EvictedStaleThumb
         );
         assert!(!cache.has(1, Role::Thumb));
         assert_eq!(cache.page_info(1).expect("info").dims, (800, 800));
 
-        // Eviction skips pinned pages and evicts farthest priority first.
-        cache.insert(
-            2,
-            Role::Fit,
-            slot((500, 500), (500, 500), 100, "f2"),
-        );
-        cache.insert(
-            5,
-            Role::Fit,
-            slot((500, 500), (500, 500), 100, "f5"),
-        );
-        cache.evict_to_budget(
-            Role::Fit,
-            200,
-            &|page| page == 5,
-            &|page| EvictionPriority {
-                spread_distance: page,
-                is_behind: false,
-            },
-        );
-        assert!(cache.has(5, Role::Fit), "pinned page stays");
-        assert!(!cache.has(2, Role::Fit), "unpinned farther page evicted");
-        assert!(cache.has(0, Role::Fit), "closer page kept");
+        cache.retain(|page, role| {
+            !matches!((page, role), (0, Role::Full) | (1, _))
+        });
+        assert!(cache.playback(0).is_some(), "playback stays untouched");
+        assert!(!cache.has(0, Role::Full));
+        assert!(cache.has(0, Role::Fit));
+        assert!(!cache.has_any(1), "empty page entry removed");
+        assert!(cache.has(7, Role::Fit));
     }
 }

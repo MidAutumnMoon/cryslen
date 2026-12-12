@@ -192,14 +192,15 @@ impl Spreads {
     }
 
     #[must_use]
-    pub fn distance(
+    pub fn page_distance(
         &self,
         from_page: usize,
         to_page: usize,
         mode: ReadingMode,
     ) -> usize {
-        self.index_of(from_page, mode)
-            .abs_diff(self.index_of(to_page, mode))
+        self.for_page(from_page, mode)
+            .first
+            .abs_diff(self.for_page(to_page, mode).first)
     }
 
     #[must_use]
@@ -217,7 +218,9 @@ impl Spreads {
             self.step_index(current_index, direction, mode)
         {
             let spread = self.at_index(next_index, mode);
-            if spread.first.abs_diff(start_page) > max_page_distance {
+            if self.page_distance(spread.first, start_page, mode)
+                > max_page_distance
+            {
                 break;
             }
             spreads.push(spread);
@@ -642,7 +645,7 @@ mod tests {
                         "mode {mode:?} page_count {page_count} page {page}"
                     );
                     assert_eq!(
-                        spreads.distance(clamped, spread.first, mode),
+                        spreads.page_distance(clamped, spread.first, mode),
                         0,
                         "mode {mode:?} page_count {page_count} page {page}"
                     );
@@ -707,13 +710,6 @@ mod tests {
                             (!at_end).then_some(stepped),
                             "bounded step must match advance except at book ends: page_count {page_count} mode {mode:?} page {page} direction {direction:?}"
                         );
-                        if let Some(next) = bounded {
-                            assert_eq!(
-                                spreads.distance(start, next, mode),
-                                1,
-                                "bounded step moves one spread: page_count {page_count} mode {mode:?} page {page} direction {direction:?}"
-                            );
-                        }
                     }
                 }
             }

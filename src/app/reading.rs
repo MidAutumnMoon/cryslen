@@ -1,4 +1,4 @@
-//! Current book reading state, spread/fit tracking, VRAM budgets, and load planning.
+//! Current book reading state, spread/fit tracking, VRAM retention, and load planning.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
@@ -20,22 +20,27 @@ use crate::book::loader::Request;
 use crate::book::loader::WorkPlan;
 use crate::image::pixels::ImageLimits;
 use crate::image::pixels::TargetRole;
-use crate::render::cache::EvictionPriority;
 use crate::render::cache::Role;
 use crate::render::cache::Slot;
 use crate::render::cache::SlotTable;
 use crate::render::textures::DrawQuad;
 
-const VRAM_FIT_BUDGET_BYTES: usize = 384 * 1024 * 1024;
-const VRAM_THUMB_BUDGET_BYTES: usize = 64 * 1024 * 1024;
-const VRAM_FULL_BUDGET_BYTES: usize = 192 * 1024 * 1024;
-
 const THUMB_FALLBACK_GRACE: Duration = Duration::from_millis(50);
-const LOOKAHEAD_FORWARD_DISTANCE: usize = 16;
-const LOOKAHEAD_BACKWARD_DISTANCE: usize = 4;
-const DEFAULT_FIT_PAGE_BYTES: usize = 8 * 1024 * 1024;
-const LOOKAHEAD_VRAM_NUMERATOR: usize = 4;
-const LOOKAHEAD_VRAM_DENOMINATOR: usize = 5;
+const LOOKAHEAD_FORWARD_PAGES: usize = 16;
+const LOOKAHEAD_BACKWARD_PAGES: usize = 4;
+const FIT_RETAIN_PAGES: usize = LOOKAHEAD_FORWARD_PAGES;
+const THUMB_RETAIN_PAGES: usize = 64;
+
+const _: () = {
+    assert!(
+        FIT_RETAIN_PAGES >= LOOKAHEAD_FORWARD_PAGES,
+        "FIT_RETAIN_PAGES must cover forward lookahead"
+    );
+    assert!(
+        FIT_RETAIN_PAGES >= LOOKAHEAD_BACKWARD_PAGES,
+        "FIT_RETAIN_PAGES must cover backward lookahead"
+    );
+};
 
 #[derive(Clone, Copy, Default)]
 enum WaitLogState {
@@ -424,6 +429,7 @@ impl Reading {
         if shown_changed {
             self.target.fit.commit();
         }
+        cache.retain(|page, role| self.retains(page, role));
         let seat_dims = self.seat_dims(cache);
         let spread_layout = layout::layout(seat_dims);
         let spread_size = spread_layout.total();
@@ -439,8 +445,6 @@ impl Reading {
                 "placement"
             );
         }
-
-        self.evict_vram(cache);
 
         let (viewport_width, viewport_height) = viewport.size();
         let zoom_scale = (viewport_width > 0 && viewport_height > 0)
@@ -464,35 +468,20 @@ impl Reading {
         }
     }
 
-    fn evict_vram<Item>(&self, cache: &mut SlotTable<Item>)
-    where
-        Item: Slot,
-    {
-        let on_screen = self.on_screen();
-        let target_spread = self.target_spread();
-        let is_active = |page: usize| {
-            on_screen.contains(page) || target_spread.contains(page)
+    fn retains(&self, page: usize, role: Role) -> bool {
+        if self.on_screen().contains(page) {
+            return true;
+        }
+        let max_page_distance = match role {
+            Role::Full => return false,
+            Role::Fit => FIT_RETAIN_PAGES,
+            Role::Thumb => THUMB_RETAIN_PAGES,
         };
-        let is_visible = |page: usize| on_screen.contains(page);
-        let priority = |page: usize| self.vram_eviction_priority(page);
-        cache.evict_to_budget(
-            Role::Fit,
-            VRAM_FIT_BUDGET_BYTES,
-            &is_active,
-            &priority,
-        );
-        cache.evict_to_budget(
-            Role::Thumb,
-            VRAM_THUMB_BUDGET_BYTES,
-            &is_active,
-            &priority,
-        );
-        cache.evict_to_budget(
-            Role::Full,
-            VRAM_FULL_BUDGET_BYTES,
-            &is_visible,
-            &priority,
-        );
+        self.spreads.page_distance(
+            page,
+            self.target_spread().first,
+            self.mode,
+        ) <= max_page_distance
     }
 
     fn seat_dims<Item>(
@@ -669,12 +658,8 @@ impl Reading {
         }
 
         let mut current = Vec::new();
-        let mut budgeted_pages = Vec::new();
         for spread in [target_spread, on_screen] {
             for page in spread.seats(self.mode).into_iter().flatten() {
-                if !budgeted_pages.contains(&page) {
-                    budgeted_pages.push(page);
-                }
                 if needs_fit(page) {
                     push_request(&mut current, page, TargetRole::Fit);
                 }
@@ -694,29 +679,18 @@ impl Reading {
             }
         }
 
-        let fit_page_bytes = cache
-            .average_role_bytes(Role::Fit)
-            .unwrap_or(DEFAULT_FIT_PAGE_BYTES)
-            .max(1);
-        let lookahead_budget_bytes = VRAM_FIT_BUDGET_BYTES
-            .checked_div(LOOKAHEAD_VRAM_DENOMINATOR)
-            .map_or(VRAM_FIT_BUDGET_BYTES, |fifth| {
-                fifth.saturating_mul(LOOKAHEAD_VRAM_NUMERATOR)
-            });
         let ahead = self.spreads.walk(
             target_spread.first,
             self.target.direction,
             self.mode,
-            LOOKAHEAD_FORWARD_DISTANCE,
+            LOOKAHEAD_FORWARD_PAGES,
         );
         let behind = self.spreads.walk(
             target_spread.first,
             self.target.direction.opposite(),
             self.mode,
-            LOOKAHEAD_BACKWARD_DISTANCE,
+            LOOKAHEAD_BACKWARD_PAGES,
         );
-        let guaranteed_spreads = usize::from(!ahead.is_empty())
-            + usize::from(!behind.is_empty());
         let prioritized_spreads = ahead
             .first()
             .into_iter()
@@ -724,26 +698,8 @@ impl Reading {
             .chain(ahead.get(1..).into_iter().flatten())
             .chain(behind.get(1..).into_iter().flatten());
         let mut lookahead = Vec::new();
-        for (spread_index, spread) in prioritized_spreads.enumerate() {
-            let new_pages = spread
-                .seats(self.mode)
-                .into_iter()
-                .flatten()
-                .filter(|page| !budgeted_pages.contains(page))
-                .count();
-            if spread_index >= guaranteed_spreads
-                && budgeted_pages
-                    .len()
-                    .saturating_add(new_pages)
-                    .saturating_mul(fit_page_bytes)
-                    > lookahead_budget_bytes
-            {
-                break;
-            }
+        for spread in prioritized_spreads {
             for page in spread.seats(self.mode).into_iter().flatten() {
-                if !budgeted_pages.contains(&page) {
-                    budgeted_pages.push(page);
-                }
                 if needs_fit(page)
                     && !current.iter().any(|request| request.page == page)
                     && !lookahead.contains(&page)
@@ -786,20 +742,6 @@ impl Reading {
             }
             (WaitLogState::Logged, true) => WaitLogState::Logged,
         };
-    }
-
-    fn vram_eviction_priority(&self, page: usize) -> EvictionPriority {
-        let target_first = self.target_spread().first;
-        let spread_distance =
-            self.spreads.distance(page, target_first, self.mode);
-        let is_behind = match self.target.direction {
-            Direction::Forward => page < target_first,
-            Direction::Backward => page > target_first,
-        };
-        EvictionPriority {
-            spread_distance,
-            is_behind,
-        }
     }
 
     fn animated_targets<Item>(
@@ -894,7 +836,6 @@ mod tests {
     struct TestSlot {
         dims: (u32, u32),
         info: PageInfo,
-        bytes: usize,
     }
 
     impl Slot for TestSlot {
@@ -904,10 +845,6 @@ mod tests {
 
         fn page_info(&self) -> PageInfo {
             self.info
-        }
-
-        fn bytes(&self) -> usize {
-            self.bytes
         }
     }
 
@@ -919,19 +856,6 @@ mod tests {
                 format,
                 animated,
             },
-            bytes: 1024,
-        }
-    }
-
-    fn slot_with_bytes(bytes: usize) -> TestSlot {
-        TestSlot {
-            dims: (800, 600),
-            info: PageInfo {
-                dims: (800, 600),
-                format: Format::Png,
-                animated: false,
-            },
-            bytes,
         }
     }
 
@@ -1155,14 +1079,13 @@ mod tests {
     }
 
     #[test]
-    fn work_plan_bounds_lookahead_by_window_bytes() {
-        let mode = ReadingMode::Normal;
+    fn work_plan_prioritizes_lookahead_order_and_distances() {
         let (mut reading, _) =
-            reading_with_pages(60, Some("010.png"), mode);
+            reading_with_pages(60, Some("010.png"), ReadingMode::Normal);
         reading.shown = Some(Spread::single(10));
 
         let mut cache = SlotTable::default();
-        cache.insert(10, Role::Fit, slot_with_bytes(8 * 1024 * 1024));
+        cache.insert(10, Role::Fit, slot((800, 600), Format::Png, false));
         let normal_plan = reading.build_work(
             false,
             None,
@@ -1170,40 +1093,110 @@ mod tests {
             false,
             &cache,
         );
-        assert_eq!(
-            normal_plan.lookahead.get(..3),
-            Some([11, 9, 12].as_slice())
-        );
-        assert!(
-            normal_plan.lookahead.len() >= 18,
-            "8 MiB/page allows lookahead window, got {}",
-            normal_plan.lookahead.len()
-        );
+        let expected_normal: Vec<usize> = [11, 9]
+            .into_iter()
+            .chain(12..=26)
+            .chain((6..=8).rev())
+            .collect();
+        assert_eq!(normal_plan.lookahead, expected_normal);
 
-        let mut tight_cache = SlotTable::default();
-        tight_cache.insert(
-            10,
-            Role::Fit,
-            slot_with_bytes(80 * 1024 * 1024),
-        );
-        let tight_plan = reading.build_work(
+        let (mut manga_reading, _) =
+            reading_with_pages(60, Some("011.png"), ReadingMode::Manga);
+        manga_reading.shown = Some(Spread {
+            first: 11,
+            second: Some(12),
+        });
+        let manga_plan = manga_reading.build_work(
             false,
             None,
             testkit::limits(),
             false,
-            &tight_cache,
+            &SlotTable::<TestSlot>::default(),
         );
-        assert!(
-            tight_plan.lookahead.len() < 8,
-            "80 MiB/page caps lookahead early, got {}",
-            tight_plan.lookahead.len()
+        assert_eq!(
+            manga_plan.lookahead.get(..4),
+            Some([14, 13, 10, 9].as_slice())
         );
-        for page in [11, 9] {
-            assert!(
-                tight_plan.lookahead.contains(&page),
-                "+1 and -1 stay guaranteed"
+        assert_eq!(manga_plan.lookahead.last().copied(), Some(7));
+        assert!(manga_plan.lookahead.contains(&27));
+        assert!(manga_plan.lookahead.contains(&28));
+        assert!(!manga_plan.lookahead.contains(&29));
+    }
+
+    #[test]
+    fn reconcile_view_retains_on_screen_and_symmetric_windows() {
+        const ON_SCREEN_PAGE: usize = 80;
+        const TARGET_PAGE: usize = ON_SCREEN_PAGE - 1;
+        const FIT_EDGE_PAGE: usize = TARGET_PAGE + FIT_RETAIN_PAGES;
+        const PAST_FIT_PAGE: usize = FIT_EDGE_PAGE + 1;
+        const PAST_THUMB_PAGE: usize =
+            TARGET_PAGE - THUMB_RETAIN_PAGES - 1;
+
+        let landing = format!("{ON_SCREEN_PAGE:03}.png");
+        let (mut reading, _) =
+            reading_with_pages(120, Some(&landing), ReadingMode::Normal);
+        reading.shown = Some(Spread::single(ON_SCREEN_PAGE));
+        assert!(reading.turn(Direction::Backward, false, Instant::now()));
+
+        let mut cache = SlotTable::default();
+        for page in [PAST_THUMB_PAGE, FIT_EDGE_PAGE, PAST_FIT_PAGE] {
+            cache.insert(
+                page,
+                Role::Fit,
+                slot((800, 600), Format::Png, false),
+            );
+            cache.insert(
+                page,
+                Role::Thumb,
+                slot((100, 100), Format::Png, false),
             );
         }
+        cache.insert(
+            PAST_THUMB_PAGE,
+            Role::Full,
+            slot((800, 600), Format::Png, false),
+        );
+        cache.insert(
+            ON_SCREEN_PAGE,
+            Role::Full,
+            slot((800, 600), Format::Png, false),
+        );
+        let _step = reading.reconcile_view(
+            &mut cache,
+            Viewport::above_bottom_bar((1000, 800), 800.0),
+            testkit::limits(),
+            false,
+            true,
+            Instant::now(),
+        );
+        assert!(
+            cache.has(ON_SCREEN_PAGE, Role::Full),
+            "on-screen Full retained"
+        );
+        assert!(
+            !cache.has(PAST_THUMB_PAGE, Role::Full),
+            "off-screen Full pruned"
+        );
+        assert!(
+            !cache.has(PAST_THUMB_PAGE, Role::Fit),
+            "out-of-window Fit pruned"
+        );
+        assert!(
+            !cache.has(PAST_THUMB_PAGE, Role::Thumb),
+            "out-of-window Thumb pruned"
+        );
+        assert!(
+            cache.has(FIT_EDGE_PAGE, Role::Fit),
+            "in-window Fit retained"
+        );
+        assert!(
+            !cache.has(PAST_FIT_PAGE, Role::Fit),
+            "past-window Fit pruned"
+        );
+        assert!(
+            cache.has(PAST_FIT_PAGE, Role::Thumb),
+            "in-window Thumb retained"
+        );
     }
 
     #[test]

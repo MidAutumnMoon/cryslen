@@ -221,7 +221,6 @@ pub struct PageTexture {
     page_info: PageInfo,
     transfer: Transfer,
     needs_dither: bool,
-    resident_bytes: usize,
     layout: PixelLayout,
 }
 
@@ -243,10 +242,6 @@ impl Slot for PageTexture {
 
     fn page_info(&self) -> PageInfo {
         self.page_info
-    }
-
-    fn bytes(&self) -> usize {
-        self.resident_bytes
     }
 }
 
@@ -971,7 +966,6 @@ fn upload_page_texture(gl: Arc<Context>, image: &Image) -> PageTexture {
             image.transfer(),
             image.pixels().depth(),
         ),
-        resident_bytes: image.resident_bytes(),
         layout,
     }
 }
@@ -988,7 +982,6 @@ fn upload_thumb_texture(
         page_info: thumb.info,
         transfer: Transfer::Srgb,
         needs_dither: false,
-        resident_bytes: thumb.rgba.len(),
         layout: PixelLayout::Rgba { texture },
     }
 }

@@ -1,6 +1,6 @@
 # Rendering: Wayland, GL, egui
 
-Wayland-only GUI: `winit` owns the window and events, `glutin` binds EGL, `glow` calls GL, `Window` (`src/render/window.rs`) hosts `egui_glow::Painter` + `PageRenderer` (`src/render/textures.rs`), and `App` (`src/app/run.rs`) emits layout-decoupled `DrawQuad`s (`src/app/layout.rs`). Role budgets and eviction are in `docs/internal/cache.md`.
+Wayland-only GUI: `winit` owns the window and events, `glutin` binds EGL, `glow` calls GL, `Window` (`src/render/window.rs`) hosts `egui_glow::Painter` + `PageRenderer` (`src/render/textures.rs`), and `App` (`src/app/run.rs`) emits layout-decoupled `DrawQuad`s (`src/app/layout.rs`). Role retention is in `docs/internal/cache.md`.
 
 ## Frame loop (`src/app/run.rs`)
 

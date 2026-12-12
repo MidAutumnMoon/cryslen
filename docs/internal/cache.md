@@ -2,7 +2,7 @@
 
 ## Roles and layout
 
-- Role selection (`Thumb`, `Fit`, `Full`), `WorkPlan` construction, and VRAM budget eviction live in `src/app/reading.rs`; slot storage and eviction live in `src/render/cache.rs` (`SlotTable<Item>`), GPU upload in `src/render/textures.rs`, and derivation in `src/image/resample.rs`.
+- Role selection (`Thumb`, `Fit`, `Full`), `WorkPlan` construction, and VRAM window retention live in `src/app/reading.rs`; slot storage and `retain` live in `src/render/cache.rs` (`SlotTable<Item>`), GPU upload in `src/render/textures.rs`, and derivation in `src/image/resample.rs`.
 - Layout and status use `PageInfo` (`dims`, `format`, `animated`), so role promotion keeps spread pairing unchanged; mismatched cached thumbnails are evicted on `Fit`/`Full` arrival and overwritten in the thumb store.
 - Only thumbnails persist to disk (frame 0 for animated pages).
 
@@ -19,6 +19,6 @@
 
 ## Presentation and input
 
-- VRAM holds per-role byte-budgeted caches (`src/app/reading.rs`, `src/render/cache.rs`).
+- VRAM retains per-role sliding windows around the current/target spread (`Fit` symmetric around target, `Thumb` wider for skimming, `Full` on-screen only; `src/app/reading.rs`, `src/render/cache.rs`).
 - Key-repeat skims (`src/app/run.rs`, `src/app/reading.rs`) pace turns to one spread ahead of screen, show warm thumbnails immediately, and pause `Fit` work while every seat has a preview so stopping sharpens on an idle CPU.
 - Discrete turns wait a brief grace window for `Fit` before falling back to a warm thumbnail, then sharpen in place.
