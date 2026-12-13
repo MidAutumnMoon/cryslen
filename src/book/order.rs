@@ -28,17 +28,17 @@ impl PartialOrd for Segment<'_> {
     }
 }
 
-pub(super) fn entry_dir(entry: &str) -> &str {
+pub fn entry_dir(entry: &str) -> &str {
     split_entry_path(entry).0
 }
 
-pub(super) fn compare_segment(left: &str, right: &str) -> Ordering {
+pub fn compare_segment(left: &str, right: &str) -> Ordering {
     tokens(left.as_bytes())
         .cmp(tokens(right.as_bytes()))
         .then_with(|| left.cmp(right))
 }
 
-pub(super) fn compare_file_name(left: &str, right: &str) -> Ordering {
+pub fn compare_file_name(left: &str, right: &str) -> Ordering {
     let (left_stem, left_extension) = split_file_extension(left);
     let (right_stem, right_extension) = split_file_extension(right);
     (Segment(left_stem), Segment(left_extension))
@@ -47,7 +47,7 @@ pub(super) fn compare_file_name(left: &str, right: &str) -> Ordering {
 
 /// Keeps each `entry_dir` contiguous for `PageNames::dir_sections`, and
 /// returns `Equal` only for identical strings for `source::duplicate_name`.
-pub(super) fn compare_archive_entry(left: &str, right: &str) -> Ordering {
+pub fn compare_archive_entry(left: &str, right: &str) -> Ordering {
     let (left_dir, left_file_name) = split_entry_path(left);
     let (right_dir, right_file_name) = split_entry_path(right);
     let dir_order = if left_dir == right_dir {

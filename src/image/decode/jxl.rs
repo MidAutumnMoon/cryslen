@@ -14,7 +14,7 @@ use super::codec::DecodeOutcome;
 
 const MAX_JXL_THREADS: usize = 16;
 
-pub(super) fn decode(
+pub fn decode(
     bytes: &[u8],
     max_threads: usize,
     cancel: &AtomicBool,

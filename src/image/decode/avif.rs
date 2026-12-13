@@ -24,7 +24,7 @@ enum AvifDepth {
     U16(WideDepth),
 }
 
-pub(super) fn decode(
+pub fn decode(
     bytes: &[u8],
     max_threads: usize,
 ) -> eros::Result<Image> {

@@ -5,7 +5,7 @@ use crate::image::pixels::Image;
 
 /// Decode with a concrete decoder so EXIF orientation is readable, then
 /// apply it.
-pub(super) fn decode(bytes: &[u8], format: Format) -> eros::Result<Image> {
+pub fn decode(bytes: &[u8], format: Format) -> eros::Result<Image> {
     use std::io::Cursor;
 
     use image::DynamicImage;

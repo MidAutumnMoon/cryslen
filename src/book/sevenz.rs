@@ -9,12 +9,12 @@ use sevenz_rust2::Archive;
 const MEM_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_SEVENZIP_HEADER_KIB: u64 = 128 * 1024;
 
-pub(super) struct PlannedBlock {
+pub struct PlannedBlock {
     pub index: usize,
     pub page_count: NonZeroUsize,
 }
 
-pub(super) struct SevenZipPlan {
+pub struct SevenZipPlan {
     pub blocks: Vec<PlannedBlock>,
     pub empty_pages: Vec<usize>,
 }
@@ -171,13 +171,13 @@ fn parse_mem_available_bytes(meminfo: &str) -> Option<u64> {
     kib.checked_mul(BYTES_PER_KIB)
 }
 
-pub(super) fn mem_available_bytes() -> Option<u64> {
+pub fn mem_available_bytes() -> Option<u64> {
     use std::fs;
 
     parse_mem_available_bytes(&fs::read_to_string("/proc/meminfo").ok()?)
 }
 
-pub(super) fn sevenzip_header_limit_kib(
+pub fn sevenzip_header_limit_kib(
     available_bytes: Option<u64>,
 ) -> usize {
     const KIB_SHIFT: u32 = 10;
@@ -193,7 +193,7 @@ pub(super) fn sevenzip_header_limit_kib(
     usize::try_from(budget_kib).unwrap_or(usize::MAX)
 }
 
-pub(super) fn guard_memory(
+pub fn guard_memory(
     needed_bytes: u64,
     available_bytes: Option<u64>,
     reclaimable_bytes: u64,
