@@ -614,11 +614,9 @@ fn book_key(
     hasher.update(&modified.as_secs().to_le_bytes());
     hasher.update(&modified.subsec_nanos().to_le_bytes());
     hasher.update(&(names.len() as u64).to_le_bytes());
-    if !archive {
-        for name in names {
-            hasher.update(name.as_bytes());
-            hasher.update(KEY_FIELD_SEPARATOR);
-        }
+    for name in names {
+        hasher.update(name.as_bytes());
+        hasher.update(KEY_FIELD_SEPARATOR);
     }
     Some(hasher.digest128().to_le_bytes())
 }

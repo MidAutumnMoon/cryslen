@@ -29,6 +29,7 @@ use zip::ZipArchive;
 
 use crate::book::catalog;
 use crate::book::catalog::PageNames;
+use crate::book::order;
 use crate::book::sevenz;
 use crate::book::sevenz::SevenZipPlan;
 use crate::image::decode::codec;
@@ -357,7 +358,7 @@ impl Source {
                 catalog::entry_is_file(&entry).then_some(name)
             })
             .collect();
-        names.sort_by(|left, right| catalog::compare_names(left, right));
+        names.sort_by(|left, right| order::compare_file_name(left, right));
         Self::from_names(Backend::Directory(dir.to_path_buf()), names)
     }
 
@@ -594,7 +595,7 @@ fn validated_listing(
         .map(|entry| entry.unpacked_bytes)
         .fold(0, u64::saturating_add);
     entries.sort_by(|left, right| {
-        catalog::compare_names(&left.name, &right.name)
+        order::compare_archive_entry(&left.name, &right.name)
     });
     let (names, archive_indices): (Vec<_>, Vec<_>) = entries
         .into_iter()
@@ -1008,14 +1009,19 @@ mod tests {
             testkit::tiny_png(1, 1, [0, 0, 0, 255]),
         )
         .expect("write cover.PNG");
+        fs::write(
+            dir.path().join("CG01.png"),
+            testkit::tiny_png(1, 1, [0, 0, 0, 255]),
+        )
+        .expect("write CG01.png");
         fs::write(dir.path().join("notes.txt"), b"not a page")
             .expect("write notes.txt");
         let source = Source::open(dir.path()).expect("dir opens");
         assert_eq!(
             source.names,
-            ["c1.png", "c2.png", "c10.png", "cover.PNG"]
+            ["c1.png", "c2.png", "c10.png", "CG01.png", "cover.PNG"]
         );
-        assert_eq!(source.names().count().get(), 4);
+        assert_eq!(source.names().count().get(), 5);
         assert_eq!(source.name(2), Some("c10.png"));
         assert!(!source.is_archive());
         let expected = testkit::tiny_png(1, 1, [7, 8, 9, 255]);
@@ -1077,6 +1083,7 @@ mod tests {
                 ("b/002.png", 2),
                 ("b/020.png", 3),
                 ("b/deep/005.png", 4),
+                ("b/z.png", 5),
             ] {
                 zip.start_file(name, options).unwrap();
                 zip.write_all(&testkit::tiny_png(
@@ -1093,7 +1100,13 @@ mod tests {
         let source = Source::open(&zip_path).expect("zip opens");
         assert_eq!(
             source.names,
-            ["b/002.png", "b/010.png", "b/020.png", "b/deep/005.png"]
+            [
+                "b/002.png",
+                "b/010.png",
+                "b/020.png",
+                "b/z.png",
+                "b/deep/005.png",
+            ]
         );
         let page = testkit::readable_page(&source, 1);
         assert_eq!(

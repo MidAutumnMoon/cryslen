@@ -80,10 +80,6 @@ impl Spread {
     }
 }
 
-fn parent_dir(entry: &str) -> &str {
-    entry.rsplit_once(['/', '\\']).map_or("", |(dir, _)| dir)
-}
-
 /// Spread partition of a book (`0..page_count`), built once from its page
 /// names. In paired modes, each contiguous directory section opens on a
 /// solo cover followed by pairs (`1+2`, `3+4`, ...).
@@ -98,9 +94,7 @@ impl Spreads {
     pub fn from_names(names: &PageNames) -> Self {
         let mut paired = Vec::new();
         let mut start = 0;
-        for section in names
-            .chunk_by(|left, right| parent_dir(left) == parent_dir(right))
-        {
+        for section in names.dir_sections() {
             paired.push(Spread::single(start));
             let end = start + section.len();
             for first in (start + 1..end).step_by(2) {

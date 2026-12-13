@@ -122,13 +122,11 @@ impl Reading {
         fit_mode: FitMode,
         has_thumbs: bool,
     ) -> (Self, WorkPlan) {
-        use crate::book::catalog;
-
         let book_name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned());
         let target_page =
-            land_on.map_or(0, |name| catalog::landing(&page_names, name));
+            land_on.map_or(0, |name| page_names.landing(name));
         let spreads = Spreads::from_names(&page_names);
         let target_spread = spreads.for_page(target_page, mode);
         let work = initial_work_plan(target_spread, mode, has_thumbs);

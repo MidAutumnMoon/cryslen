@@ -1,7 +1,3 @@
-//! Book catalog: archive detection, sibling books, and the natural order
-//! shared by listings and sibling walks.
-
-use std::cmp::Ordering;
 use std::fs;
 use std::fs::DirEntry;
 use std::num::NonZeroUsize;
@@ -50,6 +46,28 @@ impl PageNames {
             .get(page)
             .or_else(|| self.names.first())
             .map_or("", String::as_str)
+    }
+
+    /// Index of `name` (exact match, then ASCII case-insensitive, else `0`).
+    #[must_use]
+    pub fn landing(&self, name: &str) -> usize {
+        self.names
+            .iter()
+            .position(|entry| entry == name)
+            .or_else(|| {
+                self.names
+                    .iter()
+                    .position(|entry| entry.eq_ignore_ascii_case(name))
+            })
+            .unwrap_or(0)
+    }
+
+    pub fn dir_sections(&self) -> impl Iterator<Item = &[String]> {
+        use crate::book::order;
+
+        self.names.chunk_by(|left, right| {
+            order::entry_dir(left) == order::entry_dir(right)
+        })
     }
 }
 
@@ -139,10 +157,11 @@ pub fn sibling(
 ) -> Option<PathBuf> {
     use std::ffi::OsString;
 
+    use crate::book::order;
+
     struct SiblingEntry {
         sort_key: String,
         file_name: OsString,
-        path: PathBuf,
     }
 
     let parent = path
@@ -153,26 +172,28 @@ pub fn sibling(
     let mut siblings: Vec<SiblingEntry> = fs::read_dir(parent)
         .ok()?
         .filter_map(Result::ok)
-        .filter(|entry| {
-            if is_archive {
-                self::is_archive(Path::new(&entry.file_name()))
-                    && entry_is_file(entry)
-            } else {
-                entry_is_dir(entry)
-            }
-        })
-        .map(|entry| {
+        .filter_map(|entry| {
             let file_name = entry.file_name();
-            let sort_key = file_name.to_string_lossy().into_owned();
-            SiblingEntry {
-                sort_key,
+            let same_kind = if is_archive {
+                self::is_archive(Path::new(&file_name))
+                    && entry_is_file(&entry)
+            } else {
+                entry_is_dir(&entry)
+            };
+            same_kind.then(|| SiblingEntry {
+                sort_key: file_name.to_string_lossy().into_owned(),
                 file_name,
-                path: entry.path(),
-            }
+            })
         })
         .collect();
+    let compare = if is_archive {
+        order::compare_file_name
+    } else {
+        order::compare_segment
+    };
     siblings.sort_by(|left, right| {
-        compare_names(&left.sort_key, &right.sort_key)
+        compare(&left.sort_key, &right.sort_key)
+            .then_with(|| left.file_name.cmp(&right.file_name))
     });
     let position = siblings
         .iter()
@@ -181,88 +202,9 @@ pub fn sibling(
         Direction::Forward => position.checked_add(1)?,
         Direction::Backward => position.checked_sub(1)?,
     };
-    siblings.get(neighbor_index).map(|entry| entry.path.clone())
-}
-
-/// The index of the entry a file argument names, preferring an exact match
-/// over a case-insensitive fallback, or the first page when absent.
-pub fn landing(entries: &[String], name: &str) -> usize {
-    entries
-        .iter()
-        .position(|entry| entry == name)
-        .or_else(|| {
-            entries
-                .iter()
-                .position(|entry| entry.eq_ignore_ascii_case(name))
-        })
-        .unwrap_or(0)
-}
-
-/// Natural order over UTF-8 names: ASCII digit runs compare numerically
-/// (fewer leading zeros first); remaining text compares by code point.
-/// Only identical names compare equal.
-pub fn compare_names(left: &str, right: &str) -> Ordering {
-    let (mut left, mut right) = (left.as_bytes(), right.as_bytes());
-    loop {
-        match (left.first(), right.first()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(&left_byte), Some(&right_byte)) => {
-                if left_byte.is_ascii_digit()
-                    && right_byte.is_ascii_digit()
-                {
-                    let (left_run, left_rest) = leading_digits(left);
-                    let (right_run, right_rest) = leading_digits(right);
-                    let order = compare_digit_runs(left_run, right_run);
-                    if order != Ordering::Equal {
-                        return order;
-                    }
-                    left = left_rest;
-                    right = right_rest;
-                } else {
-                    let order = left_byte.cmp(&right_byte);
-                    if order == Ordering::Equal {
-                        left = left.split_at(1).1;
-                        right = right.split_at(1).1;
-                    } else {
-                        return order;
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn leading_digits(bytes: &[u8]) -> (&[u8], &[u8]) {
-    let end = bytes
-        .iter()
-        .position(|byte| !byte.is_ascii_digit())
-        .unwrap_or(bytes.len());
-    bytes.split_at(end)
-}
-
-fn strip_leading_zeros(digits: &[u8]) -> &[u8] {
-    let start = digits
-        .iter()
-        .position(|&byte| byte != b'0')
-        .unwrap_or(digits.len());
-    digits.split_at(start).1
-}
-
-/// By value, then fewer leading zeros.
-fn compare_digit_runs(left: &[u8], right: &[u8]) -> Ordering {
-    let (left_value, right_value) =
-        (strip_leading_zeros(left), strip_leading_zeros(right));
-    let (left_zeros, right_zeros) = (
-        left.len() - left_value.len(),
-        right.len() - right_value.len(),
-    );
-    left_value
-        .len()
-        .cmp(&right_value.len())
-        .then_with(|| left_value.cmp(right_value))
-        .then_with(|| left_zeros.cmp(&right_zeros))
+    siblings
+        .get(neighbor_index)
+        .map(|entry| parent.join(&entry.file_name))
 }
 
 #[cfg(test)]
@@ -289,15 +231,17 @@ mod tests {
 
     #[test]
     fn landing_resolves_the_image_argument() {
-        let entries: Vec<String> =
+        let entries = PageNames::new(
             ["cover.png", "Page2.png", "page2.png", "p3.png"]
                 .into_iter()
                 .map(String::from)
-                .collect();
-        assert_eq!(landing(&entries, "Page2.png"), 1);
-        assert_eq!(landing(&entries, "page2.png"), 2);
-        assert_eq!(landing(&entries, "page2.PNG"), 1);
-        assert_eq!(landing(&entries, "missing.png"), 0);
+                .collect(),
+        )
+        .expect("non-empty list");
+        assert_eq!(entries.landing("Page2.png"), 1);
+        assert_eq!(entries.landing("page2.png"), 2);
+        assert_eq!(entries.landing("page2.PNG"), 1);
+        assert_eq!(entries.landing("missing.png"), 0);
     }
 
     #[cfg(unix)]
@@ -347,115 +291,6 @@ mod tests {
     }
 
     #[test]
-    fn natural_order_compares_digit_runs_by_value() {
-        let mut names = vec![
-            "9.png".to_owned(),
-            "010.png".to_owned(),
-            "1.png".to_owned(),
-        ];
-        names.sort_by(|left, right| compare_names(left, right));
-        assert_eq!(names, ["1.png", "9.png", "010.png"]);
-        let mut padded =
-            vec!["page10.png".to_owned(), "page09.png".to_owned()];
-        padded.sort_by(|left, right| compare_names(left, right));
-        assert_eq!(padded, ["page09.png", "page10.png"]);
-        assert_eq!(compare_names("10.png", "010.png"), Ordering::Less);
-        assert_eq!(compare_names("010.png", "10.png"), Ordering::Greater);
-        assert_eq!(compare_names("10.png", "10.png"), Ordering::Equal);
-        assert_eq!(
-            compare_names("Page2.png", "page3.png"),
-            Ordering::Less
-        );
-        assert_eq!(
-            compare_names("page 2.png", "page2.png"),
-            Ordering::Less
-        );
-        assert_eq!(compare_names("page.png", "page2.png"), Ordering::Less);
-        assert_eq!(compare_names("b", "a"), Ordering::Greater);
-        assert_eq!(compare_names("", ""), Ordering::Equal);
-        assert_eq!(compare_names("", "a"), Ordering::Less);
-    }
-
-    #[test]
-    fn natural_order_handles_non_ascii_prefixes() {
-        assert_eq!(
-            compare_names("漫画-2.jpg", "漫画-10.jpg"),
-            Ordering::Less
-        );
-        assert_eq!(
-            compare_names("第1話.cbz", "第10話.cbz"),
-            Ordering::Less
-        );
-        assert_eq!(compare_names("阿", "白"), Ordering::Greater);
-        assert_eq!(
-            compare_names("06-漫画.jpg", "漫画-06.jpg"),
-            Ordering::Less
-        );
-    }
-
-    #[test]
-    fn natural_order_is_total() {
-        let names = [
-            "",
-            "0",
-            "00",
-            "1",
-            "01",
-            "9",
-            "10",
-            "010",
-            "A",
-            "a",
-            "a0",
-            "a1",
-            "a01",
-            "b",
-            "page 2",
-            "page2",
-            "z",
-            "é",
-            "第1話",
-            "第10話",
-            "漫画-2",
-            "漫画-10",
-            "阿",
-            "白",
-        ];
-        for &left in &names {
-            for &right in &names {
-                let forward = compare_names(left, right);
-                assert_eq!(
-                    forward,
-                    compare_names(right, left).reverse(),
-                    "{left:?} vs {right:?}"
-                );
-                assert_eq!(
-                    forward == Ordering::Equal,
-                    left == right,
-                    "{left:?} vs {right:?}"
-                );
-            }
-        }
-        for &left in &names {
-            for &middle in &names {
-                if compare_names(left, middle) == Ordering::Greater {
-                    continue;
-                }
-                for &right in &names {
-                    if compare_names(middle, right) == Ordering::Greater {
-                        continue;
-                    }
-                    assert_ne!(
-                        compare_names(left, right),
-                        Ordering::Greater,
-                        "{left:?} <= {middle:?} <= {right:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn sibling_books_step_between_their_own_kind() {
         use crate::testkit;
 
@@ -471,15 +306,14 @@ mod tests {
             dir
         };
         let first = volume("v1");
-        let middle = volume("v2");
-        let last = volume("v10");
+        let middle = volume("v1.2.1");
+        let last = volume("V1.10");
         fs::write(parent.path().join("notes.txt"), b"not a book")
             .expect("plain file writes");
 
         assert_eq!(
             sibling(&middle, false, Direction::Forward),
             Some(last),
-            "forward follows natural order"
         );
         assert_eq!(
             sibling(&middle, false, Direction::Backward),
@@ -510,14 +344,13 @@ mod tests {
             zip.finish().expect("zip finishes");
             path
         };
-        let before = write_cbz("a.cbz");
-        let after = write_cbz("b.cbz");
+        let before = write_cbz("book.cbz");
+        let after = write_cbz("Book-extra.cbz");
         fs::write(shelf.path().join("notes.txt"), b"not a book")
             .expect("plain file writes");
         assert_eq!(
             sibling(&before, true, Direction::Forward),
             Some(after),
-            "archives step between archives"
         );
         assert_eq!(
             sibling(&before, true, Direction::Backward),
