@@ -1,13 +1,8 @@
-//! 7z block scheduling, LZMA dictionary peak estimation, and `/proc/meminfo` memory guard.
+//! 7z block scheduling and LZMA dictionary peak estimation.
 
 use std::num::NonZeroUsize;
 
 use sevenz_rust2::Archive;
-
-/// Kept free in `MemAvailable` for in-flight decodes, GPU textures, the
-/// preview store, and the rest of the system.
-const MEM_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
-const MAX_SEVENZIP_HEADER_KIB: u64 = 128 * 1024;
 
 pub struct PlannedBlock {
     pub index: usize,
@@ -17,86 +12,95 @@ pub struct PlannedBlock {
 pub struct SevenZipPlan {
     pub blocks: Vec<PlannedBlock>,
     pub empty_pages: Vec<usize>,
+    pub decoder_peak_bytes: u64,
 }
 
 impl SevenZipPlan {
-    pub fn build(
-        file_block_index: &[Option<usize>],
-        block_count: usize,
-        page_file_indices: &[usize],
-    ) -> Self {
-        let mut block_page_counts = vec![0_usize; block_count];
-        let mut block_order = Vec::new();
-        let mut empty_pages = Vec::new();
-        for (page_index, &file_index) in
-            page_file_indices.iter().enumerate()
-        {
-            let block = file_block_index
-                .get(file_index)
-                .copied()
-                .flatten()
-                .filter(|&block_index| block_index < block_count);
-            if let Some(block_index) = block
-                && let Some(page_count) =
-                    block_page_counts.get_mut(block_index)
-            {
-                if *page_count == 0 {
-                    block_order.push(block_index);
-                }
-                *page_count += 1;
-            } else {
-                empty_pages.push(page_index);
-            }
-        }
-        let blocks = block_order
-            .into_iter()
-            .filter_map(|index| {
-                block_page_counts
-                    .get(index)
-                    .copied()
-                    .and_then(NonZeroUsize::new)
-                    .map(|page_count| PlannedBlock { index, page_count })
-            })
-            .collect();
+    pub fn build(archive: &Archive, page_file_indices: &[usize]) -> Self {
+        let (blocks, empty_pages) = schedule_blocks(
+            &archive.stream_map.file_block_index,
+            archive.blocks.len(),
+            page_file_indices,
+        );
+        let decoder_peak_bytes =
+            estimate_decoder_peak_bytes(archive, &blocks);
         Self {
             blocks,
             empty_pages,
+            decoder_peak_bytes,
         }
     }
+}
 
-    pub fn decoder_peak_bytes(&self, archive: &Archive) -> u64 {
-        let mut peak_bytes = 0_u64;
-        for planned in &self.blocks {
-            let Some(block) = archive.blocks.get(planned.index) else {
+fn schedule_blocks(
+    file_block_index: &[Option<usize>],
+    block_count: usize,
+    page_file_indices: &[usize],
+) -> (Vec<PlannedBlock>, Vec<usize>) {
+    let mut planned_index_by_block = vec![None::<usize>; block_count];
+    let mut blocks: Vec<PlannedBlock> = Vec::new();
+    let mut empty_pages = Vec::new();
+    for (page_index, &file_index) in page_file_indices.iter().enumerate() {
+        let Some((block_index, planned_slot)) = file_block_index
+            .get(file_index)
+            .copied()
+            .flatten()
+            .and_then(|block_index| {
+                planned_index_by_block
+                    .get_mut(block_index)
+                    .map(|planned_slot| (block_index, planned_slot))
+            })
+        else {
+            empty_pages.push(page_index);
+            continue;
+        };
+        if let Some(planned) = planned_slot
+            .and_then(|planned_index| blocks.get_mut(planned_index))
+        {
+            planned.page_count = planned.page_count.saturating_add(1);
+        } else {
+            *planned_slot = Some(blocks.len());
+            blocks.push(PlannedBlock {
+                index: block_index,
+                page_count: NonZeroUsize::MIN,
+            });
+        }
+    }
+    (blocks, empty_pages)
+}
+
+fn estimate_decoder_peak_bytes(
+    archive: &Archive,
+    blocks: &[PlannedBlock],
+) -> u64 {
+    let mut peak_bytes = 0_u64;
+    for planned in blocks {
+        let Some(block) = archive.blocks.get(planned.index) else {
+            continue;
+        };
+        let block_unpacked_bytes = block.get_unpack_size();
+        let mut block_peak_bytes = 0_u64;
+        for (coder_index, coder) in block.coders.iter().enumerate() {
+            let Some(dictionary_bytes) = coder_dictionary_bytes(
+                coder.encoder_method_id(),
+                coder.properties(),
+            ) else {
                 continue;
             };
-            let block_unpacked_bytes = block.get_unpack_size();
-            let mut block_peak_bytes = 0_u64;
-            for (coder_index, coder) in block.coders.iter().enumerate() {
-                let Some(dictionary_bytes) = coder_dictionary_bytes(
-                    coder.encoder_method_id(),
-                    coder.properties(),
-                ) else {
-                    continue;
-                };
-                let coder_unpacked_bytes =
-                    block.get_unpack_size_at_index(coder_index);
-                let unpacked_bytes = if coder_unpacked_bytes > 0 {
-                    coder_unpacked_bytes
-                } else {
-                    block_unpacked_bytes
-                };
-                block_peak_bytes = block_peak_bytes.saturating_add(
-                    lzma_growth_peak_bytes(
-                        dictionary_bytes,
-                        unpacked_bytes,
-                    ),
-                );
-            }
-            peak_bytes = peak_bytes.max(block_peak_bytes);
+            let coder_unpacked_bytes =
+                block.get_unpack_size_at_index(coder_index);
+            let unpacked_bytes = if coder_unpacked_bytes > 0 {
+                coder_unpacked_bytes
+            } else {
+                block_unpacked_bytes
+            };
+            block_peak_bytes = block_peak_bytes.saturating_add(
+                lzma_growth_peak_bytes(dictionary_bytes, unpacked_bytes),
+            );
         }
-        peak_bytes
+        peak_bytes = peak_bytes.max(block_peak_bytes);
     }
+    peak_bytes
 }
 
 #[expect(
@@ -159,140 +163,23 @@ fn lzma_growth_peak_bytes(
     previous_bytes.saturating_add(capacity_bytes)
 }
 
-/// `MemAvailable` from a `/proc/meminfo` text, converted to bytes. The
-/// line counts KiB. `None` when the line is missing or unparsable.
-fn parse_mem_available_bytes(meminfo: &str) -> Option<u64> {
-    const BYTES_PER_KIB: u64 = 1024;
-
-    let line = meminfo
-        .lines()
-        .find(|line| line.starts_with("MemAvailable:"))?;
-    let kib = line.split_whitespace().nth(1)?.parse::<u64>().ok()?;
-    kib.checked_mul(BYTES_PER_KIB)
-}
-
-pub fn mem_available_bytes() -> Option<u64> {
-    use std::fs;
-
-    parse_mem_available_bytes(&fs::read_to_string("/proc/meminfo").ok()?)
-}
-
-pub fn sevenzip_header_limit_kib(
-    available_bytes: Option<u64>,
-) -> usize {
-    const KIB_SHIFT: u32 = 10;
-
-    let budget_kib = available_bytes.map_or(
-        MAX_SEVENZIP_HEADER_KIB,
-        |available_bytes| {
-            (available_bytes.saturating_sub(MEM_RESERVE_BYTES)
-                >> KIB_SHIFT)
-                .min(MAX_SEVENZIP_HEADER_KIB)
-        },
-    );
-    usize::try_from(budget_kib).unwrap_or(usize::MAX)
-}
-
-pub fn guard_memory(
-    needed_bytes: u64,
-    available_bytes: Option<u64>,
-    reclaimable_bytes: u64,
-) -> eros::Result<()> {
-    match available_bytes {
-        Some(available_bytes)
-            if needed_bytes
-                > available_bytes
-                    .saturating_add(reclaimable_bytes)
-                    .saturating_sub(MEM_RESERVE_BYTES) =>
-        {
-            eros::bail!(
-                "archive too big: {needed_bytes} bytes needed, {available_bytes} bytes available"
-            );
-        }
-        _ => Ok(()),
-    }
-}
-
 #[cfg(test)]
-#[expect(
-    clippy::unwrap_used,
-    reason = "a panic in test code is inconsequential"
-)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn meminfo_parsing() {
-        let meminfo = "MemTotal:       100 kB\nMemAvailable:   4096 kB\nSwapTotal:      2 kB\n";
-        assert_eq!(parse_mem_available_bytes(meminfo), Some(4096 * 1024));
-        assert_eq!(parse_mem_available_bytes("MemTotal: 1 kB\n"), None);
-        assert_eq!(
-            parse_mem_available_bytes("MemAvailable: notanumber kB\n"),
-            None
-        );
-        assert_eq!(
-            parse_mem_available_bytes(&format!(
-                "MemAvailable: {} kB\n",
-                u64::MAX
-            )),
-            None
-        );
-    }
-
-    #[test]
-    fn memory_guard() {
-        assert!(guard_memory(100, Some(50), 0).is_err());
-        guard_memory(50, Some(MEM_RESERVE_BYTES + 100), 0).unwrap();
-        guard_memory(u64::MAX, None, 0).unwrap();
-        let available = 4 * 1024 * 1024 * 1024;
-        guard_memory(available - MEM_RESERVE_BYTES, Some(available), 0)
-            .unwrap();
-        assert!(
-            guard_memory(
-                available - MEM_RESERVE_BYTES + 1,
-                Some(available),
-                0,
-            )
-            .is_err()
-        );
-        // Reclaimable bytes from a currently open book count toward budget.
-        guard_memory(
-            available - MEM_RESERVE_BYTES + 1024,
-            Some(available),
-            1024,
-        )
-        .unwrap();
-
-        let max_header_kib =
-            usize::try_from(MAX_SEVENZIP_HEADER_KIB).unwrap();
-        assert_eq!(sevenzip_header_limit_kib(None), max_header_kib);
-        assert_eq!(
-            sevenzip_header_limit_kib(Some(available)),
-            max_header_kib
-        );
-        assert_eq!(
-            sevenzip_header_limit_kib(Some(
-                MEM_RESERVE_BYTES + 4 * 1024 * 1024
-            )),
-            4 * 1024
-        );
-        assert_eq!(sevenzip_header_limit_kib(Some(MEM_RESERVE_BYTES)), 0);
-    }
 
     #[test]
     fn sevenzip_plan_orders_blocks_and_skips_unused() {
         let file_block_index =
             [Some(2), Some(0), None, Some(1), Some(2), None];
         let page_file_indices = [3, 2, 0, 4];
-        let plan =
-            SevenZipPlan::build(&file_block_index, 3, &page_file_indices);
-        let blocks: Vec<(usize, usize)> = plan
-            .blocks
+        let (planned_blocks, empty_pages) =
+            schedule_blocks(&file_block_index, 3, &page_file_indices);
+        let blocks: Vec<(usize, usize)> = planned_blocks
             .iter()
             .map(|planned| (planned.index, planned.page_count.get()))
             .collect();
         assert_eq!(blocks, [(1, 1), (2, 2)]);
-        assert_eq!(plan.empty_pages, [1]);
+        assert_eq!(empty_pages, [1]);
     }
 
     #[test]

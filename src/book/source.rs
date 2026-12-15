@@ -30,13 +30,15 @@ use zip::ZipArchive;
 use crate::book::catalog;
 use crate::book::catalog::PageNames;
 use crate::book::order;
-use crate::book::sevenz;
 use crate::book::sevenz::SevenZipPlan;
 use crate::image::decode::codec;
 
 const ARCHIVE_READ_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_PREALLOCATED_BYTES: usize = 16 * 1024 * 1024;
 const READ_TO_END_PROBE_BYTES: usize = 32;
+/// Kept free in `MemAvailable` for in-flight decodes, GPU textures, the
+/// preview store, and the rest of the system.
+const MEMORY_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Preserves `BufReader`'s buffer across adjacent `SeekFrom::Start` seeks
 /// from `zip` and `sevenz-rust2`.
@@ -255,48 +257,61 @@ enum UnpackTask {
     },
 }
 
+enum ListedBackend {
+    Directory(PathBuf),
+    Archive {
+        slots: Arc<ArchiveSlots>,
+        task: UnpackTask,
+    },
+}
+
 /// Listed book ready to start unpacking once adopted.
 pub struct ListedBook {
-    source: Source,
-    unpack: Option<UnpackTask>,
+    names: PageNames,
+    backend: ListedBackend,
 }
 
 impl ListedBook {
     #[must_use]
     pub fn names(&self) -> &PageNames {
-        self.source.names()
+        &self.names
     }
 
     #[must_use]
     pub fn is_archive(&self) -> bool {
-        self.source.is_archive()
+        matches!(&self.backend, ListedBackend::Archive { .. })
     }
 
     #[must_use]
     pub fn start(self) -> Source {
-        if let (Some(unpack), Backend::Archive(slots)) =
-            (self.unpack, &self.source.backend)
-        {
-            match unpack {
-                UnpackTask::Zip { zip, indices } => {
-                    spawn_zip_materialize(zip, indices, slots);
-                }
-                UnpackTask::SevenZip {
-                    archive,
-                    reader,
-                    plan,
-                } => {
-                    spawn_sevenzip_materialize(
-                        *archive,
+        let backend = match self.backend {
+            ListedBackend::Directory(dir) => Backend::Directory(dir),
+            ListedBackend::Archive { slots, task } => {
+                match task {
+                    UnpackTask::Zip { zip, indices } => {
+                        spawn_zip_materialize(zip, indices, &slots);
+                    }
+                    UnpackTask::SevenZip {
+                        archive,
                         reader,
                         plan,
-                        &self.source.names,
-                        slots,
-                    );
+                    } => {
+                        spawn_sevenzip_materialize(
+                            *archive,
+                            reader,
+                            plan,
+                            &self.names,
+                            &slots,
+                        );
+                    }
                 }
+                Backend::Archive(slots)
             }
+        };
+        Source {
+            names: self.names,
+            backend,
         }
-        self.source
     }
 }
 
@@ -332,11 +347,7 @@ impl Source {
             Err(error) => return Err(error.into()),
         };
         if metadata.is_dir() {
-            let source = Self::open_dir(path)?;
-            return Ok(ListedBook {
-                source,
-                unpack: None,
-            });
+            return Self::open_dir_listed(path);
         }
         match catalog::archive_kind(path) {
             Some(ArchiveKind::Zip) => {
@@ -349,7 +360,7 @@ impl Source {
         }
     }
 
-    fn open_dir(dir: &Path) -> eros::Result<Self> {
+    fn open_dir_listed(dir: &Path) -> eros::Result<ListedBook> {
         let mut names: Vec<String> = fs::read_dir(dir)?
             .filter_map(Result::ok)
             .filter_map(|entry| {
@@ -359,7 +370,10 @@ impl Source {
             })
             .collect();
         names.sort_by(|left, right| order::compare_file_name(left, right));
-        Self::from_names(Backend::Directory(dir.to_path_buf()), names)
+        Ok(ListedBook {
+            names: non_empty_names(names)?,
+            backend: ListedBackend::Directory(dir.to_path_buf()),
+        })
     }
 
     /// Listing reads the central directory, so a damaged local header fails
@@ -389,18 +403,15 @@ impl Source {
             }
         }
         let listing = validated_listing(entries)?;
-        let source = Self::open_archive_slots(
+        Self::listed_archive(
             listing.names,
             listing.unpacked_bytes,
             reclaimable_bytes,
-        )?;
-        Ok(ListedBook {
-            source,
-            unpack: Some(UnpackTask::Zip {
+            UnpackTask::Zip {
                 zip,
                 indices: listing.archive_indices,
-            }),
-        })
+            },
+        )
     }
 
     /// No password: a 7z with encrypted headers fails to open, and the
@@ -416,15 +427,7 @@ impl Source {
             ARCHIVE_READ_BUFFER_BYTES,
         );
         let password = Password::empty();
-        let available = sevenz::mem_available_bytes()
-            .map(|bytes| bytes.saturating_add(reclaimable_bytes));
-        let header_limit_kib =
-            sevenz::sevenzip_header_limit_kib(available);
-        let archive = Archive::read_with_memory_limit(
-            &mut reader,
-            &password,
-            header_limit_kib,
-        )?;
+        let archive = Archive::read(&mut reader, &password)?;
         let entries: Vec<ListedEntry> = archive
             .files
             .iter()
@@ -440,41 +443,43 @@ impl Source {
             })
             .collect();
         let listing = validated_listing(entries)?;
-        let plan = SevenZipPlan::build(
-            &archive.stream_map.file_block_index,
-            archive.blocks.len(),
-            &listing.archive_indices,
-        );
+        let plan = SevenZipPlan::build(&archive, &listing.archive_indices);
         let needed_bytes = listing
             .unpacked_bytes
-            .saturating_add(plan.decoder_peak_bytes(&archive));
-        let source = Self::open_archive_slots(
+            .saturating_add(plan.decoder_peak_bytes);
+        Self::listed_archive(
             listing.names,
             needed_bytes,
             reclaimable_bytes,
-        )?;
-        Ok(ListedBook {
-            source,
-            unpack: Some(UnpackTask::SevenZip {
+            UnpackTask::SevenZip {
                 archive: Box::new(archive),
                 reader,
                 plan,
-            }),
-        })
+            },
+        )
     }
 
-    fn open_archive_slots(
-        names: Vec<String>,
+    fn listed_archive(
+        names: PageNames,
         needed_bytes: u64,
         reclaimable_bytes: u64,
-    ) -> eros::Result<Self> {
-        sevenz::guard_memory(
-            needed_bytes,
-            sevenz::mem_available_bytes(),
-            reclaimable_bytes,
-        )?;
+        task: UnpackTask,
+    ) -> eros::Result<ListedBook> {
+        if let Some(available_bytes) = available_memory_bytes() {
+            let budget_bytes = available_bytes
+                .saturating_add(reclaimable_bytes)
+                .saturating_sub(MEMORY_RESERVE_BYTES);
+            if needed_bytes > budget_bytes {
+                eros::bail!(
+                    "archive too big: {needed_bytes} bytes needed, {available_bytes} bytes available"
+                );
+            }
+        }
         let slots = Arc::new(ArchiveSlots::new(names.len()));
-        Self::from_names(Backend::Archive(slots), names)
+        Ok(ListedBook {
+            names,
+            backend: ListedBackend::Archive { slots, task },
+        })
     }
 
     #[cfg(test)]
@@ -482,19 +487,11 @@ impl Source {
         names: Vec<String>,
     ) -> eros::Result<(Self, TestArchiveSlots)> {
         let slots = Arc::new(ArchiveSlots::new(names.len()));
-        let source =
-            Self::from_names(Backend::Archive(Arc::clone(&slots)), names)?;
-        Ok((source, TestArchiveSlots(slots)))
-    }
-
-    fn from_names(
-        backend: Backend,
-        names: Vec<String>,
-    ) -> eros::Result<Self> {
-        let Some(names) = PageNames::new(names) else {
-            eros::bail!("no image pages found");
+        let source = Self {
+            names: non_empty_names(names)?,
+            backend: Backend::Archive(Arc::clone(&slots)),
         };
-        Ok(Self { names, backend })
+        Ok((source, TestArchiveSlots(slots)))
     }
 
     /// Every page's entry name, in reading order.
@@ -525,6 +522,7 @@ impl Source {
         }
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn is_archive(&self) -> bool {
         matches!(&self.backend, Backend::Archive(_))
@@ -561,6 +559,28 @@ impl Source {
     }
 }
 
+/// `MemAvailable` from `/proc/meminfo` in bytes, or `None` if unavailable.
+fn available_memory_bytes() -> Option<u64> {
+    const BYTES_PER_KIB: u64 = 1024;
+
+    fs::read_to_string("/proc/meminfo")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(BYTES_PER_KIB)
+}
+
+fn non_empty_names(names: Vec<String>) -> eros::Result<PageNames> {
+    let Some(names) = PageNames::new(names) else {
+        eros::bail!("no image pages found");
+    };
+    Ok(names)
+}
+
 /// The first name a sorted listing carries twice, if any. Two pages
 /// would then share one entry's bytes, or one page would find no
 /// entry, so the listing refuses them.
@@ -580,7 +600,7 @@ struct ListedEntry {
 
 #[derive(Debug)]
 struct ArchiveListing {
-    names: Vec<String>,
+    names: PageNames,
     archive_indices: Vec<usize>,
     unpacked_bytes: u64,
 }
@@ -605,7 +625,7 @@ fn validated_listing(
         eros::bail!("duplicate entry name: {name}");
     }
     Ok(ArchiveListing {
-        names,
+        names: non_empty_names(names)?,
         archive_indices,
         unpacked_bytes,
     })
@@ -1206,7 +1226,10 @@ mod tests {
             zip.finish().unwrap();
         }
         let listed = Source::open_listed(&zip_path, 0).expect("listed");
-        listed.source.cancel();
+        let ListedBackend::Archive { slots, .. } = &listed.backend else {
+            panic!("zip must list as archive");
+        };
+        slots.cancel();
         let source = listed.start();
         let _error = testkit::unreadable_page(&source, 7);
     }
