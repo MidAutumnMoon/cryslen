@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::fmt::Display;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
@@ -76,8 +77,8 @@ impl DecodePool {
     ) -> Self {
         use std::thread::Builder;
 
-        let (worker_count, budget) =
-            ThreadBudget::for_cpus(available_parallelism());
+        let budget = ThreadBudget::for_cpus(available_parallelism());
+        let worker_count = budget.worker_count();
         let (event_sender, events) = crossbeam_channel::unbounded();
         let on_ready_source = Arc::clone(&source);
         let shared = Arc::new(Shared {
@@ -153,11 +154,11 @@ impl Drop for DecodePool {
     }
 }
 
-fn available_parallelism() -> usize {
-    use std::num::NonZeroUsize;
-
+fn available_parallelism() -> NonZeroUsize {
     thread::available_parallelism()
-        .map_or(DEFAULT_CPU_THREADS, NonZeroUsize::get)
+        .ok()
+        .or_else(|| NonZeroUsize::new(DEFAULT_CPU_THREADS))
+        .unwrap_or(NonZeroUsize::MIN)
 }
 
 #[derive(Default)]
@@ -207,35 +208,36 @@ impl NativeCache {
 
 #[derive(Clone, Copy)]
 struct ThreadBudget {
-    single: usize,
-    pair: usize,
-    thumb: usize,
+    cpu_threads: NonZeroUsize,
 }
 
 impl ThreadBudget {
-    fn for_cpus(cpu_threads: usize) -> (usize, Self) {
-        const SINGLE_WORKER_MAX_CPUS: usize = 2;
-        const MAX_DECODE_WORKERS: usize = 2;
-        const THUMB_THREAD_DIVISOR: usize = 4;
+    fn for_cpus(cpu_threads: NonZeroUsize) -> Self {
+        Self { cpu_threads }
+    }
 
-        let workers = if cpu_threads <= SINGLE_WORKER_MAX_CPUS {
-            1
-        } else {
-            MAX_DECODE_WORKERS
-        };
-        let pair = cpu_threads.checked_div(workers).unwrap_or(1).max(1);
-        let thumb = cpu_threads
-            .checked_div(THUMB_THREAD_DIVISOR)
+    fn worker_count(self) -> usize {
+        const CPU_THREADS_PER_WORKER: usize = 2;
+        const MAX_DECODE_WORKERS: usize = 4;
+
+        self.cpu_threads
+            .get()
+            .checked_div(CPU_THREADS_PER_WORKER)
             .unwrap_or(1)
-            .max(1);
-        (
-            workers,
-            Self {
-                single: cpu_threads,
-                pair,
-                thumb,
-            },
-        )
+            .clamp(1, MAX_DECODE_WORKERS)
+    }
+
+    fn threads_for(self, concurrent_jobs: usize) -> usize {
+        let active_workers = concurrent_jobs.clamp(1, self.worker_count());
+        self.cpu_threads
+            .get()
+            .checked_div(active_workers)
+            .unwrap_or(1)
+            .max(1)
+    }
+
+    fn threads_per_worker(self) -> usize {
+        self.threads_for(self.worker_count())
     }
 }
 
@@ -494,13 +496,18 @@ impl BookState {
             !self.in_flight.contains_key(&page) && source.is_ready(page)
         }) {
             // Only allocate all CPU threads when no other decode worker is busy.
-            let threads =
-                if current_pages.len() == 1 && self.in_flight.is_empty() {
-                    budget.single
-                } else {
-                    budget.pair
-                };
-            return Some(self.launch(page, JobTier::Current, threads));
+            const MIN_SHARED_JOBS: usize = 2;
+
+            let concurrent_jobs = if self.in_flight.is_empty() {
+                current_pages.len()
+            } else {
+                current_pages.len().max(MIN_SHARED_JOBS)
+            };
+            return Some(self.launch(
+                page,
+                JobTier::Current,
+                budget.threads_for(concurrent_jobs),
+            ));
         }
         if !current_pages.is_empty()
             || self.has_active_tier(JobTier::Current)
@@ -516,7 +523,7 @@ impl BookState {
             return Some(self.launch(
                 page,
                 JobTier::Lookahead,
-                budget.pair,
+                budget.threads_per_worker(),
             ));
         }
         let lookahead_active = self
@@ -536,7 +543,11 @@ impl BookState {
         let thumbs = thumbs?;
         let page =
             self.next_thumb_page(source, thumbs, anchor, direction)?;
-        Some(self.launch(page, JobTier::Thumb, budget.thumb))
+        Some(self.launch(
+            page,
+            JobTier::Thumb,
+            budget.threads_per_worker(),
+        ))
     }
 }
 
@@ -1324,11 +1335,9 @@ mod tests {
             store.open_book_with_key([7; 16], 6).expect("book thumbs"),
         );
         let (event_sender, _) = crossbeam_channel::unbounded();
-        let budget = ThreadBudget {
-            single: 12,
-            pair: 6,
-            thumb: 3,
-        };
+        let budget = ThreadBudget::for_cpus(
+            NonZeroUsize::new(12).expect("non-zero"),
+        );
         let shared = Shared {
             source: Arc::clone(&source),
             thumbs: Some(Arc::clone(&thumbs)),
@@ -1342,7 +1351,7 @@ mod tests {
             wake: Condvar::new(),
             events: event_sender,
             ui_wake: noop_wake(),
-            remaining_workers: AtomicUsize::new(2),
+            remaining_workers: AtomicUsize::new(budget.worker_count()),
         };
 
         let single_current_job = shared
@@ -1385,7 +1394,7 @@ mod tests {
                 first_lookahead.tier,
                 first_lookahead.threads
             ),
-            (1, JobTier::Lookahead, 6)
+            (1, JobTier::Lookahead, 3)
         );
         assert_eq!(
             (
@@ -1393,7 +1402,7 @@ mod tests {
                 second_lookahead.tier,
                 second_lookahead.threads
             ),
-            (2, JobTier::Lookahead, 6)
+            (2, JobTier::Lookahead, 3)
         );
         assert!(
             shared

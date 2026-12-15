@@ -17,7 +17,7 @@ use crate::image::pixels::WideDepth;
 
 /// dav1d parallelism saturates quickly on stills, so the thread count
 /// is capped.
-const MAX_DAV1D_THREADS: i32 = 8;
+const MAX_DAV1D_THREADS: i32 = 4;
 
 enum AvifDepth {
     U8,

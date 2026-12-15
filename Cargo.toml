@@ -62,6 +62,11 @@ opt-level = 2
 debug = false
 incremental = false
 
+[profile.flamegraph]
+inherits = "release"
+debug = true
+strip = "none"
+
 #
 # Lints
 #

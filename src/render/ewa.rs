@@ -581,15 +581,20 @@ impl Resampler {
         {
             return None;
         }
-        let needs_grow = self.scratch_textures[0].is_none()
-            || dims.0 > self.scratch_capacity.0
-            || dims.1 > self.scratch_capacity.1;
-        if needs_grow {
-            self.scratch_capacity = (
-                self.scratch_capacity.0.max(dims.0),
-                self.scratch_capacity.1.max(dims.1),
-            );
-        }
+        let next_capacity = (
+            grow_scratch_axis(
+                self.scratch_capacity.0,
+                dims.0,
+                self.max_texture_edge,
+            ),
+            grow_scratch_axis(
+                self.scratch_capacity.1,
+                dims.1,
+                self.max_texture_edge,
+            ),
+        );
+        let capacity_grew = next_capacity != self.scratch_capacity;
+        self.scratch_capacity = next_capacity;
         let target_count = match variant {
             EwaVariant::Mono => MONO_SCRATCH_TARGET_COUNT,
             EwaVariant::Color => COLOR_SCRATCH_TARGET_COUNT,
@@ -600,7 +605,7 @@ impl Resampler {
             .zip(&SCRATCH_TARGET_SPECS)
             .enumerate()
         {
-            if (needs_grow && slot.is_some())
+            if (capacity_grew && slot.is_some())
                 || (index < target_count && slot.is_none())
             {
                 *slot = Some(allocate_scratch_texture(
@@ -908,6 +913,19 @@ fn create_vertical_program(
         dither: location("u_dither"),
         program: gl_program,
     })
+}
+
+fn grow_scratch_axis(current: i32, needed: i32, max_edge: i32) -> i32 {
+    const CAPACITY_STEP_TEXELS: u32 = 512;
+
+    if needed <= current {
+        return current;
+    }
+    needed
+        .cast_unsigned()
+        .checked_next_multiple_of(CAPACITY_STEP_TEXELS)
+        .and_then(|capacity| i32::try_from(capacity).ok())
+        .map_or(max_edge, |capacity| capacity.min(max_edge))
 }
 
 fn allocate_scratch_texture(
