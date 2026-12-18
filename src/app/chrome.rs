@@ -246,8 +246,9 @@ fn paint_view_group(
     center_y: f32,
     reading: &ReadingStatus<'_>,
 ) -> f32 {
+    let mode_label: &'static str = reading.mode.into();
     let mode_galley = painter.layout_job(LayoutJob::single_section(
-        reading.mode.to_string(),
+        mode_label.to_owned(),
         primary_format(FontId::proportional(STATUS_SANS_SIZE)),
     ));
     let mode_width = mode_galley.size().x;
@@ -402,8 +403,9 @@ fn status_content_job(
             TextFormat::simple(mono.clone(), TEXT_SECONDARY),
         );
         if let Some(actual_format) = reading.actual_format {
+            let format_label: &'static str = actual_format.into();
             job.append(
-                &format!("{actual_format}"),
+                format_label,
                 FORMAT_TAG_GAP,
                 TextFormat::simple(mono, TEXT_WARN),
             );

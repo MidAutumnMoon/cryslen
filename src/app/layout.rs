@@ -2,7 +2,7 @@
 
 use std::num::NonZeroUsize;
 
-use strum::Display;
+use strum::IntoStaticStr;
 use strum::VariantArray;
 use winit::keyboard::KeyCode;
 
@@ -10,7 +10,7 @@ use crate::book::catalog::Direction;
 use crate::book::catalog::PageNames;
 use crate::render::textures::DrawQuad;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Display, VariantArray)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoStaticStr, VariantArray)]
 pub enum ReadingMode {
     Normal,
     Manga,

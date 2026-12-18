@@ -7,8 +7,8 @@ use std::fmt::Formatter;
 
 use eros::MsgError;
 use image::metadata::Orientation;
-use strum::Display;
 use strum::FromRepr;
+use strum::IntoStaticStr;
 
 pub const RGBA_BYTES_PER_PIXEL: usize = 4;
 pub const THUMB_EDGE: u32 = 192;
@@ -18,7 +18,7 @@ pub const MAX_THUMB_BYTES: usize = 256 * 1024;
 pub const MAX_PIXELS: u32 =
     (512 * 1024 * 1024) >> RGBA_BYTES_PER_PIXEL.ilog2();
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Display, FromRepr)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoStaticStr, FromRepr)]
 #[repr(u8)]
 #[strum(serialize_all = "lowercase")]
 pub enum Format {

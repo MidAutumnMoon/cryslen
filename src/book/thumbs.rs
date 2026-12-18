@@ -95,13 +95,13 @@ impl ThumbStore {
         book_key: [u8; 16],
         page_count: usize,
     ) -> Option<ThumbHandle> {
-        let (present, existing_last_used) =
+        let (available, existing_last_used) =
             scan_book(&self.database, book_key, page_count)
                 .inspect_err(|error| {
                     tracing::warn!(%error, "thumb pack scan failed");
                 })
                 .ok()?;
-        let warm = present.iter().filter(|&&hit| hit).count();
+        let warm = available.iter().filter(|&&hit| hit).count();
         tracing::debug!(warm, total = page_count, "thumb pack opened");
         let now_secs = now_unix_secs();
         if let Some(last_used) = existing_last_used
@@ -115,7 +115,7 @@ impl ThumbStore {
             database: Arc::clone(&self.database),
             book_key,
             state: Mutex::new(ThumbState {
-                present,
+                available,
                 pending: BTreeMap::new(),
                 pruned_once: false,
             }),
@@ -125,9 +125,15 @@ impl ThumbStore {
 }
 
 struct ThumbState {
-    present: Vec<bool>,
-    pending: BTreeMap<usize, EncodedThumb>,
+    available: Vec<bool>,
+    pending: BTreeMap<usize, Arc<EncodedThumb>>,
     pruned_once: bool,
+}
+
+impl ThumbState {
+    fn has(&self, page: usize) -> bool {
+        self.available.get(page).copied().unwrap_or(false)
+    }
 }
 
 /// Per-book view into [`ThumbStore`]. Lock order: `flush_lock` before `state`.
@@ -141,9 +147,7 @@ pub struct ThumbHandle {
 impl ThumbHandle {
     #[must_use]
     pub fn has(&self, page: usize) -> bool {
-        let state = self.state.lock();
-        state.pending.contains_key(&page)
-            || state.present.get(page).copied().unwrap_or(false)
+        self.state.lock().has(page)
     }
 
     #[must_use]
@@ -153,8 +157,8 @@ impl ThumbHandle {
         let pending = {
             let state = self.state.lock();
             if let Some(pending) = state.pending.get(&page) {
-                Some(pending.clone())
-            } else if state.present.get(page).copied().unwrap_or(false) {
+                Some(Arc::clone(pending))
+            } else if state.has(page) {
                 None
             } else {
                 return None;
@@ -199,15 +203,14 @@ impl ThumbHandle {
     ) {
         let should_flush = {
             let mut state = self.state.lock();
-            if page >= state.present.len() {
+            let Some(is_available) = state.available.get_mut(page) else {
+                return;
+            };
+            if !overwrite && *is_available {
                 return;
             }
-            let already = state.pending.contains_key(&page)
-                || state.present.get(page).copied().unwrap_or(false);
-            if !overwrite && already {
-                return;
-            }
-            state.pending.insert(page, thumb);
+            *is_available = true;
+            state.pending.insert(page, Arc::new(thumb));
             state.pending.len() >= FLUSH_ENTRY_THRESHOLD
         };
         if should_flush {
@@ -234,7 +237,7 @@ impl ThumbHandle {
         use std::collections::btree_map::Entry;
 
         let _flush_guard = self.flush_lock.lock();
-        let (items, pruned_once): (Vec<(usize, EncodedThumb)>, bool) = {
+        let (items, pruned_once): (Vec<(usize, Arc<EncodedThumb>)>, bool) = {
             let state = self.state.lock();
             if state.pending.is_empty() {
                 return Ok(());
@@ -243,7 +246,7 @@ impl ThumbHandle {
                 state
                     .pending
                     .iter()
-                    .map(|(&page, thumb)| (page, thumb.clone()))
+                    .map(|(&page, thumb)| (page, Arc::clone(thumb)))
                     .collect(),
                 state.pruned_once,
             )
@@ -303,11 +306,8 @@ impl ThumbHandle {
         let mut state = self.state.lock();
         state.pruned_once = true;
         for (page, thumb) in items {
-            if let Some(slot) = state.present.get_mut(page) {
-                *slot = true;
-            }
             if let Entry::Occupied(entry) = state.pending.entry(page)
-                && *entry.get() == thumb
+                && Arc::ptr_eq(entry.get(), &thumb)
             {
                 entry.remove();
             }
@@ -436,7 +436,7 @@ fn scan_book(
     book_key: [u8; 16],
     page_count: usize,
 ) -> Result<(Vec<bool>, Option<u64>), RedbError> {
-    let mut present = vec![false; page_count];
+    let mut persisted = vec![false; page_count];
     let read_transaction = database.begin_read()?;
     let books = open_if_exists(&read_transaction, BOOKS_TABLE)?;
     let thumbs = open_if_exists(&read_transaction, THUMBS_TABLE)?;
@@ -446,7 +446,7 @@ fn scan_book(
         for entry in thumbs.range(book_thumb_range(book_key))? {
             let (key, _) = entry?;
             let (_, page_index) = key.value();
-            if let Some(slot) = present.get_mut(page_index as usize) {
+            if let Some(slot) = persisted.get_mut(page_index as usize) {
                 *slot = true;
             }
         }
@@ -455,7 +455,7 @@ fn scan_book(
     } else {
         None
     };
-    Ok((present, last_used))
+    Ok((persisted, last_used))
 }
 
 fn open_if_exists<Key, Value>(
