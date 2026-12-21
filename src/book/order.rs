@@ -97,14 +97,16 @@ fn dir_components(dir: &str) -> impl Iterator<Item = Segment<'_>> {
         .flatten()
 }
 
-fn split_file_extension(file_name: &str) -> (&str, &str) {
+pub fn split_file_extension(file_name: &str) -> (&str, &str) {
     let Some((stem, extension)) = file_name.rsplit_once('.') else {
         return (file_name, "");
     };
     if stem.is_empty() || extension.is_empty() {
         return (file_name, "");
     }
-    (stem, extension)
+    file_name
+        .split_at_checked(stem.len())
+        .unwrap_or((file_name, ""))
 }
 
 fn split_digit_value(bytes: &[u8]) -> (&[u8], &[u8]) {
@@ -123,19 +125,48 @@ fn split_digit_value(bytes: &[u8]) -> (&[u8], &[u8]) {
 
 #[cfg(test)]
 mod tests {
+    use proptest::collection;
+    use proptest::prelude::Strategy;
+    use proptest::test_runner::TestCaseError;
+
     use super::*;
 
     fn assert_strict_order(
         items: &[&str],
         compare: impl Fn(&str, &str) -> Ordering,
     ) {
-        for (before, after) in items.iter().zip(items.iter().skip(1)) {
+        for (left_index, &left) in items.iter().enumerate() {
             assert_eq!(
-                compare(before, after),
-                Ordering::Less,
-                "expected {before:?} < {after:?}"
+                compare(left, left),
+                Ordering::Equal,
+                "expected {left:?} == {left:?}"
             );
+            for &right in items.iter().skip(left_index + 1) {
+                assert_eq!(
+                    compare(left, right),
+                    Ordering::Less,
+                    "expected {left:?} < {right:?}"
+                );
+                assert_eq!(
+                    compare(right, left),
+                    Ordering::Greater,
+                    "expected {right:?} > {left:?}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn split_file_extension_handles_dots_and_unicode() {
+        assert_eq!(split_file_extension("p_019.jpg"), ("p_019", ".jpg"));
+        assert_eq!(
+            split_file_extension("archive.tar.gz"),
+            ("archive.tar", ".gz")
+        );
+        assert_eq!(split_file_extension(".hidden"), (".hidden", ""));
+        assert_eq!(split_file_extension("README"), ("README", ""));
+        assert_eq!(split_file_extension("file."), ("file.", ""));
+        assert_eq!(split_file_extension("第1話.avif"), ("第1話", ".avif"));
     }
 
     #[test]
@@ -209,5 +240,99 @@ mod tests {
             &["a/1.png", "a\\1.png", "a/b/1.png", "a\\b\\2.png"],
             compare_archive_entry,
         );
+    }
+
+    fn file_name_strategy() -> impl Strategy<Value = String> {
+        use proptest::sample;
+
+        const FRAGMENTS: &[&str] = &[
+            "a", "A", "b", "Z", "0", "00", "01", "1", "2", "10", ".", "/",
+            "\\", "-", "_", " ", "png", "第", "話",
+        ];
+        collection::vec(sample::select(FRAGMENTS), 0..=10)
+            .prop_map(|parts| parts.concat())
+    }
+
+    fn assert_total_order(
+        left: &str,
+        middle: &str,
+        right: &str,
+        compare: impl Fn(&str, &str) -> Ordering,
+    ) -> Result<(), TestCaseError> {
+        use proptest::prop_assert_eq;
+
+        prop_assert_eq!(compare(left, left), Ordering::Equal);
+        prop_assert_eq!(
+            compare(left, middle).reverse(),
+            compare(middle, left)
+        );
+        prop_assert_eq!(
+            compare(middle, right).reverse(),
+            compare(right, middle)
+        );
+        prop_assert_eq!(
+            compare(left, right).reverse(),
+            compare(right, left)
+        );
+        if compare(left, middle) == Ordering::Less
+            && compare(middle, right) == Ordering::Less
+        {
+            prop_assert_eq!(compare(left, right), Ordering::Less);
+        }
+        if compare(left, middle) == Ordering::Equal
+            && compare(middle, right) == Ordering::Equal
+        {
+            prop_assert_eq!(compare(left, right), Ordering::Equal);
+        }
+        Ok(())
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn comparators_are_total_orders(
+            left in file_name_strategy(),
+            middle in file_name_strategy(),
+            right in file_name_strategy(),
+        ) {
+            use proptest::prop_assert_eq;
+
+            assert_total_order(&left, &middle, &right, compare_segment)?;
+            assert_total_order(&left, &middle, &right, compare_file_name)?;
+            assert_total_order(
+                &left,
+                &middle,
+                &right,
+                compare_archive_entry,
+            )?;
+            prop_assert_eq!(
+                compare_archive_entry(&left, &middle) == Ordering::Equal,
+                left == middle
+            );
+        }
+
+        #[test]
+        fn archive_entry_order_groups_entry_dirs_contiguously(
+            mut entries in collection::vec(file_name_strategy(), 0..=40),
+        ) {
+            use std::collections::HashSet;
+
+            use proptest::prop_assert;
+
+            entries.sort_by(|left, right| {
+                compare_archive_entry(left, right)
+            });
+            let mut seen_dirs = HashSet::new();
+            let mut previous_dir: Option<&str> = None;
+            for entry in &entries {
+                let current_dir = entry_dir(entry);
+                if previous_dir != Some(current_dir) {
+                    prop_assert!(
+                        seen_dirs.insert(current_dir),
+                        "entry_dir {current_dir:?} appeared in multiple runs"
+                    );
+                    previous_dir = Some(current_dir);
+                }
+            }
+        }
     }
 }

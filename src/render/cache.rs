@@ -39,6 +39,17 @@ pub trait Slot {
     fn page_info(&self) -> PageInfo;
 }
 
+#[cfg(test)]
+impl Slot for PageInfo {
+    fn dims(&self) -> (u32, u32) {
+        self.dims
+    }
+
+    fn page_info(&self) -> PageInfo {
+        *self
+    }
+}
+
 struct PageSlots<Item> {
     roles: EnumMap<Role, Option<Item>>,
     playback: Option<Item>,
@@ -216,6 +227,7 @@ impl<Item: Slot> SlotTable<Item> {
 )]
 mod tests {
     use super::*;
+    use crate::image::pixels::Format;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct TestSlot {
@@ -239,8 +251,6 @@ mod tests {
         page_dims: (u32, u32),
         tag: &'static str,
     ) -> TestSlot {
-        use crate::image::pixels::Format;
-
         TestSlot {
             dims,
             info: PageInfo {
@@ -253,7 +263,7 @@ mod tests {
     }
 
     #[test]
-    fn best_slot_and_retention_honor_coverage_roles_and_stale_thumbs() {
+    fn best_slot_prefers_playback_then_covering_fit_then_best_role() {
         let mut cache = SlotTable::default();
         cache.insert(0, Role::Thumb, slot((100, 100), (1000, 1000), "t0"));
         cache.insert(0, Role::Fit, slot((500, 500), (1000, 1000), "f0"));
@@ -280,31 +290,58 @@ mod tests {
             "pb0",
             "playback overrides static roles"
         );
+    }
+
+    #[test]
+    fn stale_thumb_evicts_on_dims_or_format_mismatch_and_keeps_match() {
+        let mut cache = SlotTable::default();
+        cache.insert(1, Role::Thumb, slot((100, 100), (500, 500), "t1"));
+        assert_eq!(
+            cache.insert(1, Role::Fit, slot((600, 600), (800, 800), "f1")),
+            InsertOutcome::EvictedStaleThumb
+        );
+        assert!(!cache.has(1, Role::Thumb));
+        assert_eq!(cache.page_info(1).expect("info").dims, (800, 800));
+
+        cache.insert(2, Role::Thumb, slot((100, 100), (500, 500), "t2"));
+        let mut webp = slot((500, 500), (500, 500), "u2");
+        webp.info.format = Format::Webp;
+        assert_eq!(
+            cache.insert(2, Role::Full, webp),
+            InsertOutcome::EvictedStaleThumb
+        );
+        assert!(!cache.has(2, Role::Thumb));
+
+        cache.insert(3, Role::Thumb, slot((100, 100), (500, 500), "t3"));
+        assert_eq!(
+            cache.insert(3, Role::Fit, slot((500, 500), (500, 500), "f3")),
+            InsertOutcome::Kept
+        );
+        assert!(cache.has(3, Role::Thumb));
+    }
+
+    #[test]
+    fn retain_and_retain_playback_drop_empty_pages() {
+        let mut cache = SlotTable::default();
+        cache.insert(0, Role::Fit, slot((500, 500), (1000, 1000), "f0"));
+        cache.insert(
+            0,
+            Role::Full,
+            slot((1000, 1000), (1000, 1000), "u0"),
+        );
+        cache.set_playback(0, slot((1000, 1000), (1000, 1000), "pb0"));
 
         let mut anim_slot = slot((500, 500), (1000, 1000), "f7");
         anim_slot.info.animated = true;
         cache.insert(7, Role::Fit, anim_slot);
         cache.set_playback(7, slot((1000, 1000), (1000, 1000), "pb7"));
-        assert_eq!(
-            cache.best_slot(7, (400.0, 400.0)).expect("slot").tag,
-            "pb7"
-        );
         assert!(cache.page_info(7).expect("info").animated);
         assert!(!cache.retain_playback(|page| page == 0 || page == 7));
         assert!(cache.retain_playback(|page| page == 0));
         assert!(!cache.retain_playback(|page| page == 0));
         assert!(cache.has(7, Role::Fit));
 
-        // Stale thumb with wrong page_dims gets evicted when Fit arrives.
         cache.insert(1, Role::Thumb, slot((100, 100), (500, 500), "t1"));
-        assert_eq!(
-            cache
-                .insert(1, Role::Fit, slot((600, 600), (800, 800), "f1"),),
-            InsertOutcome::EvictedStaleThumb
-        );
-        assert!(!cache.has(1, Role::Thumb));
-        assert_eq!(cache.page_info(1).expect("info").dims, (800, 800));
-
         cache.retain(|page, role| {
             !matches!((page, role), (0, Role::Full) | (1, _))
         });
@@ -313,5 +350,19 @@ mod tests {
         assert!(cache.has(0, Role::Fit));
         assert!(!cache.has_any(1), "empty page entry removed");
         assert!(cache.has(7, Role::Fit));
+    }
+
+    #[test]
+    fn has_settled_image_requires_fit_or_full() {
+        let mut cache = SlotTable::default();
+        assert!(!cache.has_settled_image(0));
+        cache.insert(0, Role::Thumb, slot((100, 100), (500, 500), "t0"));
+        assert!(!cache.has_settled_image(0));
+        cache.set_playback(1, slot((100, 100), (500, 500), "pb1"));
+        assert!(!cache.has_settled_image(1));
+        cache.insert(2, Role::Fit, slot((500, 500), (500, 500), "f2"));
+        assert!(cache.has_settled_image(2));
+        cache.insert(3, Role::Full, slot((500, 500), (500, 500), "u3"));
+        assert!(cache.has_settled_image(3));
     }
 }

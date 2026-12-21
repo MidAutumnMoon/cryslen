@@ -367,7 +367,7 @@ mod tests {
         let fixture = include_bytes!("../../../tests/fixtures/gray.jxl");
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
-            for cut in [1_usize, 2, 8, 35] {
+            for cut in 0..fixture.len() {
                 let truncated =
                     fixture.get(..cut).expect("cut inside the fixture");
                 let result = codec::decode(truncated, "a.jxl");
@@ -376,7 +376,7 @@ mod tests {
                 }
             }
         });
-        for _ in 0..4 {
+        for _ in 0..fixture.len() {
             let (cut, result) = receiver
                 .recv_timeout(Duration::from_secs(5))
                 .expect("truncated jxl decode finishes");

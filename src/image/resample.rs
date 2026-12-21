@@ -662,22 +662,15 @@ where
     reason = "a panic in test code is inconsequential"
 )]
 mod tests {
+    use proptest::prelude::Strategy;
+
     use super::*;
     use crate::image::pixels::Format;
+    use crate::testkit;
     use crate::testkit::TEST_FIT_BOX;
 
     fn pixel_count(width: u32, height: u32) -> usize {
         (width as usize) * (height as usize)
-    }
-
-    fn rgba_page(width: u32, height: u32) -> Image {
-        let bytes = (0..pixel_count(width, height) * RGBA_BYTES_PER_PIXEL)
-            .map(|index| u8::try_from(index % 251).expect("channel"))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        Image::rgba(width, height, Format::Png, Transfer::Srgb, bytes)
-            .expect("rgba page")
-            .with_page_dims((width, height))
     }
 
     fn rgba_bytes(page: &Image) -> Vec<u8> {
@@ -727,40 +720,26 @@ mod tests {
         .with_page_dims((width, height))
     }
 
-    fn yuv_planes(page: &Image) -> [Vec<u16>; 4] {
-        let Pixels::Yuv { planes, .. } = page.pixels() else {
-            panic!("expected yuv pixels");
+    fn yuv_u16_planes(page: &Image) -> [&[u16]; 4] {
+        let Pixels::Yuv {
+            planes:
+                SamplePlanes::U16 {
+                    planes: [luma, cb, cr],
+                    alpha,
+                    ..
+                },
+            ..
+        } = page.pixels()
+        else {
+            panic!("expected u16 yuv pixels");
         };
-        match planes {
-            SamplePlanes::U8 {
-                planes: [luma, cb, cr],
-                alpha,
-            } => [
-                luma.iter().copied().map(u16::from).collect(),
-                cb.iter().copied().map(u16::from).collect(),
-                cr.iter().copied().map(u16::from).collect(),
-                alpha.as_ref().map_or_else(Vec::new, |plane| {
-                    plane.iter().copied().map(u16::from).collect()
-                }),
-            ],
-            SamplePlanes::U16 {
-                planes: [luma, cb, cr],
-                alpha,
-                ..
-            } => [
-                luma.to_vec(),
-                cb.to_vec(),
-                cr.to_vec(),
-                alpha
-                    .as_ref()
-                    .map_or_else(Vec::new, |plane| plane.to_vec()),
-            ],
-        }
+        [luma, cb, cr, alpha.as_deref().unwrap_or(&[])]
     }
 
     #[test]
     fn derive_scales_to_the_box() {
-        let page = rgba_page(500, 200).with_page_dims((1500, 600));
+        let page =
+            testkit::rgba_page(500, 200).with_page_dims((1500, 600));
         let thumb = derive_to_box(&page, (200, 200), FilterType::Box, 1)
             .expect("thumb");
         assert_eq!((thumb.width(), thumb.height()), (200, 80));
@@ -768,13 +747,14 @@ mod tests {
         assert_eq!(thumb.format(), Format::Png);
         assert_eq!(thumb.transfer(), Transfer::Srgb);
 
-        let exact = rgba_page(200, 100);
+        let exact = testkit::rgba_page(200, 100);
         let kept = derive_to_box(&exact, (200, 200), FilterType::Box, 1)
             .expect("exact kept");
         assert_eq!((kept.width(), kept.height()), (200, 100));
         assert_eq!(rgba_bytes(&kept), rgba_bytes(&exact));
 
-        let wide = rgba_page(1000, 200).with_page_dims((1000, 200));
+        let wide =
+            testkit::rgba_page(1000, 200).with_page_dims((1000, 200));
         let clamped = derive(
             &wide,
             TargetRole::Full,
@@ -792,7 +772,6 @@ mod tests {
     #[test]
     fn derive_keeps_yuv_plane_values() {
         use crate::image::pixels::Matrix;
-        use crate::testkit;
 
         let page = flat_yuv_page(
             4000,
@@ -808,15 +787,12 @@ mod tests {
             (TEST_FIT_BOX.0, 64)
         );
         assert_eq!(derived.page_dims(), (4000, 100));
-        let Pixels::Yuv { planes, .. } = derived.pixels() else {
-            panic!("expected yuv pixels");
-        };
-        let Pixels::Yuv { spec, .. } = derived.pixels() else {
+        let Pixels::Yuv { spec, planes } = derived.pixels() else {
             panic!("expected yuv pixels");
         };
         assert_eq!(planes.depth(), Depth::D10);
         assert_eq!(spec.matrix, Matrix::Bt709);
-        let [luma, cb, cr, alpha] = yuv_planes(&derived);
+        let [luma, cb, cr, alpha] = yuv_u16_planes(&derived);
         for (name, plane, value) in [
             ("luma", luma, 400_u16),
             ("cb", cb, 600),
@@ -878,5 +854,53 @@ mod tests {
                 .expect("decoded gray10 webp");
         assert_eq!(dims, (THUMB_EDGE, 96));
         assert_rgba_close(&rgba, [255, 255, 255, 128], 4);
+    }
+
+    fn dim_strategy() -> impl Strategy<Value = u32> {
+        proptest::prop_oneof![1_u32..=10_000, 1_u32..=u32::MAX]
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn fit_dims_preserves_bounds_and_half_pixel_rounding(
+            width in dim_strategy(),
+            height in dim_strategy(),
+            max_width in dim_strategy(),
+            max_height in dim_strategy(),
+        ) {
+            use proptest::prop_assert;
+            use proptest::prop_assert_eq;
+
+            let (out_width, out_height) =
+                fit_dims((width, height), (max_width, max_height));
+            prop_assert!((1..=max_width).contains(&out_width));
+            prop_assert!((1..=max_height).contains(&out_height));
+
+            if width <= max_width && height <= max_height {
+                prop_assert_eq!((out_width, out_height), (width, height));
+            } else {
+                let src_width = u128::from(width);
+                let src_height = u128::from(height);
+                let dst_width = u128::from(out_width);
+                let dst_height = u128::from(out_height);
+                let bound_width = u128::from(max_width);
+                let bound_height = u128::from(max_height);
+                let (major_src, minor_src, major_dst, minor_dst, major_bound) =
+                    if src_width * bound_height >= src_height * bound_width {
+                        (src_width, src_height, dst_width, dst_height, bound_width)
+                    } else {
+                        (src_height, src_width, dst_height, dst_width, bound_height)
+                    };
+                prop_assert_eq!(major_dst, major_bound);
+                let exact_scaled = minor_src * major_dst;
+                prop_assert!(
+                    (minor_dst == 1 && exact_scaled <= major_src)
+                        || (minor_dst * major_src)
+                            .abs_diff(exact_scaled)
+                            * 2
+                            <= major_src
+                );
+            }
+        }
     }
 }

@@ -170,14 +170,23 @@ mod tests {
         );
         assert_eq!(sniff(b"BM\x36\x00"), Some(Format::Bmp));
         assert_eq!(sniff(b"II*\x00"), Some(Format::Tiff));
+        assert_eq!(sniff(b"MM\x00*"), Some(Format::Tiff));
         assert_eq!(sniff(b"\xff\x0a"), Some(Format::Jxl));
-        let mut avif = vec![0, 0, 0, 0x14];
-        avif.extend_from_slice(b"ftypavif");
-        assert_eq!(sniff(&avif), Some(Format::Avif));
-        let mut heic = vec![0, 0, 0, 0x14];
-        heic.extend_from_slice(b"ftypmif1");
-        assert_eq!(sniff(&heic), None);
+        assert_eq!(
+            sniff(b"\x00\x00\x00\x0cJXL \r\n\x87\n"),
+            Some(Format::Jxl)
+        );
+        assert_eq!(sniff(b"\x00\x00\x00\x14ftypavif"), Some(Format::Avif));
+        assert_eq!(sniff(b"\x00\x00\x00\x14ftypavis"), Some(Format::Avif));
+        assert_eq!(
+            sniff(b"\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00avif"),
+            Some(Format::Avif)
+        );
+        assert_eq!(sniff(b"\x00\x00\x00\x08ftypavif"), Some(Format::Avif));
+        assert_eq!(sniff(b"\x00\x00\x00\x08ftyp"), None);
+        assert_eq!(sniff(b"\x00\x00\x00\x14ftypmif1"), None);
         assert_eq!(sniff(b"plain text"), None);
+        assert_eq!(sniff(&[]), None);
 
         assert_eq!(format_from_name("a.JPG"), Some(Format::Jpeg));
         assert_eq!(format_from_name("a.tiff"), Some(Format::Tiff));

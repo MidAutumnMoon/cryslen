@@ -184,6 +184,29 @@ mod tests {
 
     #[test]
     fn lzma_growth_peak_bytes_estimates_realloc_spike() {
+        const KIB: u64 = 1024;
+        const MIB: u64 = 1024 * 1024;
+
+        assert_eq!(
+            lzma_growth_peak_bytes(1536 * MIB, 1_119_464_490),
+            2560 * MIB
+        );
+        assert_eq!(
+            lzma_growth_peak_bytes(1024 * MIB, MIB),
+            512 * KIB + MIB
+        );
+        assert_eq!(lzma_growth_peak_bytes(16 * MIB, 147 * MIB), 24 * MIB);
+        assert_eq!(lzma_growth_peak_bytes(0, MIB), 0);
+        assert_eq!(lzma_growth_peak_bytes(MIB, 0), 0);
+        assert_eq!(lzma_growth_peak_bytes(u64::MAX, u64::MAX), u64::MAX);
+        assert!(
+            lzma_growth_peak_bytes(MIB, 2 * MIB)
+                <= lzma_growth_peak_bytes(4 * MIB, 2 * MIB)
+        );
+    }
+
+    #[test]
+    fn coder_dictionary_bytes_decodes_lzma_and_lzma2() {
         use sevenz_rust2::EncoderMethod;
 
         const KIB: u64 = 1024;
@@ -202,7 +225,7 @@ mod tests {
             Some(u64::from(u32::MAX))
         );
         assert_eq!(
-            coder_dictionary_bytes(EncoderMethod::ID_LZMA2, &[41]),
+            coder_dictionary_bytes(EncoderMethod::ID_LZMA2, &[]),
             None
         );
         assert_eq!(
@@ -212,15 +235,32 @@ mod tests {
             ),
             Some(64 * KIB)
         );
-
         assert_eq!(
-            lzma_growth_peak_bytes(1536 * MIB, 1_119_464_490),
-            2560 * MIB
+            coder_dictionary_bytes(EncoderMethod::ID_LZMA, &[0x5d, 0, 0]),
+            None
         );
-        assert_eq!(
-            lzma_growth_peak_bytes(1024 * MIB, MIB),
-            512 * KIB + MIB
-        );
-        assert_eq!(lzma_growth_peak_bytes(16 * MIB, 147 * MIB), 24 * MIB);
+        let mut previous = 0_u64;
+        for code in 0..=40_u8 {
+            let size =
+                coder_dictionary_bytes(EncoderMethod::ID_LZMA2, &[code]);
+            assert!(
+                size.is_some(),
+                "valid LZMA2 code {code} returned None"
+            );
+            if let Some(bytes) = size {
+                assert!(
+                    bytes > previous,
+                    "code {code}: {bytes} not > {previous}"
+                );
+                previous = bytes;
+            }
+        }
+        for code in 41..=u8::MAX {
+            assert_eq!(
+                coder_dictionary_bytes(EncoderMethod::ID_LZMA2, &[code]),
+                None,
+                "invalid LZMA2 code {code}"
+            );
+        }
     }
 }

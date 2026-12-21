@@ -830,30 +830,19 @@ mod tests {
     use crate::image::pixels::PageInfo;
     use crate::testkit;
 
-    #[derive(Clone, Copy)]
-    struct TestSlot {
-        dims: (u32, u32),
-        info: PageInfo,
-    }
-
-    impl Slot for TestSlot {
-        fn dims(&self) -> (u32, u32) {
-            self.dims
-        }
-
-        fn page_info(&self) -> PageInfo {
-            self.info
-        }
-    }
-
-    fn slot(dims: (u32, u32), format: Format, animated: bool) -> TestSlot {
-        TestSlot {
+    fn png(dims: (u32, u32)) -> PageInfo {
+        PageInfo {
             dims,
-            info: PageInfo {
-                dims,
-                format,
-                animated,
-            },
+            format: Format::Png,
+            animated: false,
+        }
+    }
+
+    fn gif(dims: (u32, u32), animated: bool) -> PageInfo {
+        PageInfo {
+            dims,
+            format: Format::Gif,
+            animated,
         }
     }
 
@@ -904,8 +893,8 @@ mod tests {
             reading_with_pages(12, Some("002.png"), ReadingMode::Normal);
         reading.shown = Some(Spread::single(1));
         let mut cache = SlotTable::default();
-        cache.insert(1, Role::Fit, slot((4000, 6000), Format::Png, false));
-        cache.insert(2, Role::Fit, slot((4000, 6000), Format::Png, false));
+        cache.insert(1, Role::Fit, png((4000, 6000)));
+        cache.insert(2, Role::Fit, png((4000, 6000)));
 
         assert_eq!(reading.on_screen(), Spread::single(1));
         let plan = reading
@@ -939,8 +928,8 @@ mod tests {
         let mode = ReadingMode::Normal;
         let (mut reading, _) = reading_with_pages(10, None, mode);
         let mut cache = SlotTable::default();
-        cache.insert(0, Role::Fit, slot((100, 100), Format::Png, false));
-        cache.insert(1, Role::Thumb, slot((100, 100), Format::Png, false));
+        cache.insert(0, Role::Fit, png((100, 100)));
+        cache.insert(1, Role::Thumb, png((100, 100)));
         reading.shown = Some(Spread::single(0));
 
         let start = Instant::now();
@@ -992,11 +981,11 @@ mod tests {
         let mode = ReadingMode::Normal;
         let (mut reading, _) = reading_with_pages(20, None, mode);
         let mut cache = SlotTable::default();
-        cache.insert(4, Role::Fit, slot((2, 2), Format::Gif, true));
-        cache.insert(6, Role::Thumb, slot((2, 2), Format::Gif, true));
-        cache.insert(8, Role::Fit, slot((2, 2), Format::Gif, false));
-        cache.insert(10, Role::Fit, slot((2, 2), Format::Gif, true));
-        cache.insert(12, Role::Fit, slot((2, 2), Format::Gif, true));
+        cache.insert(4, Role::Fit, gif((2, 2), true));
+        cache.insert(6, Role::Thumb, gif((2, 2), true));
+        cache.insert(8, Role::Fit, gif((2, 2), false));
+        cache.insert(10, Role::Fit, gif((2, 2), true));
+        cache.insert(12, Role::Fit, gif((2, 2), true));
         reading.record_fault(10, String::from("bad page"));
 
         reading.target.page = 6;
@@ -1021,7 +1010,7 @@ mod tests {
             reading.animated_targets(false, &cache),
             [Some(4), None]
         );
-        cache.set_playback(4, slot((2, 2), Format::Gif, false));
+        cache.set_playback(4, gif((2, 2), false));
         assert_eq!(
             reading.animated_targets(false, &cache),
             [Some(4), None]
@@ -1034,7 +1023,7 @@ mod tests {
             reading_with_pages(4, None, ReadingMode::Normal);
         let mut cache = SlotTable::default();
         assert_eq!(reading.thumbs_to_hydrate(false, &cache), vec![0]);
-        cache.insert(0, Role::Thumb, slot((10, 10), Format::Png, false));
+        cache.insert(0, Role::Thumb, png((10, 10)));
         assert_eq!(reading.thumbs_to_hydrate(true, &cache), vec![1]);
         reading.record_fault(1, String::from("fault"));
         assert_eq!(
@@ -1059,8 +1048,8 @@ mod tests {
         assert!(!reading.is_waiting());
 
         let mut cache = SlotTable::default();
-        cache.insert(1, Role::Fit, slot((800, 600), Format::Png, false));
-        cache.insert(2, Role::Fit, slot((800, 600), Format::Png, false));
+        cache.insert(1, Role::Fit, png((800, 600)));
+        cache.insert(2, Role::Fit, png((800, 600)));
         let (scale, quads) = reading.resolve_frame(
             Viewport::above_bottom_bar((1600, 1200), 1200.0),
             &cache,
@@ -1083,7 +1072,7 @@ mod tests {
         reading.shown = Some(Spread::single(10));
 
         let mut cache = SlotTable::default();
-        cache.insert(10, Role::Fit, slot((800, 600), Format::Png, false));
+        cache.insert(10, Role::Fit, png((800, 600)));
         let normal_plan = reading.build_work(
             false,
             None,
@@ -1109,7 +1098,7 @@ mod tests {
             None,
             testkit::limits(),
             false,
-            &SlotTable::<TestSlot>::default(),
+            &SlotTable::<PageInfo>::default(),
         );
         assert_eq!(
             manga_plan.lookahead.get(..4),
@@ -1138,27 +1127,11 @@ mod tests {
 
         let mut cache = SlotTable::default();
         for page in [PAST_THUMB_PAGE, FIT_EDGE_PAGE, PAST_FIT_PAGE] {
-            cache.insert(
-                page,
-                Role::Fit,
-                slot((800, 600), Format::Png, false),
-            );
-            cache.insert(
-                page,
-                Role::Thumb,
-                slot((100, 100), Format::Png, false),
-            );
+            cache.insert(page, Role::Fit, png((800, 600)));
+            cache.insert(page, Role::Thumb, png((100, 100)));
         }
-        cache.insert(
-            PAST_THUMB_PAGE,
-            Role::Full,
-            slot((800, 600), Format::Png, false),
-        );
-        cache.insert(
-            ON_SCREEN_PAGE,
-            Role::Full,
-            slot((800, 600), Format::Png, false),
-        );
+        cache.insert(PAST_THUMB_PAGE, Role::Full, png((800, 600)));
+        cache.insert(ON_SCREEN_PAGE, Role::Full, png((800, 600)));
         let _step = reading.reconcile_view(
             &mut cache,
             Viewport::above_bottom_bar((1000, 800), 800.0),
@@ -1202,16 +1175,8 @@ mod tests {
         let mode = ReadingMode::Manga;
         let (reading, _) = reading_with_pages(20, Some("005.png"), mode);
         let mut warm_cache = SlotTable::default();
-        warm_cache.insert(
-            5,
-            Role::Thumb,
-            slot((10, 10), Format::Png, false),
-        );
-        warm_cache.insert(
-            6,
-            Role::Thumb,
-            slot((10, 10), Format::Png, false),
-        );
+        warm_cache.insert(5, Role::Thumb, png((10, 10)));
+        warm_cache.insert(6, Role::Thumb, png((10, 10)));
 
         let warm_plan = reading.build_work(
             true,
@@ -1227,7 +1192,7 @@ mod tests {
             None,
             testkit::limits(),
             true,
-            &SlotTable::<TestSlot>::default(),
+            &SlotTable::<PageInfo>::default(),
         );
         assert_eq!(
             cold_plan.current,

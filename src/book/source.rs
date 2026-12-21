@@ -800,16 +800,48 @@ fn spawn_sevenzip_materialize(
     reason = "a panic in test code is inconsequential"
 )]
 mod tests {
-    use super::*;
-    use crate::testkit;
-
+    use proptest::collection;
+    use proptest::prelude::Strategy;
     use tempfile::TempDir;
-    use zip::ZipWriter;
+
+    use super::*;
 
     const MIXED_SEVENZ_FIXTURE: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/mixed_pages.7z"
     );
+
+    fn readable_page(source: &Source, index: usize) -> Arc<[u8]> {
+        match source.bytes(index) {
+            Ok(bytes) => bytes,
+            Err(error) => panic!("page {index} failed: {error}"),
+        }
+    }
+
+    fn unreadable_page(source: &Source, index: usize) -> Arc<ErrorUnion> {
+        match source.bytes(index) {
+            Err(error) => error,
+            Ok(_) => panic!("page {index} succeeded"),
+        }
+    }
+
+    fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        use std::io::Write as _;
+
+        use zip::CompressionMethod;
+        use zip::ZipWriter;
+        use zip::write::SimpleFileOptions;
+
+        let file = File::create(path).expect("zip creates");
+        let mut zip = ZipWriter::new(file);
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Stored);
+        for (name, bytes) in entries {
+            zip.start_file(*name, options).expect("entry starts");
+            zip.write_all(bytes).expect("entry writes");
+        }
+        zip.finish().expect("zip finishes");
+    }
 
     fn failed_page(message: &'static str) -> Arc<ErrorUnion> {
         use eros::MsgError;
@@ -1009,33 +1041,16 @@ mod tests {
     #[test]
     fn dir_listing_and_read() {
         let dir = TempDir::new().expect("create temp dir");
-        fs::write(
-            dir.path().join("c10.png"),
-            testkit::tiny_png(1, 1, [0, 0, 0, 255]),
-        )
-        .expect("write c10.png");
-        fs::write(
-            dir.path().join("c2.png"),
-            testkit::tiny_png(1, 1, [7, 8, 9, 255]),
-        )
-        .expect("write c2.png");
-        fs::write(
-            dir.path().join("c1.png"),
-            testkit::tiny_png(1, 1, [0, 0, 0, 255]),
-        )
-        .expect("write c1.png");
-        fs::write(
-            dir.path().join("cover.PNG"),
-            testkit::tiny_png(1, 1, [0, 0, 0, 255]),
-        )
-        .expect("write cover.PNG");
-        fs::write(
-            dir.path().join("CG01.png"),
-            testkit::tiny_png(1, 1, [0, 0, 0, 255]),
-        )
-        .expect("write CG01.png");
-        fs::write(dir.path().join("notes.txt"), b"not a page")
-            .expect("write notes.txt");
+        for (name, body) in [
+            ("c10.png", b"page-c10".as_slice()),
+            ("c2.png", b"page-c2".as_slice()),
+            ("c1.png", b"page-c1".as_slice()),
+            ("cover.PNG", b"page-cover".as_slice()),
+            ("CG01.png", b"page-cg01".as_slice()),
+            ("notes.txt", b"not a page".as_slice()),
+        ] {
+            fs::write(dir.path().join(name), body).expect("write entry");
+        }
         let source = Source::open(dir.path()).expect("dir opens");
         assert_eq!(
             source.names,
@@ -1044,9 +1059,8 @@ mod tests {
         assert_eq!(source.names().count().get(), 5);
         assert_eq!(source.name(2), Some("c10.png"));
         assert!(!source.is_archive());
-        let expected = testkit::tiny_png(1, 1, [7, 8, 9, 255]);
         assert!(
-            matches!(source.bytes(1), Ok(read) if read.as_ref() == expected.as_slice())
+            matches!(source.bytes(1), Ok(read) if read.as_ref() == b"page-c2")
         );
     }
 
@@ -1056,8 +1070,8 @@ mod tests {
         use std::os::unix::fs as unix_fs;
 
         let target_dir = TempDir::new().expect("create temp dir");
-        let target_png = testkit::tiny_png(2, 2, [9, 8, 7, 255]);
-        fs::write(target_dir.path().join("real.png"), &target_png)
+        let target_bytes = b"symlink-target-payload";
+        fs::write(target_dir.path().join("real.png"), target_bytes)
             .expect("write real.png");
         let nested_dir = target_dir.path().join("subdir");
         fs::create_dir_all(&nested_dir).expect("nested dir creates");
@@ -1080,43 +1094,25 @@ mod tests {
         assert_eq!(source.names, ["page.png"]);
         assert_eq!(
             source.bytes(0).expect("symlinked page reads").as_ref(),
-            target_png.as_slice()
+            target_bytes.as_slice()
         );
     }
 
     #[test]
     fn zip_listing_and_read() {
-        use std::io::Write as _;
-
-        use zip::CompressionMethod;
-        use zip::write::SimpleFileOptions;
-
         let dir = TempDir::new().expect("create temp dir");
         let zip_path = dir.path().join("book.cbz");
-        {
-            let file = File::create(&zip_path).unwrap();
-            let mut zip = ZipWriter::new(file);
-            let options = SimpleFileOptions::default()
-                .compression_method(CompressionMethod::Stored);
-            for (name, color) in [
-                ("b/010.png", 1_u8),
-                ("b/002.png", 2),
-                ("b/020.png", 3),
-                ("b/deep/005.png", 4),
-                ("b/z.png", 5),
-            ] {
-                zip.start_file(name, options).unwrap();
-                zip.write_all(&testkit::tiny_png(
-                    2,
-                    2,
-                    [color, 0, 0, 255],
-                ))
-                .unwrap();
-            }
-            zip.start_file("b/info.txt", options).unwrap();
-            zip.write_all(b"skip me").unwrap();
-            zip.finish().unwrap();
-        }
+        write_zip(
+            &zip_path,
+            &[
+                ("b/010.png", b"zip-page-010"),
+                ("b/002.png", b"zip-page-002"),
+                ("b/020.png", b"zip-page-020"),
+                ("b/deep/005.png", b"zip-page-005"),
+                ("b/z.png", b"zip-page-z"),
+                ("b/info.txt", b"skip me"),
+            ],
+        );
         let source = Source::open(&zip_path).expect("zip opens");
         assert_eq!(
             source.names,
@@ -1128,43 +1124,32 @@ mod tests {
                 "b/deep/005.png",
             ]
         );
-        let page = testkit::readable_page(&source, 1);
-        assert_eq!(
-            page.as_ref(),
-            testkit::tiny_png(2, 2, [1, 0, 0, 255]).as_slice()
-        );
+        let page = readable_page(&source, 1);
+        assert_eq!(page.as_ref(), b"zip-page-010");
     }
 
     #[test]
     fn zip_corruption_stays_page_local() {
         use std::io::Error as IoError;
-        use std::io::Write as _;
-
-        use zip::CompressionMethod;
-        use zip::write::SimpleFileOptions;
 
         let dir = TempDir::new().expect("create temp dir");
         let zip_path = dir.path().join("book.cbz");
-        let pages = [
-            testkit::tiny_png(2, 2, [1, 0, 0, 255]),
-            testkit::tiny_png(2, 2, [2, 0, 0, 255]),
-            testkit::tiny_png(2, 2, [3, 0, 0, 255]),
+        let pages: [&[u8]; 3] = [
+            b"cryslen-stored-page-0",
+            b"cryslen-stored-page-1",
+            b"cryslen-stored-page-2",
         ];
-        {
-            let file = File::create(&zip_path).unwrap();
-            let mut zip = ZipWriter::new(file);
-            let options = SimpleFileOptions::default()
-                .compression_method(CompressionMethod::Stored);
-            for (index, page) in pages.iter().enumerate() {
-                zip.start_file(format!("{index:03}.png"), options)
-                    .unwrap();
-                zip.write_all(page).unwrap();
-            }
-            zip.finish().unwrap();
-        }
+        write_zip(
+            &zip_path,
+            &[
+                ("000.png", pages[0]),
+                ("001.png", pages[1]),
+                ("002.png", pages[2]),
+            ],
+        );
         {
             let mut book = fs::read(&zip_path).unwrap();
-            let needle = &*pages[1];
+            let needle = pages[1];
             let payload = book
                 .windows(needle.len())
                 .position(|window| window == needle)
@@ -1187,51 +1172,39 @@ mod tests {
 
         let source = Source::open(&zip_path)
             .expect("the central directory still opens the book");
-        let failure = testkit::unreadable_page(&source, 1);
+        let failure = unreadable_page(&source, 1);
         let read_error = failure
             .downcast_inner_ref::<IoError>()
             .expect("a corrupt member settles as an io error");
         assert_eq!(read_error.kind(), ErrorKind::InvalidData);
-        testkit::unreadable_page(&source, 2);
-        assert_eq!(
-            testkit::readable_page(&source, 0).as_ref(),
-            pages[0].as_slice()
-        );
+        unreadable_page(&source, 2);
+        assert_eq!(readable_page(&source, 0).as_ref(), pages[0]);
     }
 
     #[test]
     fn cancel_stops_unpack_early() {
-        use std::io::Write as _;
-
-        use zip::CompressionMethod;
-        use zip::write::SimpleFileOptions;
-
         let dir = TempDir::new().expect("create temp dir");
         let zip_path = dir.path().join("book.cbz");
-        {
-            let file = File::create(&zip_path).unwrap();
-            let mut zip = ZipWriter::new(file);
-            let options = SimpleFileOptions::default()
-                .compression_method(CompressionMethod::Stored);
-            for index in 0..8 {
-                zip.start_file(format!("{index:03}.png"), options)
-                    .unwrap();
-                zip.write_all(&testkit::tiny_png(
-                    2,
-                    2,
-                    [index, 0, 0, 255],
-                ))
-                .unwrap();
-            }
-            zip.finish().unwrap();
-        }
+        write_zip(
+            &zip_path,
+            &[
+                ("000.png", b"0"),
+                ("001.png", b"1"),
+                ("002.png", b"2"),
+                ("003.png", b"3"),
+                ("004.png", b"4"),
+                ("005.png", b"5"),
+                ("006.png", b"6"),
+                ("007.png", b"7"),
+            ],
+        );
         let listed = Source::open_listed(&zip_path, 0).expect("listed");
         let ListedBackend::Archive { slots, .. } = &listed.backend else {
             panic!("zip must list as archive");
         };
         slots.cancel();
         let source = listed.start();
-        let _error = testkit::unreadable_page(&source, 7);
+        let _error = unreadable_page(&source, 7);
     }
 
     #[test]
@@ -1257,5 +1230,88 @@ mod tests {
             Source::open(&dir.path().join("plain.txt").join("page.png"))
                 .expect_err("a path under a regular file must fail as io");
         assert!(under_file.downcast_inner_ref::<IoError>().is_some());
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum ReaderOp {
+        Read(usize),
+        Seek(SeekFrom),
+    }
+
+    fn reader_op_strategy() -> impl Strategy<Value = ReaderOp> {
+        use proptest::prop_oneof;
+
+        prop_oneof![
+            (0_usize..=160).prop_map(ReaderOp::Read),
+            prop_oneof![0_u64..=640, u64::MAX - 4..=u64::MAX]
+                .prop_map(|pos| ReaderOp::Seek(SeekFrom::Start(pos))),
+            prop_oneof![-640_i64..=640, i64::MIN..=i64::MIN + 2].prop_map(
+                |offset| ReaderOp::Seek(SeekFrom::Current(offset))
+            ),
+            prop_oneof![-640_i64..=128, i64::MIN..=i64::MIN + 2]
+                .prop_map(|offset| ReaderOp::Seek(SeekFrom::End(offset))),
+        ]
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn seek_buf_reader_matches_cursor(
+            data in collection::vec(0_u8..=u8::MAX, 0..=512),
+            capacity in 1_usize..=128,
+            ops in collection::vec(reader_op_strategy(), 1..=60),
+        ) {
+            use std::io::Cursor;
+
+            use proptest::prop_assert_eq;
+
+            let mut model = Cursor::new(data.clone());
+            let mut reader = SeekBufReader::new(Cursor::new(data), capacity);
+            for op in ops {
+                match op {
+                    ReaderOp::Read(count) => {
+                        let mut reader_buf = vec![0_u8; count];
+                        match reader.read(&mut reader_buf) {
+                            Ok(reader_len) => {
+                                let mut model_buf =
+                                    vec![0_u8; reader_len];
+                                let model_res =
+                                    model.read_exact(&mut model_buf);
+                                prop_assert_eq!(model_res.ok(), Some(()));
+                                prop_assert_eq!(
+                                    reader_buf.get(..reader_len),
+                                    Some(model_buf.as_slice())
+                                );
+                                if count > 0 && reader_len == 0 {
+                                    let mut probe = [0_u8; 1];
+                                    prop_assert_eq!(
+                                        model.read(&mut probe).ok(),
+                                        Some(0)
+                                    );
+                                }
+                            }
+                            Err(reader_err) => {
+                                let mut model_buf = vec![0_u8; count];
+                                let model_err =
+                                    model.read(&mut model_buf);
+                                prop_assert_eq!(
+                                    Some(reader_err.kind()),
+                                    model_err.err().map(|err| err.kind())
+                                );
+                            }
+                        }
+                    }
+                    ReaderOp::Seek(pos) => {
+                        prop_assert_eq!(
+                            reader.seek(pos).map_err(|err| err.kind()),
+                            model.seek(pos).map_err(|err| err.kind())
+                        );
+                    }
+                }
+                prop_assert_eq!(
+                    reader.stream_position().map_err(|err| err.kind()),
+                    model.stream_position().map_err(|err| err.kind())
+                );
+            }
+        }
     }
 }

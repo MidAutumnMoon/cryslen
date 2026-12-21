@@ -605,6 +605,8 @@ impl Fit {
     reason = "a panic in test code is inconsequential"
 )]
 mod tests {
+    use proptest::collection;
+
     use super::*;
 
     fn page_names(names: &[&str]) -> PageNames {
@@ -619,96 +621,15 @@ mod tests {
     }
 
     #[test]
-    fn spread_structure() {
+    fn spread_concrete_examples() {
+        let spreads = Spreads::from_names(&flat_names(10));
         assert_eq!(
-            Spreads::from_names(&flat_names(10))
-                .for_page(1, ReadingMode::Manga),
+            spreads.for_page(1, ReadingMode::Manga),
             Spread {
                 first: 1,
-                second: Some(2)
+                second: Some(2),
             }
         );
-        for &mode in ReadingMode::VARIANTS {
-            for page_count in 1_usize..=10 {
-                let spreads = Spreads::from_names(&flat_names(page_count));
-                for page in 0..=(page_count + 2) {
-                    let clamped = page.min(page_count - 1);
-                    let spread = spreads.for_page(page, mode);
-                    assert!(
-                        spread.contains(clamped),
-                        "mode {mode:?} page_count {page_count} page {page}"
-                    );
-                    assert_eq!(
-                        spreads.page_distance(clamped, spread.first, mode),
-                        0,
-                        "mode {mode:?} page_count {page_count} page {page}"
-                    );
-                    if mode.pairs() {
-                        assert!(
-                            spread.first == 0 || spread.first % 2 == 1,
-                            "pairs start at 0 or an odd page: mode {mode:?} page_count {page_count} page {page}"
-                        );
-                        assert_eq!(
-                            spread.second.is_none(),
-                            spread.first == 0
-                                || spread.first + 1 >= page_count,
-                            "the cover is alone and an odd tail ends alone: mode {mode:?} page_count {page_count} page {page}"
-                        );
-                    } else {
-                        assert_eq!(
-                            spread.first, clamped,
-                            "mode {mode:?} page_count {page_count} page {page}"
-                        );
-                        assert_eq!(
-                            spread.second, None,
-                            "mode {mode:?} page_count {page_count} page {page}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn advance_steps_between_spread_starts() {
-        for page_count in [1_usize, 2, 3, 6, 9, 10, 11, 12] {
-            let spreads = Spreads::from_names(&flat_names(page_count));
-            for &mode in ReadingMode::VARIANTS {
-                for page in 0..=page_count {
-                    for &direction in Direction::VARIANTS {
-                        let start = spreads.for_page(page, mode).first;
-                        let stepped =
-                            spreads.advance(page, direction, mode).first;
-                        assert_eq!(
-                            spreads.for_page(stepped, mode).first,
-                            stepped,
-                            "stepped page must be a spread start: page_count {page_count} mode {mode:?} page {page} direction {direction:?}"
-                        );
-                        let back = direction.opposite();
-                        assert_eq!(
-                            spreads.advance(stepped, back, mode).first,
-                            start,
-                            "step then step back must round-trip: page_count {page_count} mode {mode:?} page {page} direction {direction:?}"
-                        );
-                        let at_end = match direction {
-                            Direction::Forward => {
-                                start == spreads.last(mode).first
-                            }
-                            Direction::Backward => start == 0,
-                        };
-                        let bounded = spreads
-                            .step(page, direction, mode)
-                            .map(|spread| spread.first);
-                        assert_eq!(
-                            bounded,
-                            (!at_end).then_some(stepped),
-                            "bounded step must match advance except at book ends: page_count {page_count} mode {mode:?} page {page} direction {direction:?}"
-                        );
-                    }
-                }
-            }
-        }
-        let spreads = Spreads::from_names(&flat_names(10));
         assert_eq!(
             spreads
                 .advance(1, Direction::Forward, ReadingMode::Manga)
@@ -1020,19 +941,31 @@ mod tests {
     }
 
     #[test]
-    fn fit_lifecycle() {
+    fn fit_resolve_caches_and_recovers_from_empty_viewport() {
         let viewport = full_window((500, 500));
         let spread_size = (100.0, 200.0);
-        let mut fit = Fit::default();
-
         let fitted = Placement {
             scale: 2.5,
             offset: (125.0, 0.0),
         };
-        assert_eq!(fit.active_mode(), Some(FitMode::Page));
-        assert_eq!(fit.resolve(spread_size, viewport), fitted);
-        assert_eq!(fit.resolve(spread_size, viewport), fitted);
 
+        let mut fit = Fit::default();
+        assert_eq!(fit.active_mode(), Some(FitMode::Page));
+        assert_eq!(
+            fit.resolve(spread_size, Viewport::default()),
+            Placement::default()
+        );
+        assert_eq!(fit.resolve(spread_size, viewport), fitted);
+        assert_eq!(fit.resolve(spread_size, viewport), fitted);
+    }
+
+    #[test]
+    fn fit_zoom_and_pan_pin_until_select_or_refit() {
+        let viewport = full_window((500, 500));
+        let spread_size = (100.0, 200.0);
+
+        let mut fit = Fit::default();
+        let fitted = fit.resolve(spread_size, viewport);
         fit.zoom(2.0, (10.0, 10.0), spread_size, viewport);
         assert_eq!(fit.active_mode(), None);
         let zoomed_scale = fit.placement.scale;
@@ -1040,29 +973,32 @@ mod tests {
         fit.resolve((120.0, 200.0), viewport);
         assert_eq!(fit.placement.scale, zoomed_scale);
 
-        let wide_spread = (2000.0, 1000.0);
-        let mut zoomed_view = Fit::default();
-        let wide_fitted = zoomed_view.resolve(wide_spread, viewport);
-        zoomed_view.zoom(4.0, (250.0, 250.0), wide_spread, viewport);
-        let before = zoomed_view.placement;
-        zoomed_view.pan((-100.0, 0.0), wide_spread, viewport);
-        assert_eq!(zoomed_view.active_mode(), None);
-        assert_eq!(zoomed_view.placement.scale, before.scale);
-        assert!(zoomed_view.placement.offset.0 < before.offset.0);
-        assert!(wide_fitted.scale < before.scale);
-
-        let mut select_view = Fit::default();
-        select_view.resolve(spread_size, viewport);
-        select_view.zoom(2.0, (10.0, 10.0), spread_size, viewport);
-        select_view.select(FitMode::Width);
-        assert_eq!(select_view.active_mode(), Some(FitMode::Width));
+        fit.select(FitMode::Width);
+        assert_eq!(fit.active_mode(), Some(FitMode::Width));
         assert_eq!(
-            select_view.resolve((250.0, 200.0), viewport),
+            fit.resolve((250.0, 200.0), viewport),
             Placement {
                 scale: 2.0,
                 offset: (0.0, 50.0),
             }
         );
+
+        let wide_spread = (2000.0, 1000.0);
+        let mut panned = Fit::default();
+        let wide_fitted = panned.resolve(wide_spread, viewport);
+        panned.zoom(4.0, (250.0, 250.0), wide_spread, viewport);
+        let before = panned.placement;
+        panned.pan((-100.0, 0.0), wide_spread, viewport);
+        assert_eq!(panned.active_mode(), None);
+        assert_eq!(panned.placement.scale, before.scale);
+        assert!(panned.placement.offset.0 < before.offset.0);
+        assert!(wide_fitted.scale < before.scale);
+    }
+
+    #[test]
+    fn fit_begin_turn_and_commit_preserve_hold_until_refit() {
+        let viewport = full_window((500, 500));
+        let spread_size = (100.0, 200.0);
 
         let mut turn_view = Fit::default();
         turn_view.resolve(spread_size, viewport);
@@ -1090,12 +1026,90 @@ mod tests {
                 offset: (125.0, 0.0),
             }
         );
+    }
 
-        let mut initial = Fit::default();
-        assert_eq!(
-            initial.resolve(spread_size, Viewport::default()),
-            Placement::default()
-        );
-        assert_eq!(initial.resolve(spread_size, viewport), fitted);
+    proptest::proptest! {
+        #[test]
+        fn spreads_partition_and_step_across_directory_shapes(
+            section_lengths in collection::vec(1_usize..=9, 1..=8),
+        ) {
+            use proptest::prop_assert;
+            use proptest::prop_assert_eq;
+
+            let mut raw_names = Vec::new();
+            let mut section_starts = Vec::new();
+            let mut running_start = 0_usize;
+            for (section_index, &len) in section_lengths.iter().enumerate() {
+                section_starts.push((running_start, running_start + len));
+                for page_index in 0..len {
+                    raw_names.push(format!("d{section_index}/{page_index:02}.png"));
+                }
+                running_start += len;
+            }
+            let names = PageNames::new(raw_names).expect("non-empty sections");
+            let total = names.count().get();
+            let spreads = Spreads::from_names(&names);
+
+            let mut covered = Vec::new();
+            for spread in &spreads.paired {
+                let &(start, end) = section_starts
+                    .iter()
+                    .find(|&&(sec_start, sec_end)| {
+                        spread.first >= sec_start && spread.first < sec_end
+                    })
+                    .expect("spread start lies in a section");
+                let rel = spread.first - start;
+                prop_assert!(rel == 0 || rel % 2 == 1);
+                prop_assert_eq!(
+                    spread.second.is_none(),
+                    rel == 0 || spread.first + 1 == end
+                );
+                if let Some(second) = spread.second {
+                    prop_assert!(second < end);
+                    prop_assert_eq!(second, spread.first + 1);
+                }
+                covered.extend(spread.pages());
+            }
+            prop_assert_eq!(covered, (0..total).collect::<Vec<_>>());
+
+            for &mode in ReadingMode::VARIANTS {
+                for page in 0..=(total + 2) {
+                    let clamped = page.min(total - 1);
+                    let spread = spreads.for_page(page, mode);
+                    prop_assert!(spread.contains(clamped));
+                    prop_assert_eq!(
+                        spreads.page_distance(clamped, spread.first, mode),
+                        0
+                    );
+                    for &direction in Direction::VARIANTS {
+                        let start = spread.first;
+                        let stepped =
+                            spreads.advance(page, direction, mode).first;
+                        prop_assert_eq!(
+                            spreads.for_page(stepped, mode).first,
+                            stepped
+                        );
+                        prop_assert_eq!(
+                            spreads
+                                .advance(stepped, direction.opposite(), mode)
+                                .first,
+                            start
+                        );
+                        let at_end = match direction {
+                            Direction::Forward => {
+                                start == spreads.last(mode).first
+                            }
+                            Direction::Backward => start == 0,
+                        };
+                        prop_assert_eq!(
+                            spreads
+                                .step(page, direction, mode)
+                                .map(|next| next.first),
+                            (!at_end).then_some(stepped)
+                        );
+                    }
+                }
+            }
+        }
     }
 }

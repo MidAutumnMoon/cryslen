@@ -1,23 +1,32 @@
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use eros::ErrorUnion;
 use image::DynamicImage;
 use image::ImageFormat;
 use image::Rgb;
 use image::RgbImage;
 use image::codecs::gif::Repeat;
 
-use crate::book::source::Source;
+use crate::image::pixels::Format;
+use crate::image::pixels::Image;
 use crate::image::pixels::ImageLimits;
+use crate::image::pixels::Pixels;
+use crate::image::pixels::RGBA_BYTES_PER_PIXEL;
+use crate::image::pixels::Transfer;
 
 pub const TEST_FIT_BOX: (u32, u32) = (2560, 1440);
-
-pub const SEVENZ_FIXTURE: &str =
-    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/two_pages.7z");
 
 pub fn limits() -> ImageLimits {
     const MAX_TEXTURE_EDGE: u32 = 16_384;
     ImageLimits::new(TEST_FIT_BOX, MAX_TEXTURE_EDGE)
+}
+
+pub fn nz(value: usize) -> NonZeroUsize {
+    NonZeroUsize::new(value).expect("non-zero test value")
+}
+
+pub fn noop_wake() -> Arc<dyn Fn() + Send + Sync> {
+    Arc::new(|| {})
 }
 
 fn encode(image: &DynamicImage, format: ImageFormat) -> Vec<u8> {
@@ -38,14 +47,14 @@ pub fn tiny_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
     encode(&DynamicImage::ImageRgba8(image), ImageFormat::Png)
 }
 
-pub fn tiny_jpeg(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
+pub fn tiny_rgb(
+    width: u32,
+    height: u32,
+    rgb: [u8; 3],
+    format: ImageFormat,
+) -> Vec<u8> {
     let image = RgbImage::from_pixel(width, height, Rgb(rgb));
-    encode(&DynamicImage::ImageRgb8(image), ImageFormat::Jpeg)
-}
-
-pub fn tiny_gif(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
-    let image = RgbImage::from_pixel(width, height, Rgb(rgb));
-    encode(&DynamicImage::ImageRgb8(image), ImageFormat::Gif)
+    encode(&DynamicImage::ImageRgb8(image), format)
 }
 
 /// A GIF whose frames are solid colors, all with the same delay.
@@ -80,28 +89,24 @@ pub fn tiny_animated_gif(
     bytes
 }
 
-pub fn tiny_bmp(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
-    let image = RgbImage::from_pixel(width, height, Rgb(rgb));
-    encode(&DynamicImage::ImageRgb8(image), ImageFormat::Bmp)
+pub fn rgba_page(width: u32, height: u32) -> Image {
+    let bytes =
+        (0..(width as usize) * (height as usize) * RGBA_BYTES_PER_PIXEL)
+            .map(|index| u8::try_from(index % 251).expect("channel"))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+    Image::rgba(width, height, Format::Png, Transfer::Srgb, bytes)
+        .expect("rgba page")
+        .with_page_dims((width, height))
 }
 
-pub fn tiny_tiff(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
-    let image = RgbImage::from_pixel(width, height, Rgb(rgb));
-    encode(&DynamicImage::ImageRgb8(image), ImageFormat::Tiff)
-}
-
-pub fn readable_page(source: &Source, index: usize) -> Arc<[u8]> {
-    match source.bytes(index) {
-        Ok(bytes) => bytes,
-        Err(error) => panic!("page {index} failed: {error}"),
-    }
-}
-
-pub fn unreadable_page(source: &Source, index: usize) -> Arc<ErrorUnion> {
-    match source.bytes(index) {
-        Err(error) => error,
-        Ok(_) => panic!("page {index} succeeded"),
-    }
+pub fn first_rgba_pixel(image: &Image) -> [u8; 4] {
+    let Pixels::Rgba8(bytes) = image.pixels() else {
+        panic!("expected rgba image");
+    };
+    let mut pixel = [0; 4];
+    pixel.copy_from_slice(bytes.get(..4).expect("one pixel"));
+    pixel
 }
 
 /// Poll `probe` until it returns `Some`, or the test timeout passes.

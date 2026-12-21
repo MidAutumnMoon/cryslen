@@ -1006,57 +1006,69 @@ mod tests {
 
     #[test]
     fn orientation_maps_samples() {
-        fn check(
-            samples: &[u8],
-            dims: (u32, u32),
-            orientation: Orientation,
-            want_dims: (u32, u32),
-            want_samples: &[u8],
-        ) {
-            let page = Image::gray_u8(
-                dims.0,
-                dims.1,
-                Format::Avif,
-                Transfer::Srgb,
-                samples.to_vec().into_boxed_slice(),
-            )
-            .expect("gray page constructs")
-            .apply_orientation(orientation);
-            assert_eq!((page.width(), page.height()), want_dims);
-            assert_eq!(page.page_dims(), want_dims);
-            assert!(matches!(
-                page.pixels(),
-                Pixels::Gray {
-                    planes: SamplePlanes::U8 { planes: [luma], .. },
-                    ..
-                } if &**luma == want_samples
-            ));
-        }
-        check(b"AB", (2, 1), Orientation::NoTransforms, (2, 1), b"AB");
-        check(b"AB", (2, 1), Orientation::Rotate90, (1, 2), b"AB");
-        check(b"AB", (2, 1), Orientation::Rotate180, (2, 1), b"BA");
-        check(b"AB", (2, 1), Orientation::Rotate270, (1, 2), b"BA");
-        check(
-            b"ABCD",
-            (2, 2),
+        use image::DynamicImage;
+        use image::GrayImage;
+
+        const ALL_ORIENTATIONS: [Orientation; 8] = [
+            Orientation::NoTransforms,
+            Orientation::Rotate90,
+            Orientation::Rotate180,
+            Orientation::Rotate270,
             Orientation::FlipHorizontal,
-            (2, 2),
-            b"BADC",
-        );
-        check(b"ABCD", (2, 2), Orientation::FlipVertical, (2, 2), b"CDAB");
-        check(
-            b"ABCD",
-            (2, 2),
+            Orientation::FlipVertical,
             Orientation::Rotate90FlipH,
-            (2, 2),
-            b"ACBD",
-        );
-        check(
-            b"ABCD",
-            (2, 2),
             Orientation::Rotate270FlipH,
-            (2, 2),
-            b"DBCA",
-        );
+        ];
+
+        for (dims, samples) in [
+            ((3_u32, 2_u32), b"ABCDEF".as_slice()),
+            ((1_u32, 1_u32), b"Z".as_slice()),
+        ] {
+            for orientation in ALL_ORIENTATIONS {
+                let page = Image::gray_u8(
+                    dims.0,
+                    dims.1,
+                    Format::Avif,
+                    Transfer::Srgb,
+                    samples.to_vec().into_boxed_slice(),
+                )
+                .expect("gray page constructs")
+                .apply_orientation(orientation);
+                let mut reference = DynamicImage::ImageLuma8(
+                    GrayImage::from_raw(dims.0, dims.1, samples.to_vec())
+                        .expect("reference gray dims"),
+                );
+                reference.apply_orientation(orientation);
+                let expected_dims = if orientation_swaps_dims(orientation)
+                {
+                    (dims.1, dims.0)
+                } else {
+                    dims
+                };
+                assert_eq!(
+                    (page.width(), page.height()),
+                    expected_dims,
+                    "{dims:?} {orientation:?}"
+                );
+                assert_eq!(
+                    page.page_dims(),
+                    expected_dims,
+                    "{dims:?} {orientation:?}"
+                );
+                assert_eq!(
+                    (reference.width(), reference.height()),
+                    expected_dims,
+                    "{dims:?} {orientation:?}"
+                );
+                let expected_bytes = reference.into_luma8().into_raw();
+                assert!(matches!(
+                    page.pixels(),
+                    Pixels::Gray {
+                        planes: SamplePlanes::U8 { planes: [luma], .. },
+                        ..
+                    } if **luma == *expected_bytes
+                ));
+            }
+        }
     }
 }

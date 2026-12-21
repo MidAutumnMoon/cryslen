@@ -20,6 +20,7 @@ use crate::app::layout::FitMode;
 use crate::app::layout::ReadingMode;
 use crate::app::layout::Spread;
 use crate::app::layout::Viewport;
+use crate::book::order;
 use crate::image::pixels::Format;
 
 const BAR_HEIGHT: f32 = 32.0;
@@ -385,7 +386,7 @@ fn status_content_job(
             TextFormat::simple(sans.clone(), TEXT_DIM),
         );
     }
-    let (stem, extension) = split_file_extension(file_name);
+    let (stem, extension) = order::split_file_extension(file_name);
     append_name_part(stem, primary_format(sans.clone()));
     if !extension.is_empty() {
         append_name_part(
@@ -695,10 +696,12 @@ fn progress_fraction(page: usize, page_count: NonZeroUsize) -> f32 {
     // Fixed-point denominator; `u16` converts to `f32` without loss.
     const PROGRESS_SCALE: u16 = u16::MAX;
 
-    let total_pages = page_count.get();
-    let scaled = page
-        .min(total_pages)
-        .saturating_mul(usize::from(PROGRESS_SCALE))
+    let total_pages =
+        u128::try_from(page_count.get()).unwrap_or(u128::MAX);
+    let clamped =
+        u128::try_from(page).unwrap_or(u128::MAX).min(total_pages);
+    let scaled = clamped
+        .saturating_mul(u128::from(PROGRESS_SCALE))
         .checked_div(total_pages)
         .unwrap_or(0);
     f32::from(u16::try_from(scaled).unwrap_or(PROGRESS_SCALE))
@@ -728,18 +731,6 @@ fn split_entry_dir(entry: &str) -> (Option<&str>, &str) {
     ((!inner_dir.is_empty()).then_some(inner_dir), file_name)
 }
 
-fn split_file_extension(file_name: &str) -> (&str, &str) {
-    let Some((stem, extension)) = file_name.rsplit_once('.') else {
-        return (file_name, "");
-    };
-    if stem.is_empty() || extension.is_empty() {
-        return (file_name, "");
-    }
-    file_name
-        .split_at_checked(stem.len())
-        .unwrap_or((file_name, ""))
-}
-
 #[cfg(test)]
 #[expect(
     clippy::expect_used,
@@ -749,6 +740,7 @@ mod tests {
     use egui::Shape;
 
     use super::*;
+    use crate::testkit;
 
     #[test]
     fn page_viewport_respects_bar_visibility() {
@@ -759,27 +751,37 @@ mod tests {
     }
 
     #[test]
-    fn split_entry_and_extension_handle_paths_and_dots() {
+    fn split_entry_dir_handles_paths_and_separators() {
         assert_eq!(split_entry_dir("p1.png"), (None, "p1.png"));
         assert_eq!(split_entry_dir("b/010.png"), (Some("b"), "010.png"));
         assert_eq!(
             split_entry_dir("b/deep/005.png"),
             (Some("deep"), "005.png")
         );
+        assert_eq!(split_entry_dir("b\\010.png"), (Some("b"), "010.png"));
         assert_eq!(split_entry_dir("/"), (None, "/"));
-        assert_eq!(split_file_extension("p_019.jpg"), ("p_019", ".jpg"));
-        assert_eq!(
-            split_file_extension("archive.tar.gz"),
-            ("archive.tar", ".gz")
-        );
-        assert_eq!(split_file_extension(".hidden"), (".hidden", ""));
-        assert_eq!(split_file_extension("README"), ("README", ""));
-        assert_eq!(split_file_extension("file."), ("file.", ""));
-        assert_eq!(split_file_extension("第1話.avif"), ("第1話", ".avif"));
     }
 
-    fn pages(count: usize) -> NonZeroUsize {
-        NonZeroUsize::new(count).expect("non-zero test page count")
+    #[test]
+    fn progress_fraction_boundaries() {
+        let count = testkit::nz(10);
+        assert!((progress_fraction(0, count) - 0.0).abs() < f32::EPSILON);
+        assert!((progress_fraction(10, count) - 1.0).abs() < f32::EPSILON);
+        assert!((progress_fraction(99, count) - 1.0).abs() < f32::EPSILON);
+        assert!(
+            (progress_fraction(1, testkit::nz(1)) - 1.0).abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (progress_fraction(usize::MAX, NonZeroUsize::MAX) - 1.0).abs()
+                < f32::EPSILON
+        );
+        let mut previous = 0.0_f32;
+        for page in 0..=12 {
+            let current = progress_fraction(page, count);
+            assert!(current >= previous, "page {page}");
+            previous = current;
+        }
     }
 
     fn sample_status(
@@ -787,7 +789,7 @@ mod tests {
     ) -> StatusLine<'static> {
         StatusLine {
             reading: Some(ReadingStatus {
-                page_count: pages(214),
+                page_count: testkit::nz(214),
                 spread: Spread {
                     first: 11,
                     second: Some(12),
@@ -915,6 +917,16 @@ mod tests {
             .expect(prefix)
     }
 
+    fn text_list(scene: &PaintedScene) -> Vec<&str> {
+        scene.texts.iter().map(|item| item.text.as_str()).collect()
+    }
+
+    fn shape_counts(scene: &PaintedScene) -> (usize, usize, usize) {
+        (scene.texts.len(), scene.rects.len(), scene.lines.len())
+    }
+
+    const SAMPLE_BAR_TEXT: &str =
+        "13 | 12/214vol.cbz / b / 010.png6000×4000jxl";
     const LAYOUT_TOLERANCE: f32 = 0.51;
     const SCREEN_HEIGHT: f32 = 600.0;
     const WIDE_SCREEN_WIDTH: f32 = 1280.0;
@@ -929,17 +941,18 @@ mod tests {
             &base_status,
             true,
         );
+        assert_eq!(
+            text_list(&wide_scene),
+            ["Manga", "Fit87%", SAMPLE_BAR_TEXT]
+        );
+        assert_eq!(shape_counts(&wide_scene), (3, 3, 6));
         let left = find_text(&wide_scene.texts, "13 | 12/214");
         assert!(!left.elided);
-        assert!(left.text.contains("vol.cbz / b / 010.png"));
-        assert!(left.text.contains("6000×4000"));
-        assert!(left.text.contains("jxl"));
         assert!(
             (left.bounds.left() - BAR_SIDE_INSET).abs() < LAYOUT_TOLERANCE
         );
 
         let fit_zoom = find_text(&wide_scene.texts, "Fit");
-        assert!(fit_zoom.text.contains("87%"));
         let mode_label = find_text(&wide_scene.texts, "Manga");
         assert!(
             (mode_label.bounds.right()
@@ -1001,14 +1014,15 @@ mod tests {
             &comic_status,
             true,
         );
-        assert!(
-            comic_scene
-                .texts
-                .iter()
-                .any(|item| item.text.starts_with("12 | 13/214"))
+        assert_eq!(
+            text_list(&comic_scene),
+            [
+                "Comic",
+                "87%",
+                "12 | 13/214vol.cbz / b / 010.png6000×4000jxl",
+            ]
         );
-        let pinned_zoom = find_text(&comic_scene.texts, "87%");
-        assert!(!pinned_zoom.text.contains("Fit"));
+        assert_eq!(shape_counts(&comic_scene), (3, 3, 6));
         let comic_fill = comic_scene
             .rects
             .iter()
@@ -1023,7 +1037,7 @@ mod tests {
         let mut single_page_status = sample_status(None);
         if let Some(reading) = &mut single_page_status.reading {
             reading.mode = ReadingMode::Normal;
-            reading.page_count = pages(1);
+            reading.page_count = testkit::nz(1);
             reading.spread = Spread::single(0);
         }
         let single_page_scene = render_scene(
@@ -1032,14 +1046,13 @@ mod tests {
             &single_page_status,
             true,
         );
-        assert!(
-            single_page_scene
-                .texts
-                .iter()
-                .any(|item| item.text.starts_with("1/1"))
+        assert_eq!(
+            text_list(&single_page_scene),
+            ["Normal", "Fit87%", "1/1vol.cbz / b / 010.png6000×4000jxl"]
         );
-        assert!(
-            single_page_scene.rects.is_empty(),
+        assert_eq!(
+            shape_counts(&single_page_scene),
+            (3, 0, 0),
             "single-page books hide the progress rail"
         );
 
@@ -1049,6 +1062,7 @@ mod tests {
             &base_status,
             true,
         );
+        assert_eq!(shape_counts(&narrow_scene), (3, 3, 6));
         let narrow_left = find_text(&narrow_scene.texts, "13 | 12");
         let narrow_fit = find_text(&narrow_scene.texts, "Fit");
         assert!(narrow_left.elided);
@@ -1068,6 +1082,7 @@ mod tests {
             &spaceless_status,
             true,
         );
+        assert_eq!(shape_counts(&spaceless_scene), (1, 0, 0));
         let spaceless_left =
             find_text(&spaceless_scene.texts, "0123456789");
         assert!(spaceless_left.elided);
@@ -1127,11 +1142,21 @@ mod tests {
         assert_eq!(card_rect(&empty_scene), card_rect(&valid_scene));
         assert_eq!(card_rect(&valid_scene), card_rect(&invalid_scene));
 
-        assert!(empty_scene.texts.iter().any(|item| item.text == "1–214"));
-        assert!(valid_scene.texts.iter().any(|item| item.text == "/214"));
-        assert!(
-            invalid_scene.texts.iter().any(|item| item.text == "/214")
+        assert_eq!(
+            text_list(&empty_scene),
+            ["Manga", "Fit87%", SAMPLE_BAR_TEXT, ":", "1–214"]
         );
+        assert_eq!(
+            text_list(&valid_scene),
+            ["Manga", "Fit87%", SAMPLE_BAR_TEXT, ":42", "/214"]
+        );
+        assert_eq!(
+            text_list(&invalid_scene),
+            ["Manga", "Fit87%", SAMPLE_BAR_TEXT, ":999", "/214"]
+        );
+        assert_eq!(shape_counts(&empty_scene), (5, 8, 6));
+        assert_eq!(shape_counts(&valid_scene), (5, 8, 6));
+        assert_eq!(shape_counts(&invalid_scene), (5, 7, 6));
 
         assert!(
             empty_scene

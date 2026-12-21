@@ -277,22 +277,49 @@ mod tests {
     fn color_conversion_anchors_black_and_white_at_every_depth() {
         for depth in [Depth::D8, Depth::D10, Depth::D12, Depth::D16] {
             for full_range in [true, false] {
-                for conversion in [
-                    yuv_color_conversion(depth, full_range, Matrix::Bt601),
-                    {
-                        let (gain, offset) =
-                            gray_gain_offset(depth, full_range);
-                        YuvMatrix::gray(gain, offset)
-                    },
-                ] {
-                    let (black, white, neutral, storage_max) =
-                        code_quantization_codes(depth, full_range);
-                    for (code, expected) in [(black, 0.0), (white, 1.0)] {
-                        // Chroma at its neutral code contributes nothing.
+                let (gain, offset) = gray_gain_offset(depth, full_range);
+                let (black, white, neutral, storage_max) =
+                    code_quantization_codes(depth, full_range);
+                for (code, expected) in [(black, 0.0), (white, 1.0)] {
+                    for (conversion, chroma) in [
+                        (
+                            yuv_color_conversion(
+                                depth,
+                                full_range,
+                                Matrix::Bt601,
+                            ),
+                            neutral,
+                        ),
+                        (
+                            yuv_color_conversion(
+                                depth,
+                                full_range,
+                                Matrix::Bt709,
+                            ),
+                            neutral,
+                        ),
+                        (
+                            yuv_color_conversion(
+                                depth,
+                                full_range,
+                                Matrix::Bt2020,
+                            ),
+                            neutral,
+                        ),
+                        (
+                            yuv_color_conversion(
+                                depth,
+                                full_range,
+                                Matrix::Identity,
+                            ),
+                            code,
+                        ),
+                        (YuvMatrix::gray(gain, offset), neutral),
+                    ] {
                         let rgb = conversion.apply([
                             code / storage_max,
-                            neutral / storage_max,
-                            neutral / storage_max,
+                            chroma / storage_max,
+                            chroma / storage_max,
                         ]);
                         for (row, channel) in rgb.into_iter().enumerate() {
                             assert!(

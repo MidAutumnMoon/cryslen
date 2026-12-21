@@ -24,10 +24,7 @@ enum AvifDepth {
     U16(WideDepth),
 }
 
-pub fn decode(
-    bytes: &[u8],
-    max_threads: usize,
-) -> eros::Result<Image> {
+pub fn decode(bytes: &[u8], max_threads: usize) -> eros::Result<Image> {
     use libavif_sys::AVIF_MATRIX_COEFFICIENTS_BT470BG;
     use libavif_sys::AVIF_MATRIX_COEFFICIENTS_BT601;
     use libavif_sys::AVIF_MATRIX_COEFFICIENTS_BT709;
@@ -476,6 +473,8 @@ mod tests {
 
     #[test]
     fn copy_plane_handles_contiguous_and_padded_strides() {
+        use std::ptr;
+
         let raw_u8 = [10_u8, 20, 30, 40];
         // SAFETY: `raw_u8` holds two contiguous 2-byte rows.
         let contiguous_u8 =
@@ -502,6 +501,30 @@ mod tests {
         assert!(matches!(
             strided_u16,
             Ok(words) if *words == [100, 200, 300, 400]
+        ));
+
+        // SAFETY: `copy_plane` rejects null before dereferencing.
+        let null_error = unsafe { copy_plane::<u8>(ptr::null(), 2, 2, 2) }
+            .expect_err("null plane rejected");
+        assert!(null_error.to_string().contains("missing plane"));
+        // SAFETY: `copy_plane` checks `row_stride < row_bytes` before dereferencing.
+        let short_stride_error =
+            unsafe { copy_plane::<u8>(raw_u8.as_ptr(), 1, 2, 2) }
+                .expect_err("short stride rejected");
+        assert!(short_stride_error.to_string().contains("bad stride"));
+        // SAFETY: zero width returns without reading `plane_pointer`.
+        let zero_width_result =
+            unsafe { copy_plane::<u8>(raw_u8.as_ptr(), 0, 0, 2) };
+        assert!(matches!(
+            zero_width_result,
+            Ok(bytes) if bytes.is_empty()
+        ));
+        // SAFETY: zero height returns without reading `plane_pointer`.
+        let zero_height_result =
+            unsafe { copy_plane::<u8>(raw_u8.as_ptr(), 2, 2, 0) };
+        assert!(matches!(
+            zero_height_result,
+            Ok(bytes) if bytes.is_empty()
         ));
     }
 

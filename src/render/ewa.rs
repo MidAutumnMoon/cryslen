@@ -1174,6 +1174,8 @@ fn upload_ewa_lut(gl: &Context) -> Texture {
     reason = "a panic in test code is inconsequential"
 )]
 mod tests {
+    use proptest::prelude::Strategy;
+
     use super::*;
 
     #[test]
@@ -1288,5 +1290,91 @@ mod tests {
                     < tiny_scale.source_y_range.end
                 && tiny_scale.source_y_range.end <= 5760
         );
+    }
+
+    #[test]
+    fn visible_slice_rejects_invalid_inputs() {
+        let valid_clip = (1280, 720);
+        let valid_tex = (1920, 1080);
+        let assert_none = |origin: (f64, f64),
+                           size: (f64, f64),
+                           clip: (i32, i32),
+                           tex: (u32, u32)| {
+            assert!(
+                compute_visible_slice(
+                    SeatGeometry { origin, size },
+                    clip,
+                    tex,
+                )
+                .is_none(),
+                "origin {origin:?} size {size:?} clip {clip:?} tex {tex:?}"
+            );
+        };
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_none((bad, 0.0), (100.0, 100.0), valid_clip, valid_tex);
+            assert_none((0.0, bad), (100.0, 100.0), valid_clip, valid_tex);
+            assert_none((0.0, 0.0), (bad, 100.0), valid_clip, valid_tex);
+            assert_none((0.0, 0.0), (100.0, bad), valid_clip, valid_tex);
+        }
+        for non_positive in [-1.0, 0.0] {
+            assert_none(
+                (0.0, 0.0),
+                (non_positive, 100.0),
+                valid_clip,
+                valid_tex,
+            );
+            assert_none(
+                (0.0, 0.0),
+                (100.0, non_positive),
+                valid_clip,
+                valid_tex,
+            );
+        }
+        for clip in [(0, 720), (1280, 0), (-1, 720)] {
+            assert_none((0.0, 0.0), (100.0, 100.0), clip, valid_tex);
+        }
+        for tex in [(0, 1080), (1920, 0)] {
+            assert_none((0.0, 0.0), (100.0, 100.0), valid_clip, tex);
+        }
+    }
+
+    fn texture_dim_strategy() -> impl Strategy<Value = u32> {
+        proptest::prop_oneof![1_u32..=65_536, 1_u32..=u32::MAX]
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn visible_slice_stays_in_clip_and_texture_bounds(
+            origin_x in -1e12_f64..=1e12,
+            origin_y in -1e12_f64..=1e12,
+            size_x in 1e-9_f64..=1e12,
+            size_y in 1e-9_f64..=1e12,
+            clip_x in 1_i32..=16_384,
+            clip_y in 1_i32..=16_384,
+            tex_w in texture_dim_strategy(),
+            tex_h in texture_dim_strategy(),
+        ) {
+            use proptest::prop_assert;
+
+            let seat = SeatGeometry {
+                origin: (origin_x, origin_y),
+                size: (size_x, size_y),
+            };
+            if let Some(slice) =
+                compute_visible_slice(seat, (clip_x, clip_y), (tex_w, tex_h))
+            {
+                prop_assert!(slice.origin_x_px >= 0);
+                prop_assert!(slice.width_px > 0);
+                prop_assert!(
+                    slice.origin_x_px.saturating_add(slice.width_px) <= clip_x
+                );
+                let gl_height = program::gl_size(tex_h);
+                prop_assert!(slice.source_y_range.start >= 0);
+                prop_assert!(
+                    slice.source_y_range.start < slice.source_y_range.end
+                );
+                prop_assert!(slice.source_y_range.end <= gl_height);
+            }
+        }
     }
 }

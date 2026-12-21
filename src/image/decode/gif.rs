@@ -163,32 +163,48 @@ fn gif_stream_info(bytes: &[u8]) -> eros::Result<(Loops, bool)> {
 #[cfg(test)]
 #[expect(
     clippy::expect_used,
-    clippy::panic,
     reason = "a panic in test code is inconsequential"
 )]
 mod tests {
-    use super::*;
-    use crate::testkit;
+    use image::ImageFormat;
     use image::codecs::gif::Repeat;
 
-    fn first_pixel(image: &Image) -> [u8; 4] {
-        use crate::image::pixels::Pixels;
+    use super::*;
+    use crate::testkit;
 
-        let Pixels::Rgba8(bytes) = image.pixels() else {
-            panic!("a gif frame decodes to rgba");
-        };
-        let mut pixel = [0; 4];
-        pixel.copy_from_slice(bytes.get(..4).expect("one pixel"));
-        pixel
+    fn still_gif() -> Vec<u8> {
+        testkit::tiny_rgb(2, 2, [10, 20, 30], ImageFormat::Gif)
+    }
+
+    fn drain_pass(
+        animation: &mut Animation,
+        colors: &[[u8; 4]],
+        expected_dims: (u32, u32),
+        expected_delay: Duration,
+    ) {
+        for &color in colors {
+            let frame = animation
+                .next_frame()
+                .expect("frame present")
+                .expect("frame decodes");
+            assert_eq!(
+                (frame.image.width(), frame.image.height()),
+                expected_dims,
+                "frames use the logical screen"
+            );
+            assert_eq!(testkit::first_rgba_pixel(&frame.image), color);
+            assert!(frame.image.animated());
+            assert_eq!(frame.delay, expected_delay);
+        }
+        assert!(animation.next_frame().is_none(), "pass ended");
     }
 
     #[test]
     fn still_vs_animated_gif_detection() {
         use crate::image::decode::codec;
 
-        let still = testkit::tiny_gif(2, 2, [10, 20, 30]);
-        let decoded_still =
-            codec::decode(&still, "still.gif").expect("still gif decodes");
+        let decoded_still = codec::decode(&still_gif(), "still.gif")
+            .expect("still gif decodes");
         assert!(!decoded_still.animated());
 
         let animated = testkit::tiny_animated_gif(
@@ -217,28 +233,18 @@ mod tests {
         let mut animation = open_animation(Arc::from(bytes))
             .expect("animated gif decodes");
         assert_eq!(animation.loops(), Loops::Infinite);
-        for color in colors {
-            let frame = animation
-                .next_frame()
-                .expect("frame present")
-                .expect("frame decodes");
-            assert_eq!(
-                (frame.image.width(), frame.image.height()),
-                (4, 3),
-                "frames use the logical screen"
-            );
-            assert_eq!(first_pixel(&frame.image), color);
-            assert!(frame.image.animated());
-            assert_eq!(frame.delay, Duration::from_millis(50));
-        }
-        assert!(animation.next_frame().is_none(), "pass ended");
+        drain_pass(
+            &mut animation,
+            &colors,
+            (4, 3),
+            Duration::from_millis(50),
+        );
     }
 
     #[test]
     fn gif_loop_metadata_keeps_absent_distinct_from_infinite() {
-        let still = testkit::tiny_gif(2, 2, [10, 20, 30]);
-        let mut once =
-            open_animation(Arc::from(still)).expect("still gif decodes");
+        let mut once = open_animation(Arc::from(still_gif()))
+            .expect("still gif decodes");
         assert_eq!(once.loops(), Loops::Finite(1));
         let single_frame = once
             .next_frame()
@@ -272,20 +278,18 @@ mod tests {
         );
         let mut animation =
             open_animation(Arc::from(bytes)).expect("gif decodes");
-        for color in colors {
-            let frame = animation
-                .next_frame()
-                .expect("frame present")
-                .expect("valid");
-            assert_eq!(first_pixel(&frame.image), color);
-        }
-        assert!(animation.next_frame().is_none(), "pass ended");
+        drain_pass(
+            &mut animation,
+            &colors,
+            (2, 2),
+            Duration::from_millis(20),
+        );
         animation.rewind().expect("rewind");
         let rewound = animation
             .next_frame()
             .expect("frame 0 again")
             .expect("valid");
-        assert_eq!(first_pixel(&rewound.image), colors[0]);
+        assert_eq!(testkit::first_rgba_pixel(&rewound.image), colors[0]);
         assert!(rewound.image.animated());
     }
 

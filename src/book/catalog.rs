@@ -292,17 +292,10 @@ mod tests {
 
     #[test]
     fn sibling_books_step_between_their_own_kind() {
-        use crate::testkit;
-
         let parent = TempDir::new().expect("create temp dir");
         let volume = |name: &str| {
             let dir = parent.path().join(name);
             fs::create_dir_all(&dir).expect("volume dir creates");
-            fs::write(
-                dir.join("p.png"),
-                testkit::tiny_png(1, 1, [0, 0, 0, 255]),
-            )
-            .expect("volume page writes");
             dir
         };
         let first = volume("v1");
@@ -328,20 +321,8 @@ mod tests {
 
         let shelf = TempDir::new().expect("create temp dir");
         let write_cbz = |name: &str| {
-            use std::fs::File;
-            use std::io::Write as _;
-
-            use zip::ZipWriter;
-            use zip::write::SimpleFileOptions;
-
             let path = shelf.path().join(name);
-            let file = File::create(&path).expect("zip creates");
-            let mut zip = ZipWriter::new(file);
-            zip.start_file("p.png", SimpleFileOptions::default())
-                .expect("entry starts");
-            zip.write_all(&testkit::tiny_png(1, 1, [0, 0, 0, 255]))
-                .expect("entry writes");
-            zip.finish().expect("zip finishes");
+            fs::write(&path, b"").expect("cbz creates");
             path
         };
         let before = write_cbz("book.cbz");

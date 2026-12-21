@@ -70,6 +70,66 @@ struct BookStep {
     next_deadline: Option<Instant>,
 }
 
+fn reading_status_line<'text, Item>(
+    reading: &'text Reading,
+    jump_digits: Option<&'text str>,
+    zoom_scale: f64,
+    wait_shown: bool,
+    open_fault: Option<&'text str>,
+    cache: &SlotTable<Item>,
+) -> StatusLine<'text>
+where
+    Item: Slot,
+{
+    use crate::image::decode::codec;
+
+    let on_screen = reading.on_screen();
+    let page_fault = reading.on_screen_fault();
+    let status_page = if page_fault.is_some() {
+        None
+    } else {
+        on_screen.pages().find_map(|page| {
+            cache
+                .has_any(page)
+                .then(|| cache.page_info(page).map(|info| (page, info)))
+                .flatten()
+        })
+    };
+    let named_page = page_fault.map_or_else(
+        || status_page.map_or(on_screen.first, |(page, _)| page),
+        |(page, _)| page,
+    );
+    let entry = reading.page_entry(named_page);
+    let (page_dims, actual_format) = match status_page {
+        Some((_, info)) => {
+            let claimed_format = codec::format_from_name(entry);
+            let actual_format = (claimed_format != Some(info.format))
+                .then_some(info.format);
+            (Some(info.dims), actual_format)
+        }
+        None => (None, None),
+    };
+    let fault = open_fault.or_else(|| page_fault.map(|(_, text)| text));
+    StatusLine {
+        reading: Some(ReadingStatus {
+            page_count: reading.page_count(),
+            spread: on_screen,
+            mode: reading.mode(),
+            page_dims,
+            actual_format,
+            active_fit: reading.active_fit(),
+            zoom_scale,
+            jump_digits,
+        }),
+        book: reading.book_name(),
+        entry,
+        show_loading: fault.is_none()
+            && reading.is_waiting()
+            && wait_shown,
+        fault,
+    }
+}
+
 struct LoadedBook {
     source: Arc<Source>,
     thumb_handle: Option<Arc<ThumbHandle>>,
@@ -358,72 +418,15 @@ impl LoadedBook {
     {
         let (zoom_scale, quads) =
             self.reading.resolve_frame(viewport, cache);
-        let status =
-            self.status_line(zoom_scale, wait_shown, open_fault, cache);
-        (quads, status)
-    }
-
-    fn status_line<'text, Item>(
-        &'text self,
-        zoom_scale: f64,
-        wait_shown: bool,
-        open_fault: Option<&'text str>,
-        cache: &SlotTable<Item>,
-    ) -> StatusLine<'text>
-    where
-        Item: Slot,
-    {
-        use crate::image::decode::codec;
-
-        let reading = &self.reading;
-        let on_screen = reading.on_screen();
-        let page_fault = reading.on_screen_fault();
-        let status_page = if page_fault.is_some() {
-            None
-        } else {
-            on_screen.pages().find_map(|page| {
-                cache
-                    .has_any(page)
-                    .then(|| {
-                        cache.page_info(page).map(|info| (page, info))
-                    })
-                    .flatten()
-            })
-        };
-        let named_page = page_fault.map_or_else(
-            || status_page.map_or(on_screen.first, |(page, _)| page),
-            |(page, _)| page,
+        let status = reading_status_line(
+            &self.reading,
+            self.jump_digits.as_deref(),
+            zoom_scale,
+            wait_shown,
+            open_fault,
+            cache,
         );
-        let entry = reading.page_entry(named_page);
-        let (page_dims, actual_format) = match status_page {
-            Some((_, info)) => {
-                let claimed_format = codec::format_from_name(entry);
-                let actual_format = (claimed_format != Some(info.format))
-                    .then_some(info.format);
-                (Some(info.dims), actual_format)
-            }
-            None => (None, None),
-        };
-        let fault =
-            open_fault.or_else(|| page_fault.map(|(_, text)| text));
-        StatusLine {
-            reading: Some(ReadingStatus {
-                page_count: reading.page_count(),
-                spread: on_screen,
-                mode: reading.mode(),
-                page_dims,
-                actual_format,
-                active_fit: reading.active_fit(),
-                zoom_scale,
-                jump_digits: self.jump_digits.as_deref(),
-            }),
-            book: reading.book_name(),
-            entry,
-            show_loading: fault.is_none()
-                && reading.is_waiting()
-                && wait_shown,
-            fault,
-        }
+        (quads, status)
     }
 
     fn stop(mut self) {
@@ -1349,30 +1352,13 @@ mod tests {
 
     #[test]
     fn status_line_covers_unloaded_waiting_format_and_faults() {
-        use std::fs;
-        use std::num::NonZeroUsize;
-
         use crate::app::layout::Spread;
         use crate::book::catalog::Direction;
+        use crate::book::catalog::PageNames;
         use crate::image::pixels::Format;
-        use crate::image::pixels::ImageLimits;
         use crate::image::pixels::PageInfo;
         use crate::render::cache::Role;
-        use crate::render::cache::Slot;
         use crate::testkit;
-
-        #[derive(Clone, Copy)]
-        struct TestSlot(PageInfo);
-
-        impl Slot for TestSlot {
-            fn dims(&self) -> (u32, u32) {
-                self.0.dims
-            }
-
-            fn page_info(&self) -> PageInfo {
-                self.0
-            }
-        }
 
         let opening = OpeningLabel::from_path(Path::new("/shelf/vol.cbz"));
 
@@ -1387,73 +1373,47 @@ mod tests {
         assert!(!failed_open.show_loading);
         assert_eq!(failed_open.fault, Some("cannot open"));
 
-        let temp = tempfile::TempDir::new().expect("temp dir");
-        let archive_path = temp.path().join("vol_03.cbz");
-        let png = testkit::tiny_png(1, 1, [0, 0, 0, 255]);
-        {
-            use std::io::Write as _;
-
-            use zip::ZipWriter;
-            use zip::write::SimpleFileOptions;
-
-            let file =
-                fs::File::create(&archive_path).expect("zip creates");
-            let mut zip = ZipWriter::new(file);
-            for index in 0..6 {
-                zip.start_file(
-                    format!("ch1/{index:03}.png"),
-                    SimpleFileOptions::default(),
-                )
-                .expect("entry starts");
-                zip.write_all(&png).expect("entry writes");
-            }
-            zip.finish().expect("zip finishes");
-        }
-        let listed = Source::open_listed(&archive_path, 0)
-            .expect("open test archive");
-        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
-        let limits = ImageLimits::new((1920, 1080), 4096);
-        let mut book = LoadedBook::open(
-            archive_path,
+        let names = PageNames::new(
+            (0..6).map(|index| format!("ch1/{index:03}.png")).collect(),
+        )
+        .expect("non-empty test book");
+        let (mut reading, _) = Reading::open(
+            PathBuf::from("/shelf/vol_03.cbz"),
+            true,
+            names,
             None,
-            listed,
-            None,
-            limits,
-            None,
-            &wake,
+            ReadingMode::Manga,
+            FitMode::Page,
+            false,
         );
-
         let mut cache = SlotTable::default();
         cache.insert(
             0,
             Role::Fit,
-            TestSlot(PageInfo {
+            PageInfo {
                 dims: (800, 600),
                 format: Format::Jxl,
                 animated: false,
-            }),
+            },
         );
-        {
-            let now = Instant::now();
-            let _step = book.reading.reconcile_view(
-                &mut cache,
-                Viewport::above_bottom_bar((1000, 800), 800.0),
-                limits,
-                false,
-                false,
-                now,
-            );
-            assert!(book.reading.turn(Direction::Forward, false, now));
-        }
+        let limits = ImageLimits::new((1920, 1080), 4096);
+        let now = Instant::now();
+        let _step = reading.reconcile_view(
+            &mut cache,
+            Viewport::above_bottom_bar((1000, 800), 800.0),
+            limits,
+            false,
+            false,
+            now,
+        );
+        assert!(reading.turn(Direction::Forward, false, now));
 
-        let slow_turn = book.status_line(0.75, true, None, &cache);
+        let slow_turn =
+            reading_status_line(&reading, None, 0.75, true, None, &cache);
         let slow_reading =
             slow_turn.reading.expect("loaded reading status");
         assert_eq!(slow_reading.mode, ReadingMode::Manga);
-        assert_eq!(
-            slow_reading.page_count,
-            NonZeroUsize::new(6).expect("non-zero")
-        );
+        assert_eq!(slow_reading.page_count, testkit::nz(6));
         assert_eq!(slow_reading.spread, Spread::single(0));
         assert_eq!(slow_reading.page_dims, Some((800, 600)));
         assert_eq!(slow_reading.actual_format, Some(Format::Jxl));
@@ -1461,17 +1421,21 @@ mod tests {
         assert_eq!(slow_turn.book, Some("vol_03.cbz"));
         assert_eq!(slow_turn.entry, "ch1/000.png");
 
-        book.jump_digits = Some(String::from("3"));
-        book.reading.jump_to_first(Instant::now());
-        book.reading.record_fault(0, String::from("bad page"));
-        let faulted = book.status_line(0.75, true, None, &cache);
+        reading.jump_to_first(now);
+        reading.record_fault(0, String::from("bad page"));
+        let faulted = reading_status_line(
+            &reading,
+            Some("3"),
+            0.75,
+            true,
+            None,
+            &cache,
+        );
         assert!(!faulted.show_loading);
         assert_eq!(faulted.fault, Some("bad page"));
         let fault_reading =
             faulted.reading.expect("loaded reading status");
         assert_eq!(fault_reading.page_dims, None);
         assert_eq!(fault_reading.jump_digits, Some("3"));
-
-        book.stop_and_join();
     }
 }

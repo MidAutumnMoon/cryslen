@@ -654,100 +654,130 @@ fn make_dir(path: &Path) -> Option<()> {
     reason = "a panic in test code is inconsequential"
 )]
 mod tests {
+    use tempfile::TempDir;
+
     use super::*;
-    use crate::image::pixels::Image;
+    use crate::image::pixels::EncodedThumb;
+    use crate::image::resample;
+    use crate::testkit;
 
-    fn rgba_page(width: u32, height: u32) -> Image {
-        use crate::image::pixels::RGBA_BYTES_PER_PIXEL;
-        use crate::image::pixels::Transfer;
-
-        let bytes = (0..(width as usize)
-            * (height as usize)
-            * RGBA_BYTES_PER_PIXEL)
-            .map(|index| u8::try_from(index % 251).expect("channel"))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        Image::rgba(width, height, Format::Png, Transfer::Srgb, bytes)
-            .expect("rgba page")
-            .with_page_dims((width, height))
-    }
-
-    #[test]
-    fn thumb_pack_roundtrips_recovers_corrupt_db_shares_multiwriter_and_prunes()
-     {
-        use crate::image::resample;
-        use tempfile::TempDir;
-
+    fn open_temp_store() -> (TempDir, PathBuf, ThumbStore) {
         let dir = TempDir::new().expect("temp dir");
         let root = dir.path().join("cache");
         let store = ThumbStore::open_at(&root).expect("store");
-        let thumb_a = resample::derive_thumb(&rgba_page(16, 12), 1)
-            .expect("thumb a");
-        let thumb_b = resample::derive_thumb(&rgba_page(24, 10), 1)
-            .expect("thumb b");
-        let expected_a = decode_thumb_image(
-            thumb_a.page_dims,
-            thumb_a.format,
-            &thumb_a.webp,
-        )
-        .expect("decoded a");
-        let expected_b = decode_thumb_image(
-            thumb_b.page_dims,
-            thumb_b.format,
-            &thumb_b.webp,
-        )
-        .expect("decoded b");
+        (dir, root, store)
+    }
 
-        let oldest_key = [0x33; 16];
-        let oldest_pack = store
-            .open_book_with_key(oldest_key, 4)
-            .expect("oldest pack");
-        oldest_pack.record(0, thumb_a);
-        oldest_pack.record(2, thumb_b.clone());
-        oldest_pack.record(0, thumb_b.clone());
-        assert!(oldest_pack.has(0));
-        assert_eq!(oldest_pack.load(0), Some(expected_a.clone()));
-        oldest_pack
-            .flush_pending(2, THUMB_PACK_CAP_BYTES)
-            .expect("flush oldest");
-        assert_eq!(oldest_pack.load(0), Some(expected_a));
-        assert!(oldest_pack.load(1).is_none());
+    fn sample_thumb(
+        width: u32,
+        height: u32,
+    ) -> (EncodedThumb, ThumbImage) {
+        let encoded =
+            resample::derive_thumb(&testkit::rgba_page(width, height), 1)
+                .expect("thumb");
+        let decoded = decode_thumb_image(
+            encoded.page_dims,
+            encoded.format,
+            &encoded.webp,
+        )
+        .expect("decoded thumb");
+        (encoded, decoded)
+    }
+
+    #[test]
+    fn thumb_pack_records_dedups_flushes_and_rejects_file_root() {
+        let (_dir, root, store) = open_temp_store();
+        let (thumb_a, expected_a) = sample_thumb(16, 12);
+        let (thumb_b, _) = sample_thumb(24, 10);
+
+        let pack =
+            store.open_book_with_key([0x33; 16], 4).expect("book pack");
+        pack.record(0, thumb_a);
+        pack.record(2, thumb_b.clone());
+        pack.record(0, thumb_b);
+        assert!(pack.has(0));
+        assert_eq!(pack.load(0), Some(expected_a.clone()));
+        pack.flush_pending(2, THUMB_PACK_CAP_BYTES)
+            .expect("flush pack");
+        assert_eq!(pack.load(0), Some(expected_a));
+        assert!(pack.load(1).is_none());
 
         let database_path = root.join(THUMB_DATABASE_FILENAME);
         assert!(ThumbStore::open_at(&database_path).is_none());
+    }
+
+    #[test]
+    fn thumb_pack_shares_writes_across_store_handles() {
+        let (_dir, root, store) = open_temp_store();
+        let (thumb_b, expected_b) = sample_thumb(24, 10);
+        let middle_key = [0x22; 16];
 
         let peer_store = ThumbStore::open_at(&root).expect("peer store");
-        let middle_key = [0x22; 16];
         let middle_pack = peer_store
             .open_book_with_key(middle_key, 4)
             .expect("middle pack");
-        middle_pack.record(1, thumb_b.clone());
+        middle_pack.record(1, thumb_b);
         middle_pack
             .flush_pending(1, THUMB_PACK_CAP_BYTES)
             .expect("flush middle");
         drop(middle_pack);
-        drop(oldest_pack);
 
-        let reopened = peer_store
+        let reopened = store
             .open_book_with_key(middle_key, 4)
             .expect("reopened pack");
         assert!(reopened.has(1));
         assert!(!reopened.has(0));
         assert_eq!(reopened.load(1), Some(expected_b));
-        drop(reopened);
+    }
 
+    fn flush_book(
+        store: &ThumbStore,
+        key: [u8; 16],
+        pages: &[usize],
+        thumb: &EncodedThumb,
+        now_secs: u64,
+        cap_bytes: u64,
+    ) {
+        let pack = store.open_book_with_key(key, 4).expect("book pack");
+        for &page in pages {
+            pack.record(page, thumb.clone());
+        }
+        pack.flush_pending(now_secs, cap_bytes).expect("flush pack");
+    }
+
+    #[test]
+    fn thumb_pack_prunes_oldest_book_under_byte_cap() {
+        let (_dir, root, store) = open_temp_store();
+        let (thumb_b, _) = sample_thumb(24, 10);
         let thumb_b_bytes = thumb_b.webp.len() as u64;
+        let oldest_key = [0x33; 16];
+        let middle_key = [0x22; 16];
         let newest_key = [0x11; 16];
-        let newest_pack = peer_store
-            .open_book_with_key(newest_key, 4)
-            .expect("newest pack");
-        newest_pack.record(0, thumb_b.clone());
-        newest_pack
-            .flush_pending(now_unix_secs(), 3 * thumb_b_bytes)
-            .expect("flush newest");
-        assert!(newest_pack.has(0));
-        drop(newest_pack);
-        drop(peer_store);
+
+        flush_book(
+            &store,
+            oldest_key,
+            &[0, 2],
+            &thumb_b,
+            1,
+            THUMB_PACK_CAP_BYTES,
+        );
+        flush_book(
+            &store,
+            middle_key,
+            &[1],
+            &thumb_b,
+            2,
+            THUMB_PACK_CAP_BYTES,
+        );
+        flush_book(
+            &store,
+            newest_key,
+            &[0],
+            &thumb_b,
+            now_unix_secs(),
+            3 * thumb_b_bytes,
+        );
         drop(store);
 
         let check_store = ThumbStore::open_at(&root).expect("check store");
@@ -763,37 +793,51 @@ mod tests {
                 .open_book_with_key(middle_key, 4)
                 .expect("check middle")
                 .has(1),
-            "touched middle book should survive"
+            "newer middle book should survive"
         );
-        drop(check_store);
+    }
 
+    #[test]
+    fn thumb_pack_recreates_corrupt_database() {
+        let (_dir, root, store) = open_temp_store();
+        let (thumb_b, _) = sample_thumb(24, 10);
+        let key = [0x33; 16];
+
+        let initial = store.open_book_with_key(key, 4).expect("pack");
+        initial.record(0, thumb_b.clone());
+        initial.flush();
+        drop(initial);
+        drop(store);
+
+        let database_path = root.join(THUMB_DATABASE_FILENAME);
         fs::write(&database_path, b"corrupt-db-header")
             .expect("corrupt db");
         let recovered_store =
             ThumbStore::open_at(&root).expect("recovered store");
         let recovered = recovered_store
-            .open_book_with_key(oldest_key, 4)
+            .open_book_with_key(key, 4)
             .expect("recovered pack");
         assert!(!recovered.has(0));
-        recovered.record(0, thumb_b.clone());
+        recovered.record(0, thumb_b);
         recovered.flush();
         assert!(recovered.load(0).is_some());
-        drop(recovered);
-        drop(recovered_store);
+    }
 
-        fs::remove_file(&database_path).expect("remove db");
+    #[test]
+    fn thumb_pack_migrates_legacy_tables() {
+        const LEGACY_BOOKS_TABLE: TableDefinition<'_, [u8; 16], &[u8]> =
+            TableDefinition::new("books");
+        const LEGACY_THUMBS_TABLE: TableDefinition<
+            '_,
+            ([u8; 16], u32),
+            &[u8],
+        > = TableDefinition::new("thumbs");
+
+        let dir = TempDir::new().expect("temp dir");
+        let root = dir.path().join("cache");
+        fs::create_dir_all(&root).expect("create cache dir");
+        let database_path = root.join(THUMB_DATABASE_FILENAME);
         {
-            const LEGACY_BOOKS_TABLE: TableDefinition<
-                '_,
-                [u8; 16],
-                &[u8],
-            > = TableDefinition::new("books");
-            const LEGACY_THUMBS_TABLE: TableDefinition<
-                '_,
-                ([u8; 16], u32),
-                &[u8],
-            > = TableDefinition::new("thumbs");
-
             let legacy =
                 Database::create(&database_path).expect("legacy db");
             let write_transaction =
@@ -808,10 +852,11 @@ mod tests {
             }
             write_transaction.commit().expect("legacy commit");
         }
+        let (thumb_b, _) = sample_thumb(24, 10);
         let migrated_store =
             ThumbStore::open_at(&root).expect("migrated store");
         let migrated = migrated_store
-            .open_book_with_key(oldest_key, 4)
+            .open_book_with_key([0x33; 16], 4)
             .expect("migrated pack");
         migrated.record(0, thumb_b);
         migrated.flush();

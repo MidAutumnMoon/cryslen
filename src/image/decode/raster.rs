@@ -78,6 +78,8 @@ mod tests {
 
     #[test]
     fn encoder_roundtrips() {
+        use image::ImageFormat;
+
         use crate::testkit;
 
         let png = testkit::tiny_png(4, 3, [10, 20, 30, 255]);
@@ -94,27 +96,22 @@ mod tests {
             }
         }
 
-        let jpeg = testkit::tiny_jpeg(5, 2, [200, 100, 50]);
-        let jpeg_page =
-            codec::decode(&jpeg, "p.jpg").expect("jpeg decodes");
-        assert_eq!(jpeg_page.format(), Format::Jpeg);
-        assert_eq!((jpeg_page.width(), jpeg_page.height()), (5, 2));
-
-        let gif = testkit::tiny_gif(3, 2, [200, 100, 50]);
-        let gif_page = codec::decode(&gif, "p.gif").expect("gif decodes");
-        assert_eq!(gif_page.format(), Format::Gif);
-        assert_eq!((gif_page.width(), gif_page.height()), (3, 2));
-
-        let bmp = testkit::tiny_bmp(2, 3, [200, 100, 50]);
-        let bmp_page = codec::decode(&bmp, "p.bmp").expect("bmp decodes");
-        assert_eq!(bmp_page.format(), Format::Bmp);
-        assert_eq!((bmp_page.width(), bmp_page.height()), (2, 3));
-
-        let tiff = testkit::tiny_tiff(3, 1, [200, 100, 50]);
-        let tiff_page =
-            codec::decode(&tiff, "p.tiff").expect("tiff decodes");
-        assert_eq!(tiff_page.format(), Format::Tiff);
-        assert_eq!((tiff_page.width(), tiff_page.height()), (3, 1));
+        for (name, encoder_format, expected_format, dims) in [
+            ("p.jpg", ImageFormat::Jpeg, Format::Jpeg, (5, 2)),
+            ("p.gif", ImageFormat::Gif, Format::Gif, (3, 2)),
+            ("p.bmp", ImageFormat::Bmp, Format::Bmp, (2, 3)),
+            ("p.tiff", ImageFormat::Tiff, Format::Tiff, (3, 1)),
+        ] {
+            let bytes = testkit::tiny_rgb(
+                dims.0,
+                dims.1,
+                [200, 100, 50],
+                encoder_format,
+            );
+            let page = codec::decode(&bytes, name).expect("decodes");
+            assert_eq!(page.format(), expected_format, "{name}");
+            assert_eq!((page.width(), page.height()), dims, "{name}");
+        }
     }
 
     #[test]

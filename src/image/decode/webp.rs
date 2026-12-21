@@ -620,6 +620,18 @@ mod tests {
         vp8x
     }
 
+    fn exif_orientation_payload(orientation: u16) -> Vec<u8> {
+        let mut exif = Vec::new();
+        exif.extend_from_slice(b"Exif\0\0MM\0*\0\0\0\x08");
+        exif.extend_from_slice(&1_u16.to_be_bytes());
+        exif.extend_from_slice(&0x0112_u16.to_be_bytes());
+        exif.extend_from_slice(&3_u16.to_be_bytes());
+        exif.extend_from_slice(&1_u32.to_be_bytes());
+        exif.extend_from_slice(&orientation.to_be_bytes());
+        exif.extend_from_slice(&[0_u8; 2]);
+        exif
+    }
+
     fn wrap_vp8x_with_exif(
         plain_webp: &[u8],
         width: u32,
@@ -648,21 +660,47 @@ mod tests {
         let bitstream = plain_webp
             .get(payload_start..payload_start + payload_len)
             .expect("bitstream payload present");
-
-        let mut exif = Vec::new();
-        exif.extend_from_slice(b"Exif\0\0MM\0*\0\0\0\x08");
-        exif.extend_from_slice(&1_u16.to_be_bytes());
-        exif.extend_from_slice(&0x0112_u16.to_be_bytes());
-        exif.extend_from_slice(&3_u16.to_be_bytes());
-        exif.extend_from_slice(&1_u32.to_be_bytes());
-        exif.extend_from_slice(&orientation.to_be_bytes());
-        exif.extend_from_slice(&[0_u8; 2]);
+        let exif = exif_orientation_payload(orientation);
 
         riff_webp(&[
             (*b"VP8X", &vp8x),
             (fourcc, bitstream),
             (*b"EXIF", &exif),
         ])
+    }
+
+    #[test]
+    fn find_exif_chunk_and_orientation_parse_safely() {
+        let vp8x = vp8x_payload(0x08, 4, 2);
+        for (code, expected) in [
+            (1, Orientation::NoTransforms),
+            (2, Orientation::FlipHorizontal),
+            (3, Orientation::Rotate180),
+            (4, Orientation::FlipVertical),
+            (5, Orientation::Rotate90FlipH),
+            (6, Orientation::Rotate90),
+            (7, Orientation::Rotate270FlipH),
+            (8, Orientation::Rotate270),
+        ] {
+            let exif = exif_orientation_payload(code);
+            let webp = riff_webp(&[
+                (*b"VP8X", &vp8x),
+                (*b"JUNK", &[1, 2, 3]),
+                (*b"EXIF", &exif),
+            ]);
+            assert_eq!(find_exif_chunk(&webp), Some(exif.as_slice()));
+            assert_eq!(exif_orientation(&webp), expected, "code {code}");
+        }
+
+        let plain = riff_webp(&[(*b"VP8 ", &[0, 0, 0])]);
+        assert_eq!(find_exif_chunk(&plain), None);
+        assert_eq!(find_exif_chunk(b"RIFF\x00\x00\x00\x00"), None);
+        assert_eq!(find_exif_chunk(b"not a riff"), None);
+
+        let mut overflow = riff_webp(&[(*b"VP8X", &vp8x)]);
+        overflow.extend_from_slice(b"EXIF");
+        overflow.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(find_exif_chunk(&overflow), None);
     }
 
     fn wrap_animated_webp(

@@ -240,18 +240,16 @@ impl PlaybackSession {
     reason = "a panic in test code is inconsequential"
 )]
 mod tests {
+    use image::codecs::gif::Repeat;
+
     use super::*;
     use crate::testkit;
 
-    fn first_pixel(image: &Image) -> [u8; 4] {
-        use crate::image::pixels::Pixels;
+    const COLORS: [[u8; 4]; 3] =
+        [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
 
-        let Pixels::Rgba8(bytes) = image.pixels() else {
-            panic!("a gif frame decodes to rgba");
-        };
-        let mut pixel = [0; 4];
-        pixel.copy_from_slice(bytes.get(..4).expect("one pixel"));
-        pixel
+    fn sample_gif_bytes(repeat: Repeat) -> Arc<[u8]> {
+        Arc::from(testkit::tiny_animated_gif(8, 8, &COLORS, 50, repeat))
     }
 
     fn next_shown(player: &mut GifPlayer, now: Instant) -> Image {
@@ -265,54 +263,76 @@ mod tests {
     }
 
     #[test]
-    fn animation_frames_stream_in_order_and_loop() {
-        use image::codecs::gif::Repeat;
+    fn frame_delay_applies_floor_and_fallback() {
+        for (input_ms, expected_ms) in
+            [(0, 100), (19, 100), (20, 20), (100, 100)]
+        {
+            assert_eq!(
+                frame_delay(Duration::from_millis(input_ms)),
+                Duration::from_millis(expected_ms),
+                "input {input_ms}ms"
+            );
+        }
+    }
 
-        let colors =
-            [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
-        let bytes: Arc<[u8]> = Arc::from(testkit::tiny_animated_gif(
-            8,
-            8,
-            &colors,
-            50,
-            Repeat::Infinite,
-        ));
-        let mut player =
-            GifPlayer::start(bytes, testkit::limits(), Arc::new(|| {}));
+    #[test]
+    fn playback_session_loops_and_stops_after_finite_passes() {
+        use crate::image::decode::gif;
+
+        for (repeat, passes) in [
+            (Repeat::Finite(0), 1),
+            (Repeat::Finite(1), 2),
+            (Repeat::Infinite, 2),
+        ] {
+            let animation = gif::open_animation(sample_gif_bytes(repeat))
+                .expect("animation opens");
+            let mut session = PlaybackSession {
+                animation,
+                passes: 0,
+            };
+            for _ in 0..passes {
+                for color in COLORS {
+                    let frame = session
+                        .advance()
+                        .expect("advance succeeds")
+                        .expect("frame present");
+                    assert_eq!(
+                        testkit::first_rgba_pixel(&frame.image),
+                        color
+                    );
+                }
+            }
+            if matches!(repeat, Repeat::Infinite) {
+                let looped = session
+                    .advance()
+                    .expect("advance succeeds")
+                    .expect("infinite loops");
+                assert_eq!(
+                    testkit::first_rgba_pixel(&looped.image),
+                    COLORS[0]
+                );
+            } else {
+                assert!(session.advance().expect("ends").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn gif_player_streams_waits_and_finishes() {
+        let mut player = GifPlayer::start(
+            sample_gif_bytes(Repeat::Finite(0)),
+            testkit::limits(),
+            testkit::noop_wake(),
+        );
         let mut now = Instant::now();
-        for color in colors {
+        for color in COLORS {
             let image = next_shown(&mut player, now);
             assert_eq!((image.width(), image.height()), (8, 8));
-            assert_eq!(first_pixel(&image), color);
+            assert_eq!(testkit::first_rgba_pixel(&image), color);
             assert!(matches!(
                 player.tick(now + Duration::from_millis(20)),
                 GifTick::Wait(_)
             ));
-            now += Duration::from_millis(50);
-        }
-        let looped = next_shown(&mut player, now);
-        assert_eq!(first_pixel(&looped), colors[0]);
-    }
-
-    #[test]
-    fn a_finite_animation_finishes_after_its_last_pass() {
-        use image::codecs::gif::Repeat;
-
-        let colors =
-            [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
-        let bytes: Arc<[u8]> = Arc::from(testkit::tiny_animated_gif(
-            8,
-            8,
-            &colors,
-            50,
-            Repeat::Finite(0),
-        ));
-        let mut player =
-            GifPlayer::start(bytes, testkit::limits(), Arc::new(|| {}));
-        let mut now = Instant::now();
-        for color in colors {
-            let image = next_shown(&mut player, now);
-            assert_eq!(first_pixel(&image), color);
             now += Duration::from_millis(50);
         }
         testkit::eventually("player never finished", || {

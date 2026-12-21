@@ -138,7 +138,7 @@ impl DecodePool {
         self.shared.stop();
     }
 
-    pub fn stop_and_join(mut self) {
+    pub fn stop_and_join(&mut self) {
         self.stop();
         for handle in self.workers.drain(..) {
             if handle.join().is_err() {
@@ -911,6 +911,7 @@ fn worker_loop(shared: &Shared) {
 )]
 mod tests {
     use std::fs;
+    use std::path::Path;
 
     use tempfile::TempDir;
 
@@ -918,10 +919,24 @@ mod tests {
     use crate::book::thumbs::ThumbStore;
     use crate::testkit;
 
-    const UNSCALED_FIT_EDGE: u32 = 1400;
+    const SEVENZ_FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/two_pages.7z"
+    );
+    const UNSCALED_FIT_EDGE: u32 = 16;
 
-    fn noop_wake() -> Arc<dyn Fn() + Send + Sync> {
-        Arc::new(|| {})
+    fn temp_thumbs(
+        path: &Path,
+        source: &Source,
+    ) -> (TempDir, Arc<ThumbHandle>) {
+        let cache_dir = TempDir::new().expect("cache dir");
+        let store = ThumbStore::open_at(cache_dir.path()).expect("store");
+        let thumbs = Arc::new(
+            store
+                .open_book(path, source.is_archive(), source.names())
+                .expect("book thumbs"),
+        );
+        (cache_dir, thumbs)
     }
 
     fn page_dir(count: usize, size: u32) -> (TempDir, Arc<Source>) {
@@ -971,7 +986,7 @@ mod tests {
                     thumbs,
                     testkit::limits(),
                     plan,
-                    noop_wake(),
+                    testkit::noop_wake(),
                 ),
                 seen: Mutex::new(Vec::new()),
             }
@@ -1055,25 +1070,17 @@ mod tests {
         }
     }
 
+    impl Drop for LoaderHarness {
+        fn drop(&mut self) {
+            self.loader.stop_and_join();
+        }
+    }
+
     #[test]
     fn an_archive_serves_fit_and_records_thumb() {
-        use std::path::Path;
-
-        let cache_dir = TempDir::new().expect("cache dir");
-        let store = ThumbStore::open_at(cache_dir.path()).expect("store");
-        let source = Arc::new(
-            Source::open(Path::new(testkit::SEVENZ_FIXTURE))
-                .expect("7z opens"),
-        );
-        let thumbs = Arc::new(
-            store
-                .open_book(
-                    Path::new(testkit::SEVENZ_FIXTURE),
-                    source.is_archive(),
-                    source.names(),
-                )
-                .expect("book thumbs"),
-        );
+        let fixture = Path::new(SEVENZ_FIXTURE);
+        let source = Arc::new(Source::open(fixture).expect("7z opens"));
+        let (_cache_dir, thumbs) = temp_thumbs(fixture, &source);
         let harness = LoaderHarness::start(
             Arc::clone(&source),
             Some(Arc::clone(&thumbs)),
@@ -1091,7 +1098,6 @@ mod tests {
         let thumb =
             testkit::eventually("thumb never recorded", || thumbs.load(0));
         assert_eq!(thumb.dims, (40, 30));
-        harness.loader.stop_and_join();
     }
 
     #[test]
@@ -1111,13 +1117,7 @@ mod tests {
         .expect("write page");
         let source =
             Arc::new(Source::open(dir.path()).expect("temp source opens"));
-        let cache_dir = TempDir::new().expect("cache dir");
-        let store = ThumbStore::open_at(cache_dir.path()).expect("store");
-        let thumbs = Arc::new(
-            store
-                .open_book(dir.path(), source.is_archive(), source.names())
-                .expect("book thumbs"),
-        );
+        let (_cache_dir, thumbs) = temp_thumbs(dir.path(), &source);
         let harness = LoaderHarness::start(
             Arc::clone(&source),
             Some(Arc::clone(&thumbs)),
@@ -1154,7 +1154,6 @@ mod tests {
             (PAGE_WIDTH, PAGE_HEIGHT)
         );
         assert_eq!(harness.failures(0), 0);
-        harness.loader.stop_and_join();
     }
 
     #[test]
@@ -1193,7 +1192,6 @@ mod tests {
             1,
             "the failure was announced more than once"
         );
-        harness.loader.stop_and_join();
     }
 
     #[test]
@@ -1235,7 +1233,6 @@ mod tests {
             (harness.delivered(0, |role| role == TargetRole::Fit) >= 2)
                 .then_some(())
         });
-        harness.loader.stop_and_join();
     }
 
     #[test]
@@ -1282,21 +1279,14 @@ mod tests {
             "worker never woke when requested slot filled",
             |page, role| page == 1 && role == TargetRole::Fit,
         );
-        harness.loader.stop_and_join();
     }
 
     #[test]
     fn background_thumb_tier_records_thumbs_without_fit() {
-        const PAGE_EDGE: u32 = 400;
+        const PAGE_EDGE: u32 = 16;
 
         let (dir, source) = page_dir(3, PAGE_EDGE);
-        let cache_dir = TempDir::new().expect("cache dir");
-        let store = ThumbStore::open_at(cache_dir.path()).expect("store");
-        let thumbs = Arc::new(
-            store
-                .open_book(dir.path(), source.is_archive(), source.names())
-                .expect("book thumbs"),
-        );
+        let (_cache_dir, thumbs) = temp_thumbs(dir.path(), &source);
         let harness = LoaderHarness::start(
             Arc::clone(&source),
             Some(Arc::clone(&thumbs)),
@@ -1316,7 +1306,35 @@ mod tests {
                 "background thumb tier must not deliver Fit/Full images"
             );
         }
-        harness.loader.stop_and_join();
+    }
+
+    #[test]
+    fn thread_budget_scales_workers_and_threads() {
+        for (
+            cpus,
+            expected_workers,
+            threads_0,
+            threads_1,
+            threads_2,
+            threads_8,
+            per_worker,
+        ) in [
+            (1, 1, 1, 1, 1, 1, 1),
+            (2, 1, 2, 2, 2, 2, 2),
+            (3, 1, 3, 3, 3, 3, 3),
+            (4, 2, 4, 4, 2, 2, 2),
+            (8, 4, 8, 8, 4, 2, 2),
+            (12, 4, 12, 12, 6, 3, 3),
+            (64, 4, 64, 64, 32, 16, 16),
+        ] {
+            let budget = ThreadBudget::for_cpus(testkit::nz(cpus));
+            assert_eq!(budget.worker_count(), expected_workers, "{cpus}");
+            assert_eq!(budget.threads_for(0), threads_0, "{cpus} j0");
+            assert_eq!(budget.threads_for(1), threads_1, "{cpus} j1");
+            assert_eq!(budget.threads_for(2), threads_2, "{cpus} j2");
+            assert_eq!(budget.threads_for(8), threads_8, "{cpus} j8");
+            assert_eq!(budget.threads_per_worker(), per_worker, "{cpus}");
+        }
     }
 
     #[test]
@@ -1335,9 +1353,7 @@ mod tests {
             store.open_book_with_key([7; 16], 6).expect("book thumbs"),
         );
         let (event_sender, _) = crossbeam_channel::unbounded();
-        let budget = ThreadBudget::for_cpus(
-            NonZeroUsize::new(12).expect("non-zero"),
-        );
+        let budget = ThreadBudget::for_cpus(testkit::nz(12));
         let shared = Shared {
             source: Arc::clone(&source),
             thumbs: Some(Arc::clone(&thumbs)),
@@ -1350,7 +1366,7 @@ mod tests {
             })),
             wake: Condvar::new(),
             events: event_sender,
-            ui_wake: noop_wake(),
+            ui_wake: testkit::noop_wake(),
             remaining_workers: AtomicUsize::new(budget.worker_count()),
         };
 

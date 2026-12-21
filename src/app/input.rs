@@ -245,15 +245,12 @@ pub fn wheel_zoom_factor(
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::expect_used,
-    reason = "a panic in test code is inconsequential"
-)]
 mod tests {
     use super::*;
+    use crate::testkit;
 
     #[test]
-    fn modifier_interactions() {
+    fn key_bindings_respect_modifiers() {
         let bindings: &[(KeyCode, ModifiersState, Option<Action>)] = &[
             (
                 KeyCode::Space,
@@ -287,41 +284,126 @@ mod tests {
                 "{key_code:?} {modifiers:?}"
             );
         }
-        let pages = |count: usize| {
-            NonZeroUsize::new(count).expect("non-zero test page count")
-        };
-        assert!(super::parse_page_number("12", pages(20)).is_some());
-        assert!(super::parse_page_number("21", pages(20)).is_none());
-        assert!(super::is_jump_trigger(
-            Some(":"),
-            false,
-            ModifiersState::SHIFT
-        ));
-        assert!(!super::is_jump_trigger(
-            Some(":"),
-            true,
-            ModifiersState::SHIFT
-        ));
-        assert!(!super::is_jump_trigger(
+    }
+
+    #[test]
+    fn page_number_parsing_and_digit_cap() {
+        assert_eq!(
+            parse_page_number("12", testkit::nz(20)),
+            Some(testkit::nz(12))
+        );
+        assert_eq!(
+            parse_page_number("20", testkit::nz(20)),
+            Some(testkit::nz(20))
+        );
+        assert_eq!(parse_page_number("21", testkit::nz(20)), None);
+        assert_eq!(parse_page_number("0", testkit::nz(20)), None);
+        assert_eq!(parse_page_number("", testkit::nz(20)), None);
+        let max_text = usize::MAX.to_string();
+        assert_eq!(
+            parse_page_number(&max_text, NonZeroUsize::MAX),
+            Some(NonZeroUsize::MAX)
+        );
+
+        for (page_count, expected_digits) in [
+            (1, 3),
+            (6, 3),
+            (99, 3),
+            (100, 4),
+            (176, 4),
+            (999, 4),
+            (1000, 5),
+            (1200, 5),
+        ] {
+            assert_eq!(
+                max_jump_digits(testkit::nz(page_count)),
+                expected_digits,
+                "page_count {page_count}"
+            );
+        }
+        assert!(
+            max_jump_digits(NonZeroUsize::MAX) > max_text.len(),
+            "digit cap stays wider than usize::MAX"
+        );
+    }
+
+    #[test]
+    fn jump_trigger_rejects_repeats_and_desktop_modifiers() {
+        assert!(is_jump_trigger(Some(":"), false, ModifiersState::SHIFT));
+        assert!(!is_jump_trigger(Some(":"), true, ModifiersState::SHIFT));
+        assert!(!is_jump_trigger(
             Some(":"),
             false,
             ModifiersState::CONTROL
         ));
-        assert_eq!(super::max_jump_digits(pages(1)), 3);
-        assert_eq!(super::max_jump_digits(pages(6)), 3);
-        assert_eq!(super::max_jump_digits(pages(99)), 3);
-        assert_eq!(super::max_jump_digits(pages(100)), 4);
-        assert_eq!(super::max_jump_digits(pages(176)), 4);
-        assert_eq!(super::max_jump_digits(pages(999)), 4);
-        assert_eq!(super::max_jump_digits(pages(1000)), 5);
-        assert_eq!(super::max_jump_digits(pages(1200)), 5);
+        assert!(!is_jump_trigger(
+            Some("1"),
+            false,
+            ModifiersState::empty()
+        ));
+    }
+
+    #[test]
+    fn turn_direction_respects_reading_mode() {
+        use strum::VariantArray as _;
+
+        for &mode in ReadingMode::VARIANTS {
+            let (left, right) = if mode.rtl() {
+                (Direction::Forward, Direction::Backward)
+            } else {
+                (Direction::Backward, Direction::Forward)
+            };
+            assert_eq!(Turn::Left.direction(mode), left, "{mode:?}");
+            assert_eq!(Turn::Right.direction(mode), right, "{mode:?}");
+            for &direction in Direction::VARIANTS {
+                assert_eq!(
+                    Turn::ReadingOrder(direction).direction(mode),
+                    direction,
+                    "{mode:?} {direction:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wheel_zoom_factor_scales_lines_and_pixels() {
+        use winit::dpi::PhysicalPosition;
+
+        let neutral =
+            wheel_zoom_factor(MouseScrollDelta::LineDelta(0.0, 0.0), 1.0);
+        assert!((neutral - 1.0).abs() < 1e-12);
+
+        let zoom_in =
+            wheel_zoom_factor(MouseScrollDelta::LineDelta(0.0, 1.0), 1.0);
+        let zoom_out =
+            wheel_zoom_factor(MouseScrollDelta::LineDelta(0.0, -1.0), 1.0);
+        assert!(zoom_in > 1.0);
+        assert!(zoom_in.mul_add(zoom_out, -1.0).abs() < 1e-12);
+
+        let pixel_zoom = wheel_zoom_factor(
+            MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 80.0)),
+            2.0,
+        );
+        assert!((pixel_zoom - zoom_in).abs() < 1e-12);
     }
 
     #[test]
     fn jump_digits_respect_cap_and_editing() {
         let mut digits = String::new();
-        let page_count =
-            NonZeroUsize::new(176).expect("non-zero test page count");
+        let page_count = testkit::nz(176);
+        let step = |buf: &mut String,
+                    text: Option<&str>,
+                    code: KeyCode,
+                    is_repeat: bool| {
+            step_jump(
+                buf,
+                text,
+                PhysicalKey::Code(code),
+                is_repeat,
+                ModifiersState::empty(),
+                page_count,
+            )
+        };
         for (text, code) in [
             ("1", KeyCode::Digit1),
             ("2", KeyCode::Digit2),
@@ -329,75 +411,31 @@ mod tests {
             ("4", KeyCode::Digit4),
         ] {
             assert_eq!(
-                super::step_jump(
-                    &mut digits,
-                    Some(text),
-                    PhysicalKey::Code(code),
-                    false,
-                    ModifiersState::empty(),
-                    page_count,
-                ),
+                step(&mut digits, Some(text), code, false),
                 JumpOutcome::Edited
             );
         }
         assert_eq!(digits, "1234");
         assert_eq!(
-            super::step_jump(
-                &mut digits,
-                Some("5"),
-                PhysicalKey::Code(KeyCode::Digit5),
-                false,
-                ModifiersState::empty(),
-                page_count,
-            ),
+            step(&mut digits, Some("5"), KeyCode::Digit5, false),
             JumpOutcome::Ignored
         );
         assert_eq!(digits, "1234");
         assert_eq!(
-            super::step_jump(
-                &mut digits,
-                None,
-                PhysicalKey::Code(KeyCode::Enter),
-                false,
-                ModifiersState::empty(),
-                page_count,
-            ),
+            step(&mut digits, None, KeyCode::Enter, false),
             JumpOutcome::Ignored
         );
         assert_eq!(
-            super::step_jump(
-                &mut digits,
-                None,
-                PhysicalKey::Code(KeyCode::Backspace),
-                true,
-                ModifiersState::empty(),
-                page_count,
-            ),
+            step(&mut digits, None, KeyCode::Backspace, true),
             JumpOutcome::Edited
         );
         assert_eq!(digits, "123");
         assert_eq!(
-            super::step_jump(
-                &mut digits,
-                None,
-                PhysicalKey::Code(KeyCode::Enter),
-                false,
-                ModifiersState::empty(),
-                page_count,
-            ),
-            JumpOutcome::Committed(
-                NonZeroUsize::new(123).expect("non-zero page")
-            )
+            step(&mut digits, None, KeyCode::Enter, false),
+            JumpOutcome::Committed(testkit::nz(123))
         );
         assert_eq!(
-            super::step_jump(
-                &mut digits,
-                None,
-                PhysicalKey::Code(KeyCode::Escape),
-                false,
-                ModifiersState::empty(),
-                page_count,
-            ),
+            step(&mut digits, None, KeyCode::Escape, false),
             JumpOutcome::Canceled
         );
     }
