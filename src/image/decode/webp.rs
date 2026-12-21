@@ -7,13 +7,12 @@
 
 use std::marker::PhantomData;
 use std::ptr;
+use std::time::Duration;
 
 use image::metadata::Orientation;
 use libwebp_sys::VP8StatusCode;
 use libwebp_sys::WEBP_CSP_MODE;
 use libwebp_sys::WebPAnimDecoder;
-use libwebp_sys::WebPAnimDecoderOptions;
-use libwebp_sys::WebPAnimInfo;
 use libwebp_sys::WebPBitstreamFeatures;
 use libwebp_sys::WebPDecoderConfig;
 
@@ -29,15 +28,7 @@ pub(super) fn decode(
     bytes: &[u8],
     max_threads: usize,
 ) -> eros::Result<Image> {
-    let features = read_features(bytes)?;
-    let (Ok(width), Ok(height)) = (
-        u32::try_from(features.width),
-        u32::try_from(features.height),
-    ) else {
-        eros::bail!("webp: bad dimensions");
-    };
-    pixels::admit_dims(width, height, "webp: bad dimensions")?;
-
+    let (features, dims) = read_features(bytes)?;
     let orientation = exif_orientation(bytes);
     let use_threads = max_threads > 1;
 
@@ -49,14 +40,9 @@ pub(super) fn decode(
         );
     }
     if features.format == WEBP_FORMAT_LOSSY && features.has_alpha == 0 {
-        return decode_yuv(
-            bytes,
-            (width, height),
-            orientation,
-            use_threads,
-        );
+        return decode_yuv(bytes, dims, orientation, use_threads);
     }
-    decode_rgba(bytes, (width, height), orientation, use_threads)
+    decode_rgba(bytes, dims, orientation, use_threads)
 }
 
 fn rgba_stride(width: u32) -> eros::Result<i32> {
@@ -168,7 +154,9 @@ pub fn decode_rgba_bounded(
     Ok(((width, height), rgba))
 }
 
-fn read_features(bytes: &[u8]) -> eros::Result<WebPBitstreamFeatures> {
+fn read_features(
+    bytes: &[u8],
+) -> eros::Result<(WebPBitstreamFeatures, (u32, u32))> {
     use libwebp_sys::WebPGetFeatures;
 
     let mut features = WebPBitstreamFeatures {
@@ -184,7 +172,14 @@ fn read_features(bytes: &[u8]) -> eros::Result<WebPBitstreamFeatures> {
         WebPGetFeatures(bytes.as_ptr(), bytes.len(), &raw mut features)
     };
     check_status(status, "webp header")?;
-    Ok(features)
+    let (Ok(width), Ok(height)) = (
+        u32::try_from(features.width),
+        u32::try_from(features.height),
+    ) else {
+        eros::bail!("webp: bad dimensions");
+    };
+    pixels::admit_dims(width, height, "webp: bad dimensions")?;
+    Ok((features, (width, height)))
 }
 
 fn init_external_config(
@@ -328,55 +323,64 @@ fn finish_rgba(
     )
 }
 
+/// Stream composited animated WebP frames in a loop until `on_frame`
+/// returns `false`. `ANIM.loop_count` is intentionally ignored so
+/// multi-frame animations loop indefinitely. Still WebP images return
+/// immediately with zero frames.
+pub(super) fn play(
+    bytes: &[u8],
+    on_frame: &mut dyn FnMut(Image, Duration) -> bool,
+) -> eros::Result<()> {
+    let (features, _) = read_features(bytes)?;
+    if features.has_animation == 0 {
+        return Ok(());
+    }
+    play_frames(bytes, exif_orientation(bytes), false, on_frame)
+}
+
 fn decode_animated_first_frame(
     bytes: &[u8],
     orientation: Orientation,
     use_threads: bool,
 ) -> eros::Result<Image> {
-    use std::mem::MaybeUninit;
-    use std::slice;
-
-    use libwebp_sys::WebPAnimDecoderGetNext;
-    use libwebp_sys::WebPAnimDecoderOptionsInit;
-
-    let mut options = MaybeUninit::<WebPAnimDecoderOptions>::uninit();
-    // SAFETY: `options` points to aligned uninitialized `WebPAnimDecoderOptions`.
-    let init_ok =
-        unsafe { WebPAnimDecoderOptionsInit(options.as_mut_ptr()) };
-    if init_ok == 0 {
-        eros::bail!("webp: anim options init failed");
+    let mut decoder = AnimDecoderGuard::open(bytes, use_threads)?;
+    if !decoder.has_more_frames() {
+        eros::bail!("missing animation frame");
     }
-    // SAFETY: `WebPAnimDecoderOptionsInit` succeeded.
-    let mut options = unsafe { options.assume_init() };
-    options.color_mode = WEBP_CSP_MODE::MODE_RGBA;
-    options.use_threads = i32::from(use_threads);
+    let (rgba, _timestamp_ms) = decoder.next_frame()?;
+    Ok(finish_rgba(rgba, decoder.dims, orientation)?
+        .with_animated(decoder.frame_count > 1))
+}
 
-    let decoder = AnimDecoderGuard::new(bytes, &options)?;
-    let info = decoder.info()?;
-    let dims = (info.canvas_width, info.canvas_height);
-    let byte_len = pixels::rgba_byte_len(dims.0, dims.1)?;
+fn play_frames(
+    bytes: &[u8],
+    orientation: Orientation,
+    use_threads: bool,
+    on_frame: &mut dyn FnMut(Image, Duration) -> bool,
+) -> eros::Result<()> {
+    let mut decoder = AnimDecoderGuard::open(bytes, use_threads)?;
 
-    let mut frame_pointer = ptr::null_mut();
-    let mut timestamp = 0_i32;
-    // SAFETY: `decoder.decoder` is live and `bytes` outlives it via `'bytes`.
-    let got_frame = unsafe {
-        WebPAnimDecoderGetNext(
-            decoder.decoder,
-            &raw mut frame_pointer,
-            &raw mut timestamp,
-        )
-    };
-    if got_frame == 0 || frame_pointer.is_null() {
-        eros::bail!("webp: missing animation frame");
+    loop {
+        let mut frame_count = 0_usize;
+        let mut previous_timestamp_ms = 0_i32;
+        while decoder.has_more_frames() {
+            let (rgba, timestamp_ms) = decoder.next_frame()?;
+            let delay_ms = u64::try_from(
+                timestamp_ms.saturating_sub(previous_timestamp_ms),
+            )
+            .unwrap_or(0);
+            previous_timestamp_ms = timestamp_ms;
+            let image = finish_rgba(rgba, decoder.dims, orientation)?;
+            frame_count += 1;
+            if !on_frame(image, Duration::from_millis(delay_ms)) {
+                return Ok(());
+            }
+        }
+        if frame_count <= 1 {
+            return Ok(());
+        }
+        decoder.reset();
     }
-    // SAFETY: `WebPAnimDecoderGetNext` returned `byte_len` RGBA bytes owned
-    // by `decoder` while `decoder` remains live.
-    let frame_slice =
-        unsafe { slice::from_raw_parts(frame_pointer, byte_len) };
-    let owned = frame_slice.to_vec().into_boxed_slice();
-    drop(decoder);
-
-    finish_rgba(owned, dims, orientation)
 }
 
 struct DecoderConfigGuard(WebPDecoderConfig);
@@ -402,16 +406,34 @@ impl Drop for DecoderConfigGuard {
 
 struct AnimDecoderGuard<'bytes> {
     decoder: *mut WebPAnimDecoder,
+    dims: (u32, u32),
+    frame_count: u32,
+    frame_byte_len: usize,
     _bytes: PhantomData<&'bytes [u8]>,
 }
 
 impl<'bytes> AnimDecoderGuard<'bytes> {
-    fn new(
-        bytes: &'bytes [u8],
-        options: &WebPAnimDecoderOptions,
-    ) -> eros::Result<Self> {
+    fn open(bytes: &'bytes [u8], use_threads: bool) -> eros::Result<Self> {
+        use std::mem::MaybeUninit;
+
+        use libwebp_sys::WebPAnimDecoderGetInfo;
         use libwebp_sys::WebPAnimDecoderNew;
+        use libwebp_sys::WebPAnimDecoderOptions;
+        use libwebp_sys::WebPAnimDecoderOptionsInit;
+        use libwebp_sys::WebPAnimInfo;
         use libwebp_sys::WebPData;
+
+        let mut options = MaybeUninit::<WebPAnimDecoderOptions>::uninit();
+        // SAFETY: `options` points to aligned uninitialized `WebPAnimDecoderOptions`.
+        let init_ok =
+            unsafe { WebPAnimDecoderOptionsInit(options.as_mut_ptr()) };
+        if init_ok == 0 {
+            eros::bail!("webp: anim options init failed");
+        }
+        // SAFETY: `WebPAnimDecoderOptionsInit` succeeded.
+        let mut options = unsafe { options.assume_init() };
+        options.color_mode = WEBP_CSP_MODE::MODE_RGBA;
+        options.use_threads = i32::from(use_threads);
 
         let data = WebPData {
             bytes: bytes.as_ptr(),
@@ -419,27 +441,73 @@ impl<'bytes> AnimDecoderGuard<'bytes> {
         };
         // SAFETY: `data` (`bytes` outlives the guard via `'bytes`) and `options` are initialized.
         let decoder =
-            unsafe { WebPAnimDecoderNew(&raw const data, options) };
+            unsafe { WebPAnimDecoderNew(&raw const data, &raw const options) };
         if decoder.is_null() {
             eros::bail!("webp: anim decoder init failed");
         }
-        Ok(Self {
+        let mut guard = Self {
             decoder,
+            dims: (0, 0),
+            frame_count: 0,
+            frame_byte_len: 0,
             _bytes: PhantomData,
-        })
-    }
-
-    fn info(&self) -> eros::Result<WebPAnimInfo> {
-        use libwebp_sys::WebPAnimDecoderGetInfo;
+        };
 
         let mut info = WebPAnimInfo::default();
-        // SAFETY: `self.decoder` is live (`AnimDecoderGuard::new`) and `info` is initialized.
-        let ok =
-            unsafe { WebPAnimDecoderGetInfo(self.decoder, &raw mut info) };
-        if ok == 0 {
+        // SAFETY: `guard.decoder` is live and `info` is initialized.
+        let info_ok = unsafe {
+            WebPAnimDecoderGetInfo(guard.decoder, &raw mut info)
+        };
+        if info_ok == 0 {
             eros::bail!("webp: anim info unavailable");
         }
-        Ok(info)
+        guard.dims = (info.canvas_width, info.canvas_height);
+        guard.frame_count = info.frame_count;
+        guard.frame_byte_len =
+            pixels::rgba_byte_len(info.canvas_width, info.canvas_height)?;
+        Ok(guard)
+    }
+
+    fn has_more_frames(&self) -> bool {
+        use libwebp_sys::WebPAnimDecoderHasMoreFrames;
+
+        // SAFETY: `self.decoder` is live (`AnimDecoderGuard::open`).
+        unsafe { WebPAnimDecoderHasMoreFrames(self.decoder) != 0 }
+    }
+
+    fn next_frame(&mut self) -> eros::Result<(Box<[u8]>, i32)> {
+        use std::slice;
+
+        use libwebp_sys::WebPAnimDecoderGetNext;
+
+        let mut frame_pointer = ptr::null_mut();
+        let mut timestamp_ms = 0_i32;
+        // SAFETY: `self.decoder` is live and `bytes` outlives it via `'bytes`.
+        let got_frame = unsafe {
+            WebPAnimDecoderGetNext(
+                self.decoder,
+                &raw mut frame_pointer,
+                &raw mut timestamp_ms,
+            )
+        };
+        if got_frame == 0 || frame_pointer.is_null() {
+            eros::bail!("webp: missing animation frame");
+        }
+        // SAFETY: `WebPAnimDecoderGetNext` returned `self.frame_byte_len` RGBA bytes
+        // owned by `self.decoder` while it remains live.
+        let frame_slice = unsafe {
+            slice::from_raw_parts(frame_pointer, self.frame_byte_len)
+        };
+        Ok((frame_slice.to_vec().into_boxed_slice(), timestamp_ms))
+    }
+
+    fn reset(&mut self) {
+        use libwebp_sys::WebPAnimDecoderReset;
+
+        // SAFETY: `self.decoder` is live (`AnimDecoderGuard::open`).
+        unsafe {
+            WebPAnimDecoderReset(self.decoder);
+        }
     }
 }
 
@@ -537,6 +605,8 @@ fn find_exif_chunk(bytes: &[u8]) -> Option<&[u8]> {
 mod tests {
     use super::*;
     use crate::image::decode::codec;
+
+    const VP8X_EXIF_FLAG: u8 = 0x08;
 
     fn encode_rgba(
         width: u32,
@@ -638,8 +708,6 @@ mod tests {
         height: u32,
         orientation: u16,
     ) -> Vec<u8> {
-        const VP8X_EXIF_FLAG: u8 = 0x08;
-
         let vp8x = vp8x_payload(VP8X_EXIF_FLAG, width, height);
         let chunk_start = RIFF_HEADER_BYTES;
         let fourcc: [u8; FOURCC_BYTES] = plain_webp
@@ -704,40 +772,69 @@ mod tests {
     }
 
     fn wrap_animated_webp(
-        first_frame_webp: &[u8],
-        second_frame_webp: &[u8],
-        width: u32,
-        height: u32,
+        frames: &[&[u8]],
+        dims: (u32, u32),
+        orientation: Option<u16>,
     ) -> Vec<u8> {
         const VP8X_ANIMATION_FLAG: u8 = 0x02;
+        const ANIM_PAYLOAD_BYTES: usize = 6;
         const ANMF_HEADER_BYTES: usize = 16;
-        const FRAME_DURATION_MS: u8 = 50;
+        const ANMF_ORIGIN_BYTES: [u8; 6] = [0; 6];
+        const ANMF_FLAGS: u8 = 0;
+        const FRAME_DURATION_MS: u32 = 50;
 
-        let vp8x = vp8x_payload(VP8X_ANIMATION_FLAG, width, height);
-        let anim = [0_u8; 6];
-        let width_m1 = (width - 1).to_le_bytes();
-        let height_m1 = (height - 1).to_le_bytes();
-        let make_frame = |frame: &[u8]| {
-            let mut header = [0_u8; ANMF_HEADER_BYTES];
-            header[6..9].copy_from_slice(&width_m1[..3]);
-            header[9..12].copy_from_slice(&height_m1[..3]);
-            header[12] = FRAME_DURATION_MS;
-            let mut anmf = header.to_vec();
-            anmf.extend_from_slice(
-                frame
-                    .get(RIFF_HEADER_BYTES..)
-                    .expect("frame riff header present"),
-            );
-            anmf
+        let flags = if orientation.is_some() {
+            VP8X_ANIMATION_FLAG | VP8X_EXIF_FLAG
+        } else {
+            VP8X_ANIMATION_FLAG
         };
-        let first_anmf = make_frame(first_frame_webp);
-        let second_anmf = make_frame(second_frame_webp);
-        riff_webp(&[
-            (*b"VP8X", &vp8x),
-            (*b"ANIM", &anim),
-            (*b"ANMF", &first_anmf),
-            (*b"ANMF", &second_anmf),
-        ])
+        let vp8x = vp8x_payload(flags, dims.0, dims.1);
+        let anim = [0_u8; ANIM_PAYLOAD_BYTES];
+        let width_minus_one = (dims.0 - 1).to_le_bytes();
+        let height_minus_one = (dims.1 - 1).to_le_bytes();
+        let duration_bytes = FRAME_DURATION_MS.to_le_bytes();
+        let anmf_payloads: Vec<Vec<u8>> = frames
+            .iter()
+            .map(|frame| {
+                let mut anmf = Vec::with_capacity(
+                    ANMF_HEADER_BYTES + frame.len(),
+                );
+                anmf.extend_from_slice(&ANMF_ORIGIN_BYTES);
+                anmf.extend_from_slice(&[
+                    width_minus_one[0],
+                    width_minus_one[1],
+                    width_minus_one[2],
+                ]);
+                anmf.extend_from_slice(&[
+                    height_minus_one[0],
+                    height_minus_one[1],
+                    height_minus_one[2],
+                ]);
+                anmf.extend_from_slice(&[
+                    duration_bytes[0],
+                    duration_bytes[1],
+                    duration_bytes[2],
+                ]);
+                anmf.push(ANMF_FLAGS);
+                anmf.extend_from_slice(
+                    frame
+                        .get(RIFF_HEADER_BYTES..)
+                        .expect("frame riff header present"),
+                );
+                anmf
+            })
+            .collect();
+        let mut chunks: Vec<([u8; 4], &[u8])> = Vec::new();
+        chunks.push((*b"VP8X", &vp8x));
+        chunks.push((*b"ANIM", &anim));
+        for anmf in &anmf_payloads {
+            chunks.push((*b"ANMF", anmf));
+        }
+        let exif = orientation.map(exif_orientation_payload);
+        if let Some(exif_payload) = &exif {
+            chunks.push((*b"EXIF", exif_payload));
+        }
+        riff_webp(&chunks)
     }
 
     #[test]
@@ -750,6 +847,7 @@ mod tests {
             encode_rgba(5, 3, &[200_u8, 120, 60, 255].repeat(15), false);
         let decoded_lossy =
             codec::decode(&lossy, "page.webp").expect("lossy webp");
+        assert!(!decoded_lossy.animated());
         assert_eq!(decoded_lossy.format(), Format::Webp);
         assert_eq!(
             (decoded_lossy.width(), decoded_lossy.height()),
@@ -784,13 +882,24 @@ mod tests {
 
         let second_frame =
             encode_rgba(4, 2, &[200_u8, 100, 50, 255].repeat(8), true);
-        let animated = wrap_animated_webp(&lossless, &second_frame, 4, 2);
-        let decoded_anim =
+        let animated =
+            wrap_animated_webp(&[&lossless, &second_frame], (4, 2), None);
+        let decoded_animated =
             codec::decode(&animated, "anim.webp").expect("anim webp");
-        let Pixels::Rgba8(anim_bytes) = decoded_anim.pixels() else {
+        assert!(decoded_animated.animated());
+        let Pixels::Rgba8(animated_bytes) = decoded_animated.pixels()
+        else {
             panic!("animated webp must decode to rgba");
         };
-        assert_eq!(anim_bytes.get(..4), Some(&[10, 20, 30, 255][..]));
+        assert_eq!(animated_bytes.get(..4), Some(&[10, 20, 30, 255][..]));
+
+        let single_frame_animated =
+            wrap_animated_webp(&[&lossless], (4, 2), None);
+        assert!(
+            !codec::decode(&single_frame_animated, "single.webp")
+                .expect("single-frame anim webp decodes")
+                .animated()
+        );
     }
 
     #[test]
@@ -802,5 +911,65 @@ mod tests {
         let decoded = codec::decode(&rotated, "rot.webp")
             .expect("rotated webp decodes");
         assert_eq!((decoded.width(), decoded.height()), (2, 4));
+    }
+
+    #[test]
+    fn webp_play_loops_computes_deltas_and_skips_still() {
+        use crate::testkit;
+
+        let still =
+            encode_rgba(4, 2, &[10_u8, 20, 30, 255].repeat(8), true);
+        let mut still_frame_count = 0_usize;
+        play(&still, &mut |_, _| {
+            still_frame_count += 1;
+            true
+        })
+        .expect("still webp play");
+        assert_eq!(still_frame_count, 0);
+
+        let second_frame =
+            encode_rgba(4, 2, &[200_u8, 100, 50, 255].repeat(8), true);
+        let animated =
+            wrap_animated_webp(&[&still, &second_frame], (4, 2), None);
+        let mut seen_colors = Vec::new();
+        play(&animated, &mut |image, delay| {
+            assert_eq!((image.width(), image.height()), (4, 2));
+            assert_eq!(delay, Duration::from_millis(50));
+            seen_colors.push(testkit::first_rgba_pixel(&image));
+            seen_colors.len() < 4
+        })
+        .expect("animated webp play");
+        assert_eq!(
+            seen_colors,
+            vec![
+                [10, 20, 30, 255],
+                [200, 100, 50, 255],
+                [10, 20, 30, 255],
+                [200, 100, 50, 255],
+            ]
+        );
+    }
+
+    #[test]
+    fn animated_webp_play_applies_exif_orientation() {
+        const EXIF_ROTATE_90_CW: u16 = 6;
+
+        let first_frame_webp =
+            encode_rgba(4, 2, &[10_u8, 20, 30, 255].repeat(8), true);
+        let second_frame_webp =
+            encode_rgba(4, 2, &[200_u8, 100, 50, 255].repeat(8), true);
+        // 90 deg CW: 4x2 becomes 2x4.
+        let rotated = wrap_animated_webp(
+            &[&first_frame_webp, &second_frame_webp],
+            (4, 2),
+            Some(EXIF_ROTATE_90_CW),
+        );
+        let mut dims = None;
+        play(&rotated, &mut |image, _| {
+            dims = Some((image.width(), image.height()));
+            false
+        })
+        .expect("rotated animated webp plays");
+        assert_eq!(dims, Some((2, 4)));
     }
 }

@@ -297,18 +297,15 @@ fn derive_to_box(
     filter: FilterType,
     max_threads: usize,
 ) -> eros::Result<Cow<'_, Image>> {
-    let page_dims = page.page_dims();
-    let animated = page.animated();
     let dims = (page.width(), page.height());
     let target = fit_dims(dims, bounds);
     if target == dims {
         return Ok(Cow::Borrowed(page));
     }
-    resample_page(page, target, filter, max_threads).map(|derived| {
-        Cow::Owned(
-            derived.with_page_dims(page_dims).with_animated(animated),
-        )
-    })
+    let pixels = resample_pixels(page, target, filter, max_threads)?;
+    Ok(Cow::Owned(page.with_resized_pixels(
+        target.0, target.1, pixels,
+    )?))
 }
 
 #[expect(
@@ -336,12 +333,12 @@ pub fn fit_dims(dims: (u32, u32), bounds: (u32, u32)) -> (u32, u32) {
     }
 }
 
-fn resample_page(
+fn resample_pixels(
     page: &Image,
     target: (u32, u32),
     filter: FilterType,
     max_threads: usize,
-) -> eros::Result<Image> {
+) -> eros::Result<Pixels> {
     let dims = (page.width(), page.height());
     match page.pixels() {
         Pixels::Rgba8(bytes) => {
@@ -353,13 +350,7 @@ fn resample_page(
                 target,
                 filter,
             )?;
-            Ok(Image::rgba(
-                target.0,
-                target.1,
-                page.format(),
-                page.transfer(),
-                output.into_flattened().into_boxed_slice(),
-            )?)
+            Ok(Pixels::Rgba8(output.into_flattened().into_boxed_slice()))
         }
         Pixels::Gray { full_range, planes } => {
             let target_planes = match planes {
@@ -402,14 +393,10 @@ fn resample_page(
                     }
                 }
             };
-            Ok(Image::gray(
-                target.0,
-                target.1,
-                page.format(),
-                page.transfer(),
-                *full_range,
-                target_planes,
-            )?)
+            Ok(Pixels::Gray {
+                full_range: *full_range,
+                planes: target_planes,
+            })
         }
         Pixels::Yuv { spec, planes } => {
             let (luma_dims, chroma_dims) =
@@ -480,14 +467,10 @@ fn resample_page(
                     }
                 }
             };
-            Ok(Image::yuv(
-                target.0,
-                target.1,
-                page.format(),
-                page.transfer(),
-                *spec,
-                target_planes,
-            )?)
+            Ok(Pixels::Yuv {
+                spec: *spec,
+                planes: target_planes,
+            })
         }
     }
 }
@@ -717,7 +700,6 @@ mod tests {
             },
         )
         .expect("yuv page")
-        .with_page_dims((width, height))
     }
 
     fn yuv_u16_planes(page: &Image) -> [&[u16]; 4] {
@@ -738,12 +720,11 @@ mod tests {
 
     #[test]
     fn derive_scales_to_the_box() {
-        let page =
-            testkit::rgba_page(500, 200).with_page_dims((1500, 600));
+        let page = testkit::rgba_page(500, 200);
         let thumb = derive_to_box(&page, (200, 200), FilterType::Box, 1)
             .expect("thumb");
         assert_eq!((thumb.width(), thumb.height()), (200, 80));
-        assert_eq!(thumb.page_dims(), (1500, 600));
+        assert_eq!(thumb.page_dims(), (500, 200));
         assert_eq!(thumb.format(), Format::Png);
         assert_eq!(thumb.transfer(), Transfer::Srgb);
 
@@ -753,8 +734,7 @@ mod tests {
         assert_eq!((kept.width(), kept.height()), (200, 100));
         assert_eq!(rgba_bytes(&kept), rgba_bytes(&exact));
 
-        let wide =
-            testkit::rgba_page(1000, 200).with_page_dims((1000, 200));
+        let wide = testkit::rgba_page(1000, 200);
         let clamped = derive(
             &wide,
             TargetRole::Full,

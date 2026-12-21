@@ -97,7 +97,6 @@ pub fn rgba_page(width: u32, height: u32) -> Image {
             .into_boxed_slice();
     Image::rgba(width, height, Format::Png, Transfer::Srgb, bytes)
         .expect("rgba page")
-        .with_page_dims((width, height))
 }
 
 pub fn first_rgba_pixel(image: &Image) -> [u8; 4] {

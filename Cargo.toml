@@ -28,6 +28,7 @@ gif = "0.14"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "tiff"] }
 indoc = "2"
 parking_lot = "0.13"
+png = "0.18"
 redb = "5"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 sevenz-rust2 = { version = "0.29", default-features = false, features = ["bzip2"] }

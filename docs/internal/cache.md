@@ -3,7 +3,7 @@
 ## Roles and layout
 
 - Role selection (`Thumb`, `Fit`, `Full`), `WorkPlan` construction, and VRAM window retention live in `src/app/reading.rs`; slot storage and `retain` live in `src/render/cache.rs` (`SlotTable<Item>`), GPU upload in `src/render/textures.rs`, and derivation in `src/image/resample.rs`.
-- Layout and status use `PageInfo` (`dims`, `format`, `animated`), so role promotion keeps spread pairing unchanged; mismatched cached thumbnails are evicted on `Fit`/`Full` arrival and overwritten in the thumb store.
+- Layout and status use `PageInfo` (`dims`, `format`), so role promotion keeps spread pairing unchanged; mismatched cached thumbnails are evicted on `Fit`/`Full` arrival and overwritten in the thumb store.
 - Only thumbnails persist to disk (frame 0 for animated pages).
 
 ## Thumb store

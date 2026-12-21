@@ -1,6 +1,7 @@
 //! Current book reading state, spread/fit tracking, VRAM retention, and load planning.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::path::PathBuf;
@@ -52,7 +53,7 @@ enum WaitLogState {
 
 pub struct ViewStep {
     pub next_plan: Option<WorkPlan>,
-    pub animated_pages: [Option<usize>; 2],
+    pub playback_pages: [Option<usize>; 2],
     pub is_waiting: bool,
     pub needs_redraw: bool,
     pub grace_deadline: Option<Instant>,
@@ -107,6 +108,8 @@ pub struct Reading {
     shown: Option<Spread>,
     /// Sticky page faults so later uploads cannot hide a decode/upload failure.
     faults: BTreeMap<usize, String>,
+    /// Multi-frame pages discovered during decode.
+    animated: BTreeSet<usize>,
     wait_log: WaitLogState,
     last_work_plan: WorkPlan,
 }
@@ -140,6 +143,7 @@ impl Reading {
             target: TargetView::new(target_spread.first, fit_mode),
             shown: None,
             faults: BTreeMap::new(),
+            animated: BTreeSet::new(),
             wait_log: WaitLogState::Idle,
             last_work_plan: work.clone(),
         };
@@ -288,6 +292,18 @@ impl Reading {
 
     pub fn record_fault(&mut self, page: usize, fault: String) {
         self.faults.insert(page, fault);
+    }
+
+    fn is_animated(&self, page: usize) -> bool {
+        self.animated.contains(&page)
+    }
+
+    pub fn set_animated(&mut self, page: usize, animated: bool) {
+        if animated {
+            self.animated.insert(page);
+        } else {
+            self.animated.remove(&page);
+        }
     }
 
     #[must_use]
@@ -455,11 +471,11 @@ impl Reading {
             cache,
         );
         self.update_wait_log(now);
-        let animated_pages = self.animated_targets(is_skimming, cache);
+        let playback_pages = self.playback_targets(is_skimming, cache);
         let is_waiting = self.is_waiting();
         ViewStep {
             next_plan,
-            animated_pages,
+            playback_pages,
             is_waiting,
             needs_redraw: shown_changed,
             grace_deadline,
@@ -664,7 +680,10 @@ impl Reading {
             }
         }
         for page in on_screen.seats(self.mode).into_iter().flatten() {
-            if self.is_faulted(page) || cache.has(page, Role::Full) {
+            if self.is_faulted(page)
+                || cache.has(page, Role::Full)
+                || self.is_animated(page)
+            {
                 continue;
             }
             let wants_full = zoom_scale.is_some_and(|scale| {
@@ -742,7 +761,7 @@ impl Reading {
         };
     }
 
-    fn animated_targets<Item>(
+    fn playback_targets<Item>(
         &self,
         is_skimming: bool,
         cache: &SlotTable<Item>,
@@ -760,8 +779,7 @@ impl Reading {
             if self.is_faulted(page) {
                 return None;
             }
-            let info = cache.page_info(page)?;
-            (info.animated && cache.has_settled_image(page))
+            (self.is_animated(page) && cache.has_settled_image(page))
                 .then_some(page)
         })
     }
@@ -834,15 +852,6 @@ mod tests {
         PageInfo {
             dims,
             format: Format::Png,
-            animated: false,
-        }
-    }
-
-    fn gif(dims: (u32, u32), animated: bool) -> PageInfo {
-        PageInfo {
-            dims,
-            format: Format::Gif,
-            animated,
         }
     }
 
@@ -977,43 +986,67 @@ mod tests {
     }
 
     #[test]
-    fn animated_targets_require_a_settled_animated_page() {
+    fn playback_targets_require_settled_animated_page() {
         let mode = ReadingMode::Normal;
         let (mut reading, _) = reading_with_pages(20, None, mode);
         let mut cache = SlotTable::default();
-        cache.insert(4, Role::Fit, gif((2, 2), true));
-        cache.insert(6, Role::Thumb, gif((2, 2), true));
-        cache.insert(8, Role::Fit, gif((2, 2), false));
-        cache.insert(10, Role::Fit, gif((2, 2), true));
-        cache.insert(12, Role::Fit, gif((2, 2), true));
+        cache.insert(4, Role::Fit, png((2, 2)));
+        cache.insert(6, Role::Thumb, png((2, 2)));
+        cache.insert(8, Role::Fit, png((2, 2)));
+        cache.insert(10, Role::Fit, png((2, 2)));
+        cache.insert(12, Role::Fit, png((2, 2)));
+        reading.set_animated(4, true);
+        reading.set_animated(6, true);
+        reading.set_animated(10, true);
+        reading.set_animated(12, true);
         reading.record_fault(10, String::from("bad page"));
 
         reading.target.page = 6;
         reading.shown = Some(Spread::single(6));
-        assert_eq!(reading.animated_targets(false, &cache), [None, None]);
+        assert_eq!(reading.playback_targets(false, &cache), [None, None]);
 
         reading.target.page = 8;
         reading.shown = Some(Spread::single(8));
-        assert_eq!(reading.animated_targets(false, &cache), [None, None]);
+        assert_eq!(reading.playback_targets(false, &cache), [None, None]);
 
         reading.target.page = 10;
         reading.shown = Some(Spread::single(10));
-        assert_eq!(reading.animated_targets(false, &cache), [None, None]);
+        assert_eq!(reading.playback_targets(false, &cache), [None, None]);
 
         reading.target.page = 12;
         reading.shown = Some(Spread::single(12));
-        assert_eq!(reading.animated_targets(true, &cache), [None, None]);
+        assert_eq!(reading.playback_targets(true, &cache), [None, None]);
 
         reading.target.page = 4;
         reading.shown = Some(Spread::single(4));
         assert_eq!(
-            reading.animated_targets(false, &cache),
+            reading.playback_targets(false, &cache),
             [Some(4), None]
         );
-        cache.set_playback(4, gif((2, 2), false));
-        assert_eq!(
-            reading.animated_targets(false, &cache),
-            [Some(4), None]
+    }
+
+    #[test]
+    fn animated_page_skips_full_request() {
+        let (mut reading, _) =
+            reading_with_pages(4, None, ReadingMode::Normal);
+        reading.shown = Some(Spread::single(0));
+        reading.set_animated(0, true);
+        let mut cache = SlotTable::default();
+        cache.insert(0, Role::Fit, png((4000, 6000)));
+
+        let plan = reading.build_work(
+            false,
+            Some(1.0),
+            testkit::limits(),
+            false,
+            &cache,
+        );
+        assert!(
+            !plan.current.contains(&Request {
+                page: 0,
+                role: TargetRole::Full,
+            }),
+            "animated page must not request static Full"
         );
     }
 

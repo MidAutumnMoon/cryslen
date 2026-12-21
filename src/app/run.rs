@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
@@ -33,8 +32,7 @@ use crate::app::reading::Reading;
 use crate::book::catalog;
 use crate::book::loader::DecodePool;
 use crate::book::loader::PageEvent;
-use crate::book::playback::GifPlayer;
-use crate::book::playback::GifTick;
+use crate::book::playback::Playback;
 use crate::book::source::ListedBook;
 use crate::book::source::Source;
 use crate::book::thumbs::ThumbHandle;
@@ -57,11 +55,6 @@ struct PendingOpen {
     path: PathBuf,
     land_on: Option<String>,
     result_receiver: Receiver<OpenResult>,
-}
-
-struct PagePlayer {
-    page: usize,
-    player: GifPlayer,
 }
 
 struct BookStep {
@@ -135,8 +128,7 @@ struct LoadedBook {
     thumb_handle: Option<Arc<ThumbHandle>>,
     reading: Reading,
     loader: DecodePool,
-    players: [Option<PagePlayer>; 2],
-    refused_playback: BTreeSet<usize>,
+    playback: Playback,
     jump_digits: Option<String>,
 }
 
@@ -188,8 +180,7 @@ impl LoadedBook {
             thumb_handle,
             reading,
             loader,
-            players: [None, None],
-            refused_playback: BTreeSet::new(),
+            playback: Playback::default(),
             jump_digits: None,
         }
     }
@@ -210,36 +201,37 @@ impl LoadedBook {
                 PageEvent::Ready { page, role, image } => {
                     const STALE_THUMB_THREADS: usize = 1;
 
-                    updated_pages.push(page);
+                    self.reading.set_animated(page, image.animated());
                     match pages.insert_image(page, role, &image) {
-                        Ok(outcome) => {
-                            if outcome == InsertOutcome::EvictedStaleThumb
+                        Ok(InsertOutcome::Skipped) => {}
+                        Ok(InsertOutcome::Inserted) => {
+                            updated_pages.push(page);
+                        }
+                        Ok(InsertOutcome::EvictedStaleThumb) => {
+                            updated_pages.push(page);
+                            tracing::debug!(
+                                page,
+                                ?role,
+                                "evicted stale cached thumb"
+                            );
+                            if let Some(thumb_handle) = &self.thumb_handle
                             {
-                                tracing::debug!(
-                                    page,
-                                    ?role,
-                                    "evicted stale cached thumb"
-                                );
-                                if let Some(thumb_handle) =
-                                    &self.thumb_handle
-                                {
-                                    match resample::derive_thumb(
-                                        &image,
-                                        STALE_THUMB_THREADS,
-                                    ) {
-                                        Ok(encoded_thumb) => {
-                                            thumb_handle.record_overwrite(
-                                                page,
-                                                encoded_thumb,
-                                            );
-                                        }
-                                        Err(error) => {
-                                            tracing::debug!(
-                                                page,
-                                                %error,
-                                                "stale thumb derive failed"
-                                            );
-                                        }
+                                match resample::derive_thumb(
+                                    &image,
+                                    STALE_THUMB_THREADS,
+                                ) {
+                                    Ok(encoded_thumb) => {
+                                        thumb_handle.record_overwrite(
+                                            page,
+                                            encoded_thumb,
+                                        );
+                                    }
+                                    Err(error) => {
+                                        tracing::debug!(
+                                            page,
+                                            %error,
+                                            "stale thumb derive failed"
+                                        );
                                     }
                                 }
                             }
@@ -254,13 +246,13 @@ impl LoadedBook {
                             if !pages.cache().has_settled_image(page) {
                                 self.reading
                                     .record_fault(page, fault.to_string());
+                                needs_redraw = true;
                             }
                         }
                     }
                 }
                 PageEvent::Failed { page, fault } => {
                     self.reading.record_fault(page, fault);
-                    self.refused_playback.insert(page);
                     needs_redraw = true;
                 }
             }
@@ -296,114 +288,28 @@ impl LoadedBook {
             self.loader.set_work(plan);
         }
 
-        self.sync_playback(view_step.animated_pages, limits, wake);
-        let (playback_deadline, playback_updated) =
-            self.tick_playback(now, pages);
-        let playback_dropped = pages.cache_mut().retain_playback(|page| {
-            self.players
-                .iter()
-                .flatten()
-                .any(|player| player.page == page)
-        });
-        if playback_updated || playback_dropped {
+        if self.playback.step(
+            view_step.playback_pages,
+            &self.source,
+            limits,
+            wake,
+            |page, image| {
+                if let Err(error) = pages.update_fit_frame(page, image) {
+                    tracing::warn!(
+                        page,
+                        %error,
+                        "playback frame upload failed"
+                    );
+                }
+            },
+        ) {
             needs_redraw = true;
         }
-        let next_deadline = [playback_deadline, view_step.grace_deadline]
-            .into_iter()
-            .flatten()
-            .min();
         BookStep {
             needs_redraw,
             is_waiting: view_step.is_waiting,
-            next_deadline,
+            next_deadline: view_step.grace_deadline,
         }
-    }
-
-    fn sync_playback(
-        &mut self,
-        animated_pages: [Option<usize>; 2],
-        limits: ImageLimits,
-        wake: &Arc<dyn Fn() + Send + Sync>,
-    ) {
-        let mut next_players: [Option<PagePlayer>; 2] = [None, None];
-        for (seat_index, (animated_page, player_slot)) in animated_pages
-            .into_iter()
-            .zip(&mut next_players)
-            .enumerate()
-        {
-            let Some(page) = animated_page else {
-                continue;
-            };
-            if self.refused_playback.contains(&page) {
-                continue;
-            }
-            if let Some(existing) =
-                self.players.iter_mut().find_map(|entry| {
-                    entry.take_if(|player| player.page == page)
-                })
-            {
-                *player_slot = Some(existing);
-                continue;
-            }
-            let Ok(bytes) = self.source.bytes(page) else {
-                self.refused_playback.insert(page);
-                continue;
-            };
-            tracing::debug!(
-                page,
-                seat = seat_index,
-                "playback player start"
-            );
-            *player_slot = Some(PagePlayer {
-                page,
-                player: GifPlayer::start(bytes, limits, Arc::clone(wake)),
-            });
-        }
-        self.players = next_players;
-    }
-
-    fn tick_playback(
-        &mut self,
-        now: Instant,
-        pages: &mut PageRenderer,
-    ) -> (Option<Instant>, bool) {
-        let mut next_deadline: Option<Instant> = None;
-        let mut updated = false;
-        for player_slot in &mut self.players {
-            let Some(page_player) = player_slot else {
-                continue;
-            };
-            let page = page_player.page;
-            match page_player.player.tick(now) {
-                GifTick::Show { image, next_due } => {
-                    if let Err(error) = pages.update_playback(page, &image)
-                    {
-                        tracing::warn!(
-                            page,
-                            %error,
-                            "playback frame upload failed"
-                        );
-                        self.refused_playback.insert(page);
-                        *player_slot = None;
-                        continue;
-                    }
-                    updated = true;
-                    next_deadline =
-                        Some(min_deadline(next_deadline, next_due));
-                }
-                GifTick::Wait(next_due) => {
-                    next_deadline =
-                        Some(min_deadline(next_deadline, next_due));
-                }
-                GifTick::Idle => {}
-                GifTick::Failed => {
-                    tracing::warn!(page, "playback failed");
-                    self.refused_playback.insert(page);
-                    *player_slot = None;
-                }
-            }
-        }
-        (next_deadline, updated)
     }
 
     fn resolve_frame<'text, Item>(
@@ -429,14 +335,13 @@ impl LoadedBook {
         (quads, status)
     }
 
-    fn stop(mut self) {
-        self.players = [None, None];
+    fn stop(self) {
         self.loader.stop();
         self.source.cancel();
     }
 
     fn stop_and_join(mut self) {
-        self.players = [None, None];
+        self.playback.stop_and_join();
         self.source.cancel();
         self.loader.stop_and_join();
     }
@@ -907,6 +812,9 @@ impl App {
         window.present(viewport.size(), &quads, |egui_ctx| {
             chrome::paint(egui_ctx, &status, show_status_bar);
         })?;
+        if let Some(loaded_book) = book.as_deref_mut() {
+            loaded_book.playback.on_frame_presented();
+        }
         let elapsed = frame_started.elapsed();
         if elapsed >= SLOW_FRAME_THRESHOLD {
             tracing::info!(
@@ -1211,10 +1119,6 @@ impl ApplicationHandler<Wake> for App {
     }
 }
 
-fn min_deadline(current: Option<Instant>, candidate: Instant) -> Instant {
-    current.map_or(candidate, |deadline| deadline.min(candidate))
-}
-
 fn resolve_source_target(path: &Path) -> (PathBuf, Option<String>) {
     use crate::image::decode::codec;
 
@@ -1393,7 +1297,6 @@ mod tests {
             PageInfo {
                 dims: (800, 600),
                 format: Format::Jxl,
-                animated: false,
             },
         );
         let limits = ImageLimits::new((1920, 1080), 4096);

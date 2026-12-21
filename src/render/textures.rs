@@ -348,7 +348,7 @@ impl PageRenderer {
 
         let slot_role = Role::from(role);
         if self.cache.has(page, slot_role) {
-            return Ok(InsertOutcome::Kept);
+            return Ok(InsertOutcome::Skipped);
         }
         let texture_dims = (image.width(), image.height());
         TextureFault::check_dims(texture_dims, self.max_texture_edge)?;
@@ -396,31 +396,37 @@ impl PageRenderer {
         self.cache.insert(page, Role::Thumb, page_texture);
     }
 
-    /// Updates `page`'s live playback slot in place when dimensions and format match.
-    pub fn update_playback(
+    pub fn update_fit_frame(
         &mut self,
         page: usize,
         image: &Image,
     ) -> Result<(), TextureFault> {
         let texture_dims = (image.width(), image.height());
         TextureFault::check_dims(texture_dims, self.max_texture_edge)?;
-        if let Some(PageTexture {
-            texture_dims: present_dims,
-            layout: PixelLayout::Rgba { texture },
-            transfer,
-            ..
-        }) = self.cache.playback(page)
-            && *present_dims == texture_dims
-            && *transfer == image.transfer()
-            && let Pixels::Rgba8(bytes) = image.pixels()
-        {
-            update_rgba(&self.gl, *texture, bytes, texture_dims);
-            return Ok(());
-        }
-        let page_texture =
-            upload_page_texture(Arc::clone(&self.gl), image);
-        label_entry(&self.gl, page, "playback", &page_texture);
-        self.cache.set_playback(page, page_texture);
+        let gl = &self.gl;
+        self.cache.update_fit_frame(
+            page,
+            |present_texture| {
+                if let PixelLayout::Rgba { texture } =
+                    present_texture.layout
+                    && present_texture.texture_dims == texture_dims
+                    && present_texture.page_info == image.page_info()
+                    && present_texture.transfer == image.transfer()
+                    && let Pixels::Rgba8(bytes) = image.pixels()
+                {
+                    update_rgba(gl, texture, bytes, texture_dims);
+                    true
+                } else {
+                    false
+                }
+            },
+            || {
+                let page_texture =
+                    upload_page_texture(Arc::clone(gl), image);
+                label_entry(gl, page, Role::Fit.into(), &page_texture);
+                page_texture
+            },
+        );
         Ok(())
     }
 

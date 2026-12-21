@@ -385,6 +385,7 @@ dependencies = [
  "libavif-sys",
  "libwebp-sys",
  "parking_lot 0.13.0",
+ "png",
  "proptest",
  "redb",
  "rustfs-mimalloc",

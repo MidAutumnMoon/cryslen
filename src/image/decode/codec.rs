@@ -1,6 +1,7 @@
 //! Format sniffing, extension matching, and decoder dispatch.
 
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use crate::image::pixels::Format;
 use crate::image::pixels::Image;
@@ -31,7 +32,6 @@ pub fn decode_cancellable(
     use std::sync::atomic::Ordering;
 
     use super::avif;
-    use super::gif;
     use super::jxl;
     use super::raster;
     use super::webp;
@@ -52,10 +52,41 @@ pub fn decode_cancellable(
         Format::Webp => {
             webp::decode(bytes, max_threads).map(DecodeOutcome::Ready)
         }
-        Format::Gif => gif::decode(bytes).map(DecodeOutcome::Ready),
-        Format::Jpeg | Format::Png | Format::Bmp | Format::Tiff => {
+        Format::Jpeg
+        | Format::Png
+        | Format::Gif
+        | Format::Bmp
+        | Format::Tiff => {
             raster::decode(bytes, format).map(DecodeOutcome::Ready)
         }
+    }
+}
+
+/// Stream decoded frames in a loop until `on_frame` returns `false`.
+/// File loop counts (`NETSCAPE2.0`, `acTL.num_plays`, `ANIM.loop_count`)
+/// are intentionally ignored so multi-frame animations loop indefinitely
+/// while on screen. Still images emit zero or one frame and return
+/// immediately.
+pub fn play(
+    bytes: &[u8],
+    name: &str,
+    on_frame: &mut dyn FnMut(Image, Duration) -> bool,
+) -> eros::Result<()> {
+    use super::raster;
+    use super::webp;
+
+    let Some(format) = sniff(bytes).or_else(|| format_from_name(name))
+    else {
+        eros::bail!("not an image");
+    };
+    match format {
+        Format::Gif | Format::Png => raster::play(bytes, format, on_frame),
+        Format::Webp => webp::play(bytes, on_frame),
+        Format::Jpeg
+        | Format::Bmp
+        | Format::Tiff
+        | Format::Avif
+        | Format::Jxl => Ok(()),
     }
 }
 

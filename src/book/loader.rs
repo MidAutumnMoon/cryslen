@@ -290,8 +290,9 @@ struct BookState {
     served: HashSet<Request>,
     /// Pages whose first failure settled them for the session.
     failed: HashSet<usize>,
-    /// Pages whose `TargetRole::Full` derivation failed and must not retry.
-    failed_full: HashSet<usize>,
+    /// Pages that must not produce `TargetRole::Full` (animated pages or
+    /// failed `Full` derivations).
+    skip_full: HashSet<usize>,
     in_flight: BTreeMap<usize, InFlight>,
     native_cache: NativeCache,
     stopped: bool,
@@ -304,22 +305,19 @@ impl BookState {
             work_updated_at: Instant::now(),
             served: HashSet::new(),
             failed: HashSet::new(),
-            failed_full: HashSet::new(),
+            skip_full: HashSet::new(),
             in_flight: BTreeMap::new(),
             native_cache: NativeCache::default(),
             stopped: false,
         }
     }
 
-    fn role_failed(&self, page: usize, role: TargetRole) -> bool {
-        self.failed.contains(&page)
-            || (role == TargetRole::Full
-                && self.failed_full.contains(&page))
-    }
-
     fn is_unsettled(&self, request: Request) -> bool {
-        !self.served.contains(&request)
-            && !self.role_failed(request.page, request.role)
+        let skipped = request.role == TargetRole::Full
+            && self.skip_full.contains(&request.page);
+        !(self.served.contains(&request)
+            || self.failed.contains(&request.page)
+            || skipped)
     }
 
     fn is_unsettled_fit(&self, page: usize) -> bool {
@@ -647,7 +645,7 @@ impl Shared {
             Err(fault) => {
                 match role {
                     TargetRole::Full => {
-                        self.state.lock().failed_full.insert(page);
+                        self.state.lock().skip_full.insert(page);
                     }
                     TargetRole::Fit => {
                         self.record_failure(page, &fault);
@@ -682,6 +680,7 @@ impl Shared {
             ?role,
             width = image.width(),
             height = image.height(),
+            animated = image.animated(),
             tier = ?job.tier,
             native_cache_hit,
             waited = ?job.requested_at.elapsed(),
@@ -750,6 +749,7 @@ fn decode_page_source(shared: &Shared, job: &PageJob) -> Option<Image> {
         page,
         tier = ?job.tier,
         threads = job.threads,
+        animated = decoded.animated(),
         elapsed = ?decode_started.elapsed(),
         "decoded"
     );
@@ -759,22 +759,12 @@ fn decode_page_source(shared: &Shared, job: &PageJob) -> Option<Image> {
 fn load_or_decode(
     shared: &Shared,
     job: &PageJob,
-    cache_native: bool,
 ) -> Option<(Arc<Image>, bool)> {
     let cached = shared.state.lock().native_cache.get(job.page);
     if let Some(cached) = cached {
         return Some((cached, true));
     }
-    let decoded = decode_page_source(shared, job)?;
-    let native = Arc::new(decoded);
-    if cache_native {
-        shared
-            .state
-            .lock()
-            .native_cache
-            .insert(job.page, Arc::clone(&native));
-    }
-    Some((native, false))
+    decode_page_source(shared, job).map(|decoded| (Arc::new(decoded), false))
 }
 
 fn into_shared_image(
@@ -816,8 +806,7 @@ fn produce_page(shared: &Shared, job: &PageJob) {
     let started = Instant::now();
     let page = job.page;
     let is_thumb = job.tier == JobTier::Thumb;
-    let Some((native, native_cache_hit)) =
-        load_or_decode(shared, job, !is_thumb)
+    let Some((native, native_cache_hit)) = load_or_decode(shared, job)
     else {
         return;
     };
@@ -826,26 +815,26 @@ fn produce_page(shared: &Shared, job: &PageJob) {
     }
 
     let (want_full, want_fit) = {
-        let state = shared.state.lock();
-        (
-            state.wants_unserved(page, TargetRole::Full),
-            state.wants_unserved(page, TargetRole::Fit),
-        )
+        let mut state = shared.state.lock();
+        if native.animated() {
+            state.skip_full.insert(page);
+        }
+        let want_full = state.wants_unserved(page, TargetRole::Full);
+        let want_fit = state.wants_unserved(page, TargetRole::Fit);
+        if !native_cache_hit
+            && !native.animated()
+            && (!is_thumb || want_full || want_fit)
+        {
+            state.native_cache.insert(page, Arc::clone(&native));
+        }
+        drop(state);
+        (want_full, want_fit)
     };
     if !want_full && !want_fit {
         if is_thumb {
             record_missing_thumb(shared, job, &native, job.threads);
         }
         return;
-    }
-
-    if is_thumb {
-        // Promoted background thumb job: preserve decoded raster for zoom.
-        shared
-            .state
-            .lock()
-            .native_cache
-            .insert(page, Arc::clone(&native));
     }
 
     if want_full
@@ -1074,6 +1063,68 @@ mod tests {
         fn drop(&mut self) {
             self.loader.stop_and_join();
         }
+    }
+
+    #[test]
+    fn animated_page_reports_animated_and_skips_full() {
+        use image::codecs::gif::Repeat;
+
+        let (source, slots) =
+            Source::from_test_slots(vec![String::from("000.gif")])
+                .expect("test source");
+        slots.fill(
+            0,
+            Arc::from(testkit::tiny_animated_gif(
+                16,
+                16,
+                &[[255, 0, 0, 255], [0, 255, 0, 255]],
+                50,
+                Repeat::Infinite,
+            )),
+        );
+        let source = Arc::new(source);
+        let (event_sender, events) = crossbeam_channel::unbounded();
+        let budget = ThreadBudget::for_cpus(testkit::nz(4));
+        let shared = Shared {
+            source: Arc::clone(&source),
+            thumbs: None,
+            limits: testkit::limits(),
+            budget,
+            state: Mutex::new(BookState::new(WorkPlan {
+                current: vec![request_fit(0), request_full(0)],
+                ..WorkPlan::default()
+            })),
+            wake: Condvar::new(),
+            events: event_sender,
+            ui_wake: testkit::noop_wake(),
+            remaining_workers: AtomicUsize::new(0),
+        };
+        let job = shared
+            .state
+            .lock()
+            .take_job(&source, None, budget)
+            .expect("animated job");
+        produce_page(&shared, &job);
+        shared.finish_page_job(job.page);
+
+        let delivered: Vec<_> = events.try_iter().collect();
+        assert_eq!(delivered.len(), 1);
+        assert!(matches!(
+            delivered.first(),
+            Some(PageEvent::Ready {
+                page: 0,
+                role: TargetRole::Fit,
+                image,
+            }) if image.animated()
+        ));
+        assert!(
+            shared.state.lock().native_cache.get(0).is_none(),
+            "animated page must not enter native_cache"
+        );
+        assert!(
+            shared.state.lock().take_job(&source, None, budget).is_none(),
+            "skip_full must prevent scheduling Full"
+        );
     }
 
     #[test]

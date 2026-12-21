@@ -341,7 +341,6 @@ fn decode_thumb_image(
         info: PageInfo {
             dims: page_dims,
             format,
-            animated: false,
         },
         rgba,
     })

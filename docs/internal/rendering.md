@@ -22,4 +22,4 @@ Wayland-only GUI: `winit` owns the window and events, `glutin` binds EGL, `glow`
 ## Sampling and slot selection (`src/render/ewa.rs`, `src/render/cache.rs`)
 
 - Minify with two-pass circular EWA-Lanczos3 (`Resampler`, mono or color passes); magnify previews linearly and page-resolution pixels nearest; reconstruct chroma bilinearly; dither only PQ or >8-bit sources.
-- A seat draws its active playback frame first, otherwise `Fit` while it covers the screen size, or the highest-resolution resident role in `SlotTable`.
+- A seat draws `Fit` while it covers the screen size, or the highest-resolution resident role in `SlotTable`. Animated pages skip `Role::Full` and update `Role::Fit` in place (`glTexSubImage2D`).

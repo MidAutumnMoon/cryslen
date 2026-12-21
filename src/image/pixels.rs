@@ -127,12 +127,11 @@ pub struct YuvSpec {
     pub matrix: Matrix,
 }
 
-/// Native page dimensions, decoded format, and animation flag.
+/// Native page dimensions and decoded format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageInfo {
     pub dims: (u32, u32),
     pub format: Format,
-    pub animated: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,7 +144,7 @@ pub struct ImageMeta {
     pub format: Format,
     /// Sample encoding the renderer must undo before the framebuffer.
     pub transfer: Transfer,
-    /// True only when the page has more than one frame.
+    /// True when the decoded source has more than one frame.
     pub animated: bool,
 }
 
@@ -171,7 +170,6 @@ impl ImageMeta {
         PageInfo {
             dims: self.page_dims,
             format: self.format,
-            animated: self.animated,
         }
     }
 }
@@ -443,15 +441,102 @@ impl Image {
     }
 
     #[must_use]
-    pub const fn with_page_dims(mut self, page_dims: (u32, u32)) -> Self {
-        self.meta.page_dims = page_dims;
-        self
-    }
-
-    #[must_use]
     pub const fn with_animated(mut self, animated: bool) -> Self {
         self.meta.animated = animated;
         self
+    }
+
+    /// Build a resampled representation of `self` with validated `pixels`,
+    /// preserving source metadata (`page_dims`, `format`, `transfer`, `animated`).
+    pub fn with_resized_pixels(
+        &self,
+        width: u32,
+        height: u32,
+        pixels: Pixels,
+    ) -> Result<Self, MsgError> {
+        Self::from_parts(
+            ImageMeta {
+                width,
+                height,
+                ..self.meta
+            },
+            pixels,
+        )
+    }
+
+    fn from_parts(
+        meta: ImageMeta,
+        pixels: Pixels,
+    ) -> Result<Self, MsgError> {
+        match &pixels {
+            Pixels::Rgba8(bytes) => {
+                validate_rgba_extent(
+                    meta.width,
+                    meta.height,
+                    bytes.len(),
+                )?;
+            }
+            Pixels::Gray { planes, .. } => {
+                let (luma_bytes, alpha_bytes) = match planes {
+                    SamplePlanes::U8 {
+                        planes: [luma],
+                        alpha,
+                    } => (
+                        size_of_val(luma.as_ref()),
+                        alpha.as_deref().map(size_of_val),
+                    ),
+                    SamplePlanes::U16 {
+                        planes: [luma],
+                        alpha,
+                        ..
+                    } => (
+                        size_of_val(luma.as_ref()),
+                        alpha.as_deref().map(size_of_val),
+                    ),
+                };
+                validate_gray_extents(
+                    (meta.width, meta.height),
+                    planes.depth(),
+                    luma_bytes,
+                    alpha_bytes,
+                )?;
+            }
+            Pixels::Yuv { spec, planes } => {
+                let (plane_bytes, alpha_bytes) = match planes {
+                    SamplePlanes::U8 {
+                        planes: [luma, cb, cr],
+                        alpha,
+                    } => (
+                        [
+                            size_of_val(luma.as_ref()),
+                            size_of_val(cb.as_ref()),
+                            size_of_val(cr.as_ref()),
+                        ],
+                        alpha.as_deref().map(size_of_val),
+                    ),
+                    SamplePlanes::U16 {
+                        planes: [luma, cb, cr],
+                        alpha,
+                        ..
+                    } => (
+                        [
+                            size_of_val(luma.as_ref()),
+                            size_of_val(cb.as_ref()),
+                            size_of_val(cr.as_ref()),
+                        ],
+                        alpha.as_deref().map(size_of_val),
+                    ),
+                };
+                validate_yuv_extents(
+                    (meta.width, meta.height),
+                    planes.depth(),
+                    spec.subsampling,
+                    plane_bytes,
+                    alpha_bytes,
+                )?;
+            }
+        }
+        Ok(Self { meta, pixels })
     }
 
     pub fn rgba(
@@ -461,11 +546,10 @@ impl Image {
         transfer: Transfer,
         bytes: Box<[u8]>,
     ) -> Result<Self, MsgError> {
-        validate_rgba_extent(width, height, bytes.len())?;
-        Ok(Self {
-            meta: ImageMeta::still(width, height, format, transfer),
-            pixels: Pixels::Rgba8(bytes),
-        })
+        Self::from_parts(
+            ImageMeta::still(width, height, format, transfer),
+            Pixels::Rgba8(bytes),
+        )
     }
 
     pub fn gray(
@@ -476,33 +560,10 @@ impl Image {
         full_range: bool,
         planes: SamplePlanes<1>,
     ) -> Result<Self, MsgError> {
-        let (luma_bytes, alpha_bytes) = match &planes {
-            SamplePlanes::U8 {
-                planes: [luma],
-                alpha,
-            } => (
-                size_of_val(luma.as_ref()),
-                alpha.as_deref().map(size_of_val),
-            ),
-            SamplePlanes::U16 {
-                planes: [luma],
-                alpha,
-                ..
-            } => (
-                size_of_val(luma.as_ref()),
-                alpha.as_deref().map(size_of_val),
-            ),
-        };
-        validate_gray_extents(
-            (width, height),
-            planes.depth(),
-            luma_bytes,
-            alpha_bytes,
-        )?;
-        Ok(Self {
-            meta: ImageMeta::still(width, height, format, transfer),
-            pixels: Pixels::Gray { full_range, planes },
-        })
+        Self::from_parts(
+            ImageMeta::still(width, height, format, transfer),
+            Pixels::Gray { full_range, planes },
+        )
     }
 
     pub fn yuv(
@@ -513,42 +574,10 @@ impl Image {
         spec: YuvSpec,
         planes: SamplePlanes<3>,
     ) -> Result<Self, MsgError> {
-        let (plane_bytes, alpha_bytes) = match &planes {
-            SamplePlanes::U8 {
-                planes: [luma, cb, cr],
-                alpha,
-            } => (
-                [
-                    size_of_val(luma.as_ref()),
-                    size_of_val(cb.as_ref()),
-                    size_of_val(cr.as_ref()),
-                ],
-                alpha.as_deref().map(size_of_val),
-            ),
-            SamplePlanes::U16 {
-                planes: [luma, cb, cr],
-                alpha,
-                ..
-            } => (
-                [
-                    size_of_val(luma.as_ref()),
-                    size_of_val(cb.as_ref()),
-                    size_of_val(cr.as_ref()),
-                ],
-                alpha.as_deref().map(size_of_val),
-            ),
-        };
-        validate_yuv_extents(
-            (width, height),
-            planes.depth(),
-            spec.subsampling,
-            plane_bytes,
-            alpha_bytes,
-        )?;
-        Ok(Self {
-            meta: ImageMeta::still(width, height, format, transfer),
-            pixels: Pixels::Yuv { spec, planes },
-        })
+        Self::from_parts(
+            ImageMeta::still(width, height, format, transfer),
+            Pixels::Yuv { spec, planes },
+        )
     }
 
     pub fn gray_u8(

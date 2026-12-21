@@ -11,5 +11,5 @@
 
 ## Playback (`src/book/playback.rs`, `src/app/run.rs`)
 
-- Animated GIF pages shown at a settled spread spawn an in-process `GifPlayer` (`cy-gif`) streaming decoded frames over a 1-frame `crossbeam_channel` bounded channel.
-- Dropping a `GifPlayer` disconnects its channel so the producer exits; `Reading` decides settled targets while `LoadedBook` owns `GifPlayer` instances and frame timing.
+- Settled on-screen animated pages (discovered during `DecodePool` decode and tracked on `Reading`) spawn a `cy-anim` worker thread via `Playback::step` that reads source bytes off the UI thread, runs `codec::play` in a stack loop, resamples to `TargetRole::Fit`, and paces frames into a 1-frame `Mailbox`.
+- `Playback::step` uploads a ready frame only after `on_frame_presented`, so compositor-suspended windows park the worker with no background decoding. Dropping a `SeatPlayer` signals stop and wakes the condvar.
