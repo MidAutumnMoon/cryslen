@@ -31,7 +31,7 @@ parking_lot = "0.13"
 png = "0.18"
 redb = "5"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-sevenz-rust2 = { version = "0.29", default-features = false, features = ["bzip2"] }
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["bzip2"] }
 libavif-sys = { version = "0.18", default-features = false, features = ["codec-dav1d"] }
 libwebp-sys = "0.14"
 jxl = "0.8"
