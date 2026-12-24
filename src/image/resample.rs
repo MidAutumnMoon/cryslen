@@ -303,9 +303,9 @@ fn derive_to_box(
         return Ok(Cow::Borrowed(page));
     }
     let pixels = resample_pixels(page, target, filter, max_threads)?;
-    Ok(Cow::Owned(page.with_resized_pixels(
-        target.0, target.1, pixels,
-    )?))
+    Ok(Cow::Owned(
+        page.with_resized_pixels(target.0, target.1, pixels)?,
+    ))
 }
 
 #[expect(

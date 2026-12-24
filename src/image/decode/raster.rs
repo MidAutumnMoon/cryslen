@@ -104,10 +104,12 @@ fn is_animated_gif(bytes: &[u8]) -> bool {
 
     let mut options = gif::DecodeOptions::new();
     options.skip_frame_decoding(true);
-    options.read_info(Cursor::new(bytes)).is_ok_and(|mut decoder| {
-        matches!(decoder.next_frame_info(), Ok(Some(_)))
-            && matches!(decoder.next_frame_info(), Ok(Some(_)))
-    })
+    options
+        .read_info(Cursor::new(bytes))
+        .is_ok_and(|mut decoder| {
+            matches!(decoder.next_frame_info(), Ok(Some(_)))
+                && matches!(decoder.next_frame_info(), Ok(Some(_)))
+        })
 }
 
 fn animation_limits(dims: (u32, u32)) -> eros::Result<Limits> {

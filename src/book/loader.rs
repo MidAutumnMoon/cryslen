@@ -764,7 +764,8 @@ fn load_or_decode(
     if let Some(cached) = cached {
         return Some((cached, true));
     }
-    decode_page_source(shared, job).map(|decoded| (Arc::new(decoded), false))
+    decode_page_source(shared, job)
+        .map(|decoded| (Arc::new(decoded), false))
 }
 
 fn into_shared_image(
@@ -1122,7 +1123,11 @@ mod tests {
             "animated page must not enter native_cache"
         );
         assert!(
-            shared.state.lock().take_job(&source, None, budget).is_none(),
+            shared
+                .state
+                .lock()
+                .take_job(&source, None, budget)
+                .is_none(),
             "skip_full must prevent scheduling Full"
         );
     }

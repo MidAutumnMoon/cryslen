@@ -440,8 +440,9 @@ impl<'bytes> AnimDecoderGuard<'bytes> {
             size: bytes.len(),
         };
         // SAFETY: `data` (`bytes` outlives the guard via `'bytes`) and `options` are initialized.
-        let decoder =
-            unsafe { WebPAnimDecoderNew(&raw const data, &raw const options) };
+        let decoder = unsafe {
+            WebPAnimDecoderNew(&raw const data, &raw const options)
+        };
         if decoder.is_null() {
             eros::bail!("webp: anim decoder init failed");
         }
@@ -796,9 +797,8 @@ mod tests {
         let anmf_payloads: Vec<Vec<u8>> = frames
             .iter()
             .map(|frame| {
-                let mut anmf = Vec::with_capacity(
-                    ANMF_HEADER_BYTES + frame.len(),
-                );
+                let mut anmf =
+                    Vec::with_capacity(ANMF_HEADER_BYTES + frame.len());
                 anmf.extend_from_slice(&ANMF_ORIGIN_BYTES);
                 anmf.extend_from_slice(&[
                     width_minus_one[0],
