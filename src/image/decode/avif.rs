@@ -215,8 +215,7 @@ fn check(code: avifResult, what: &'static str) -> eros::Result<()> {
     // any `avifResult`.
     let message_pointer = unsafe { avifResultToString(code) };
     // SAFETY: `message_pointer` points to a static NUL-terminated string.
-    let detail =
-        unsafe { CStr::from_ptr(message_pointer) }.to_string_lossy();
+    let detail = unsafe { CStr::from_ptr(message_pointer) }.display();
     eros::bail!("{what}: {detail}")
 }
 
