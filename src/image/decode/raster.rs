@@ -1,4 +1,4 @@
-//! Raster still decoders via the `image` crate (JPEG, PNG, GIF, BMP, TIFF)
+//! Raster still decoders via the `image` crate (PNG, GIF, BMP, TIFF)
 //! and GIF/APNG frame streaming.
 
 use std::time::Duration;
@@ -40,12 +40,11 @@ pub fn decode(
     }
 
     let image_format = match format {
-        Format::Jpeg => ImageFormat::Jpeg,
         Format::Png => ImageFormat::Png,
         Format::Gif => ImageFormat::Gif,
         Format::Bmp => ImageFormat::Bmp,
         Format::Tiff => ImageFormat::Tiff,
-        Format::Avif | Format::Jxl | Format::Webp => {
+        Format::Jpeg | Format::Avif | Format::Jxl | Format::Webp => {
             eros::bail!("unsupported internal dispatch");
         }
     };
@@ -261,7 +260,6 @@ mod tests {
         }
 
         for (name, encoder_format, expected_format, dims) in [
-            ("p.jpg", ImageFormat::Jpeg, Format::Jpeg, (5, 2)),
             ("p.gif", ImageFormat::Gif, Format::Gif, (3, 2)),
             ("p.bmp", ImageFormat::Bmp, Format::Bmp, (2, 3)),
             ("p.tiff", ImageFormat::Tiff, Format::Tiff, (3, 1)),

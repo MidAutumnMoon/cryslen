@@ -4,7 +4,8 @@ Measured ratios are from one laptop.
 
 ## Backends
 
-- JPEG/PNG/GIF/BMP/TIFF (`src/image/decode/raster.rs`): `image` crate (`zune-jpeg`; `image`'s PNG backend measured faster than `zune-png` on noise-heavy input). `turbojpeg` scaled decode saves little because entropy decode dominates.
+- JPEG (`src/image/decode/jpeg.rs`): `zune-jpeg` directly (zero-copy input, direct RGBA/Gray output; `turbojpeg` scaled decode saves little because entropy decode dominates).
+- PNG/GIF/BMP/TIFF (`src/image/decode/raster.rs`): `image` crate (`image`'s PNG backend measured faster than `zune-png` on noise-heavy input).
 - WebP (`src/image/decode/webp.rs`): `libwebp-sys`; opaque lossy pages keep planar YUV for the display shader.
 - AVIF (`src/image/decode/avif.rs`): `libavif` + `dav1d` (`libaom` measured ~3x slower); keep YUV planes for the shader to avoid a CPU pass and cut 4:2:0 upload size.
 - JXL (`src/image/decode/jxl.rs`): `jxl` (`jxl-rs`) with a custom parallel runner (`jxl-oxide` measured ~4x slower; the default runner is single-threaded).

@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use super::avif;
+use super::jpeg;
 use super::jxl;
 use super::raster;
 use super::webp;
@@ -45,13 +46,12 @@ pub fn page(
     let max_threads = max_threads.max(1);
     match format {
         Format::Avif => avif::decode(bytes, max_threads).map(Outcome::Ready),
+        Format::Jpeg => jpeg::decode(bytes).map(Outcome::Ready),
         Format::Jxl => jxl::decode(bytes, max_threads, cancel),
         Format::Webp => webp::decode(bytes, max_threads).map(Outcome::Ready),
-        Format::Jpeg
-        | Format::Png
-        | Format::Gif
-        | Format::Bmp
-        | Format::Tiff => raster::decode(bytes, format).map(Outcome::Ready),
+        Format::Png | Format::Gif | Format::Bmp | Format::Tiff => {
+            raster::decode(bytes, format).map(Outcome::Ready)
+        }
     }
 }
 

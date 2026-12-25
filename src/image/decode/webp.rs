@@ -58,10 +58,23 @@ pub fn encode_rgba(
     rgba: &[u8],
     quality: f32,
 ) -> eros::Result<Vec<u8>> {
+    use std::mem::DropGuard;
+    use std::mem::MaybeUninit;
     use std::slice;
 
-    use libwebp_sys::WebPEncodeRGBA;
-    use libwebp_sys::WebPFree;
+    use libwebp_sys::WebPConfig;
+    use libwebp_sys::WebPEncode;
+    use libwebp_sys::WebPMemoryWrite;
+    use libwebp_sys::WebPMemoryWriter;
+    use libwebp_sys::WebPMemoryWriterClear;
+    use libwebp_sys::WebPMemoryWriterInit;
+    use libwebp_sys::WebPPicture;
+    use libwebp_sys::WebPPictureFree;
+    use libwebp_sys::WebPPictureImportRGBA;
+    use libwebp_sys::WebPPreset;
+    use libwebp_sys::WebPValidateConfig;
+
+    const FAST_ENCODE_METHOD: i32 = 1;
 
     let expected_bytes = pixels::rgba_byte_len(dims.0, dims.1)?;
     if rgba.len() != expected_bytes {
@@ -70,30 +83,63 @@ pub fn encode_rgba(
     let stride = rgba_stride(dims.0)?;
     let width = i32::try_from(dims.0)?;
     let height = i32::try_from(dims.1)?;
-    let mut encoded_pointer = ptr::null_mut();
-    // SAFETY: `rgba` holds `width * height * 4` bytes matching `stride` for this call.
-    let len = unsafe {
-        WebPEncodeRGBA(
-            rgba.as_ptr(),
-            width,
-            height,
-            stride,
-            quality,
-            &raw mut encoded_pointer,
-        )
-    };
-    if encoded_pointer.is_null() {
+
+    let mut config =
+        WebPConfig::new_with_preset(WebPPreset::WEBP_PRESET_DEFAULT, quality)
+            .map_err(|()| eros::error!("webp: config init failed"))?;
+    config.method = FAST_ENCODE_METHOD;
+    // SAFETY: `config` was initialized by `WebPConfig::new_with_preset`.
+    if unsafe { WebPValidateConfig(&raw const config) } == 0 {
+        eros::bail!("webp: invalid encode config");
+    }
+
+    let mut uninit_writer = MaybeUninit::<WebPMemoryWriter>::uninit();
+    // SAFETY: `uninit_writer` is valid aligned storage for `WebPMemoryWriter`.
+    unsafe {
+        WebPMemoryWriterInit(uninit_writer.as_mut_ptr());
+    }
+    // SAFETY: `WebPMemoryWriterInit` initialized every field.
+    let mut writer = DropGuard::new(
+        unsafe { uninit_writer.assume_init() },
+        |mut writer| {
+            // SAFETY: initialized by `WebPMemoryWriterInit` and cleared once.
+            unsafe {
+                WebPMemoryWriterClear(&raw mut writer);
+            }
+        },
+    );
+
+    // Drop `picture` before `writer` because `picture.custom_ptr` points to `writer`.
+    let mut picture = DropGuard::new(
+        WebPPicture::new()
+            .map_err(|()| eros::error!("webp: picture init failed"))?,
+        |mut picture| {
+            // SAFETY: initialized by `WebPPicture::new` and freed once.
+            unsafe {
+                WebPPictureFree(&raw mut picture);
+            }
+        },
+    );
+    picture.width = width;
+    picture.height = height;
+    // SAFETY: `picture` is initialized and `rgba` holds `width * height * 4` bytes.
+    if unsafe {
+        WebPPictureImportRGBA(&raw mut *picture, rgba.as_ptr(), stride)
+    } == 0
+    {
+        eros::bail!("webp: picture import failed");
+    }
+    picture.writer = Some(WebPMemoryWrite);
+    picture.custom_ptr = (&raw mut *writer).cast();
+
+    // SAFETY: `config`, `picture`, and `writer` are live for the call.
+    let encoded_ok =
+        unsafe { WebPEncode(&raw const config, &raw mut *picture) } != 0;
+    if !encoded_ok || writer.mem.is_null() || writer.size == 0 {
         eros::bail!("webp: encode failed");
     }
-    let owned = (len > 0).then(|| {
-        // SAFETY: `WebPEncodeRGBA` returned a non-null buffer of `len` bytes.
-        unsafe { slice::from_raw_parts(encoded_pointer, len) }.to_vec()
-    });
-    // SAFETY: `encoded_pointer` was allocated by `WebPEncodeRGBA`.
-    unsafe {
-        WebPFree(encoded_pointer.cast());
-    }
-    owned.ok_or_else(|| eros::error!("webp: encode failed"))
+    // SAFETY: `WebPEncode` succeeded with a non-null buffer of `writer.size` bytes.
+    Ok(unsafe { slice::from_raw_parts(writer.mem, writer.size) }.to_vec())
 }
 
 fn dims(bytes: &[u8]) -> eros::Result<(u32, u32)> {

@@ -20,7 +20,7 @@ fn multiply_matrix3(matrix: &[f32; 9], vector: [f32; 3]) -> [f32; 3] {
     let mut product = [0.0_f32; 3];
     for (column, sample) in matrix.as_chunks::<3>().0.iter().zip(vector) {
         for (&cell, slot) in column.iter().zip(&mut product) {
-            *slot = cell.mul_add(sample, *slot);
+            *slot += cell * sample;
         }
     }
     product
@@ -208,18 +208,15 @@ pub fn pq_to_srgb_channel(value: f32) -> f32 {
 
     let pq_scaled = value.clamp(0.0, 1.0).powf(1.0 / PQ_M2);
     let luminance_nits = PQ_PEAK_NITS
-        * ((pq_scaled - PQ_C1).max(0.0)
-            / PQ_C3.mul_add(-pq_scaled, PQ_C2))
-        .powf(1.0 / PQ_M1);
+        * ((pq_scaled - PQ_C1).max(0.0) / (PQ_C2 - PQ_C3 * pq_scaled))
+            .powf(1.0 / PQ_M1);
     let sdr_linear =
         (luminance_nits / PQ_DIFFUSE_WHITE_NITS).clamp(0.0, 1.0);
     if sdr_linear <= SRGB_LINEAR_THRESHOLD {
         sdr_linear * SRGB_LINEAR_SLOPE
     } else {
-        SRGB_GAMMA_SCALE.mul_add(
-            sdr_linear.powf(1.0 / SRGB_GAMMA_EXPONENT),
-            -SRGB_GAMMA_OFFSET,
-        )
+        SRGB_GAMMA_SCALE * sdr_linear.powf(1.0 / SRGB_GAMMA_EXPONENT)
+            - SRGB_GAMMA_OFFSET
     }
 }
 

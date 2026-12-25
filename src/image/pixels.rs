@@ -235,17 +235,6 @@ impl Plane {
         }
     }
 
-    pub fn sample_f32(&self, index: usize) -> f32 {
-        match self {
-            Self::U8(samples) => {
-                samples.get(index).copied().map_or(0.0, f32::from)
-            }
-            Self::U16(samples) => {
-                samples.get(index).copied().map_or(0.0, f32::from)
-            }
-        }
-    }
-
     pub fn transform(
         &self,
         dims: (u32, u32),

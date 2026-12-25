@@ -195,28 +195,27 @@ impl JxlParallelRunner for Pool<'_> {
         }
         let tasks_per_thread = num.div_ceil(thread_count);
         let failure: OnceLock<JxlError> = OnceLock::new();
-        thread::scope(|scope| {
-            for thread_index in 0..thread_count {
-                let run_task: &JxlParallelRunnerFun = fun;
-                let failure = &failure;
-                let cancel = self.cancel;
-                scope.spawn(move || {
-                    for task_index in thread_index * tasks_per_thread
-                        ..((thread_index + 1) * tasks_per_thread).min(num)
-                    {
-                        if cancel.load(Ordering::Relaxed) {
-                            failure.get_or_init(canceled_error);
-                            break;
-                        }
-                        if let Err(task_error) = run_task(task_index) {
-                            // The first failure wins; a later one has
-                            // nothing to add.
-                            failure.get_or_init(|| task_error);
-                            break;
-                        }
-                    }
-                });
+        let cancel = self.cancel;
+        let run_chunk = |thread_index: usize| {
+            for task_index in thread_index * tasks_per_thread
+                ..((thread_index + 1) * tasks_per_thread).min(num)
+            {
+                if cancel.load(Ordering::Relaxed) {
+                    failure.get_or_init(canceled_error);
+                    break;
+                }
+                if let Err(task_error) = fun(task_index) {
+                    // The first failure wins; a later one has nothing to add.
+                    failure.get_or_init(|| task_error);
+                    break;
+                }
             }
+        };
+        thread::scope(|scope| {
+            for thread_index in 1..thread_count {
+                scope.spawn(move || run_chunk(thread_index));
+            }
+            run_chunk(0);
         });
         failure.into_inner().map_or(Ok(()), Err)
     }

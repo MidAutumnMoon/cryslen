@@ -187,9 +187,15 @@ impl LoadedBook {
     ) -> BookStep {
         let mut needs_redraw = false;
         let mut updated_pages = Vec::new();
+        pages
+            .cache_mut()
+            .retain(|page, role| self.reading.retains(page, role));
         for event in self.loader.drain() {
             match event {
                 PageEvent::Ready { page, image } => {
+                    if !self.reading.retains(page, Role::Page) {
+                        continue;
+                    }
                     match pages.insert_image(page, &image) {
                         Ok(false) => {}
                         Ok(true) => {

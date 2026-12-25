@@ -24,7 +24,7 @@ const WAIT_INDICATOR_GRACE: Duration = Duration::from_millis(150);
 const HOLD_LOG_THRESHOLD: Duration = Duration::from_millis(250);
 const LOOKAHEAD_FORWARD_PAGES: usize = 8;
 const LOOKAHEAD_BACKWARD_PAGES: usize = 4;
-const PAGE_RETAIN_PAGES: usize = LOOKAHEAD_FORWARD_PAGES;
+const PAGE_RETAIN_PAGES: usize = 12;
 const THUMB_RETAIN_PAGES: usize = 64;
 
 const _: () = {
@@ -362,7 +362,7 @@ impl Reading {
         }
     }
 
-    fn retains(&self, page: usize, role: Role) -> bool {
+    pub fn retains(&self, page: usize, role: Role) -> bool {
         if self.on_screen().contains(page) {
             return true;
         }

@@ -424,6 +424,8 @@ dependencies = [
  "winit",
  "xxhash-rust",
  "zip",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

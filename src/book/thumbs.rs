@@ -187,19 +187,19 @@ impl ThumbHandle {
     }
 
     pub fn record(&self, page: usize, thumb: EncodedThumb) {
-        let should_flush = {
-            let mut state = self.state.lock();
-            let Some(is_available) = state.available.get_mut(page) else {
-                return;
-            };
-            if *is_available {
-                return;
-            }
-            *is_available = true;
-            state.pending.insert(page, Arc::new(thumb));
-            state.pending.len() >= FLUSH_ENTRY_THRESHOLD
+        let mut state = self.state.lock();
+        let Some(is_available) = state.available.get_mut(page) else {
+            return;
         };
-        if should_flush {
+        if *is_available {
+            return;
+        }
+        *is_available = true;
+        state.pending.insert(page, Arc::new(thumb));
+    }
+
+    pub fn flush_if_due(&self) {
+        if self.state.lock().pending.len() >= FLUSH_ENTRY_THRESHOLD {
             self.flush();
         }
     }

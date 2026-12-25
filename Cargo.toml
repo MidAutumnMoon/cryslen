@@ -22,7 +22,9 @@ crossbeam-channel = "0.5"
 strum = { version = "0.28", features = ["derive"] }
 
 eros = { version = "0.8", default-features = false, features = ["backtrace", "location"] }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "tiff"] }
+image = { version = "0.25", default-features = false, features = ["png", "gif", "bmp", "tiff"] }
+zune-core = { version = "0.5", default-features = false, features = ["std"] }
+zune-jpeg = "0.5"
 indoc = "2"
 parking_lot = "0.13"
 redb = "5"
@@ -39,6 +41,7 @@ rustfs-mimalloc = { version = "0.8.0", features = ["override", "no_profile"] }
 xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
 
 [dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 png = "0.18"
 proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = "3"
@@ -159,3 +162,6 @@ rest_pattern_accessible_field = "allow"
 
 pub_with_shorthand = "allow"
 must_use_candidate = "allow"
+
+# `f32::mul_add` lowers to `libm::fmaf` calls on baseline x86_64 without `+fma`.
+suboptimal_flops = "allow"

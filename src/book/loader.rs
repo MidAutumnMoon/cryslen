@@ -23,6 +23,7 @@ use crate::book::thumbs::ThumbHandle;
 use crate::image::pixels::Image;
 
 const DEFAULT_CPU_THREADS: usize = 2;
+const BACKGROUND_DECODE_THREADS: usize = 1;
 
 const THUMB_WARM_AHEAD_PAGES: usize = 256;
 const THUMB_WARM_BEHIND_PAGES: usize = 32;
@@ -175,10 +176,6 @@ impl ThreadBudget {
             .unwrap_or(1)
             .max(1)
     }
-
-    fn threads_per_worker(self) -> usize {
-        self.threads_for(self.worker_count())
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -276,7 +273,10 @@ impl BookState {
     }
 
     fn claim_publish(&mut self, page: usize) -> bool {
-        if !self.plan.contains(page) || !self.is_unsettled(page) {
+        if self.stopped
+            || !self.plan.contains(page)
+            || !self.is_unsettled(page)
+        {
             return false;
         }
         self.served.insert(page);
@@ -418,7 +418,7 @@ impl BookState {
             return Some(self.launch(
                 page,
                 JobTier::Lookahead,
-                budget.threads_per_worker(),
+                BACKGROUND_DECODE_THREADS,
             ));
         }
         let lookahead_active = self
@@ -441,7 +441,7 @@ impl BookState {
         Some(self.launch(
             page,
             JobTier::Thumb,
-            budget.threads_per_worker(),
+            BACKGROUND_DECODE_THREADS,
         ))
     }
 }
@@ -474,6 +474,10 @@ impl Shared {
             MiMalloc::collect(true);
             MiMalloc::arenas_purge();
         }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.state.lock().stopped
     }
 
     fn stop(&self) {
@@ -584,33 +588,34 @@ fn decode_page_source(shared: &Shared, job: &PageJob) -> Option<Image> {
     Some(decoded)
 }
 
-fn record_missing_thumb(shared: &Shared, job: &PageJob, image: &Image) {
+fn record_missing_thumb(shared: &Shared, page: usize, image: &Image) {
     use crate::image::resample;
 
     let Some(thumbs) = &shared.thumbs else {
         return;
     };
-    if thumbs.has(job.page) || job.is_canceled() {
+    if thumbs.has(page) || shared.is_stopped() {
         return;
     }
     match resample::derive_thumb(image) {
-        Ok(thumb) if !job.is_canceled() => thumbs.record(job.page, thumb),
-        Ok(_) => {}
+        Ok(thumb) => thumbs.record(page, thumb),
         Err(error) => {
-            tracing::debug!(page = job.page, %error, "thumb derive failed");
+            tracing::debug!(page, %error, "thumb derive failed");
         }
     }
 }
 
-fn produce_page(shared: &Shared, job: &PageJob) {
+fn finish_decoded_page(
+    shared: &Shared,
+    page: usize,
+    tier: JobTier,
+    requested_at: Instant,
+    decoded: Image,
+    started: Instant,
+) {
     use crate::image::resample;
 
-    let started = Instant::now();
-    let page = job.page;
-    let Some(decoded) = decode_page_source(shared, job) else {
-        return;
-    };
-    if job.is_canceled() {
+    if shared.is_stopped() {
         return;
     }
 
@@ -625,15 +630,14 @@ fn produce_page(shared: &Shared, job: &PageJob) {
         }
     };
 
-    let published = shared.state.lock().claim_publish(page);
-    if published {
+    if shared.state.lock().claim_publish(page) {
         tracing::debug!(
             page,
             width = image.width(),
             height = image.height(),
             animated = image.animated(),
-            tier = ?job.tier,
-            waited = ?job.requested_at.elapsed(),
+            ?tier,
+            waited = ?requested_at.elapsed(),
             elapsed = ?started.elapsed(),
             "served"
         );
@@ -642,9 +646,7 @@ fn produce_page(shared: &Shared, job: &PageJob) {
             image: Arc::clone(&image),
         });
     }
-    if published || job.tier == JobTier::Thumb {
-        record_missing_thumb(shared, job, &image);
-    }
+    record_missing_thumb(shared, page, &image);
 }
 
 fn worker_loop(shared: &Shared) {
@@ -661,7 +663,23 @@ fn worker_loop(shared: &Shared) {
             waited = ?job.requested_at.elapsed(),
             "job"
         );
-        produce_page(shared, &job);
+        let started = Instant::now();
+        if let Some(decoded) = decode_page_source(shared, &job) {
+            finish_decoded_page(
+                shared,
+                job.page,
+                job.tier,
+                job.requested_at,
+                decoded,
+                started,
+            );
+            if !job.is_canceled()
+                && job.tier != JobTier::Current
+                && let Some(thumbs) = &shared.thumbs
+            {
+                thumbs.flush_if_due();
+            }
+        }
     }
 }
 
@@ -969,15 +987,14 @@ mod tests {
             threads_1,
             threads_2,
             threads_8,
-            per_worker,
         ) in [
-            (1, 1, 1, 1, 1, 1, 1),
-            (2, 1, 2, 2, 2, 2, 2),
-            (3, 1, 3, 3, 3, 3, 3),
-            (4, 2, 4, 4, 2, 2, 2),
-            (8, 4, 8, 8, 4, 2, 2),
-            (12, 4, 12, 12, 6, 3, 3),
-            (64, 4, 64, 64, 32, 16, 16),
+            (1, 1, 1, 1, 1, 1),
+            (2, 1, 2, 2, 2, 2),
+            (3, 1, 3, 3, 3, 3),
+            (4, 2, 4, 4, 2, 2),
+            (8, 4, 8, 8, 4, 2),
+            (12, 4, 12, 12, 6, 3),
+            (64, 4, 64, 64, 32, 16),
         ] {
             let budget = ThreadBudget::for_cpus(testkit::nz(cpus));
             assert_eq!(budget.worker_count(), expected_workers, "{cpus}");
@@ -985,7 +1002,6 @@ mod tests {
             assert_eq!(budget.threads_for(1), threads_1, "{cpus} j1");
             assert_eq!(budget.threads_for(2), threads_2, "{cpus} j2");
             assert_eq!(budget.threads_for(8), threads_8, "{cpus} j8");
-            assert_eq!(budget.threads_per_worker(), per_worker, "{cpus}");
         }
     }
 
@@ -1062,7 +1078,7 @@ mod tests {
                 first_lookahead.tier,
                 first_lookahead.threads
             ),
-            (1, JobTier::Lookahead, 3)
+            (1, JobTier::Lookahead, BACKGROUND_DECODE_THREADS)
         );
         assert_eq!(
             (
@@ -1070,7 +1086,7 @@ mod tests {
                 second_lookahead.tier,
                 second_lookahead.threads
             ),
-            (2, JobTier::Lookahead, 3)
+            (2, JobTier::Lookahead, BACKGROUND_DECODE_THREADS)
         );
         assert!(
             shared
@@ -1131,7 +1147,7 @@ mod tests {
             .expect("background thumb job");
         assert_eq!(
             (thumb_job.page, thumb_job.tier, thumb_job.threads),
-            (3, JobTier::Thumb, 3)
+            (3, JobTier::Thumb, BACKGROUND_DECODE_THREADS)
         );
         assert!(
             shared

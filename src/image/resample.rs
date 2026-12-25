@@ -113,195 +113,179 @@ fn fit_dims(dims: (u32, u32), bounds: (u32, u32)) -> (u32, u32) {
     }
 }
 
-enum SourceSampler<'image> {
-    Rgba8 {
-        bytes: &'image [u8],
-        width: usize,
-        transfer: Transfer,
-    },
-    Planar {
-        width: usize,
-        chroma_width: usize,
-        chroma_height: usize,
-        chroma_shift_x: u32,
-        chroma_shift_y: u32,
-        storage_max: f32,
-        alpha_normalization: f32,
-        transfer: Transfer,
-        conversion: Transform,
-        luma: &'image Plane,
-        chroma: Option<(&'image Plane, &'image Plane)>,
-        alpha: Option<&'image Plane>,
-    },
-}
-
-impl<'image> SourceSampler<'image> {
-    fn from_image(page: &'image Image) -> Self {
-        let dims = (page.width(), page.height());
-        let transfer = page.transfer();
-        match page.pixels() {
-            Pixels::Rgba8(bytes) => Self::Rgba8 {
-                bytes,
-                width: dims.0 as usize,
-                transfer,
-            },
-            Pixels::Gray { full_range, planes } => {
-                let depth = planes.depth;
-                Self::Planar {
-                    width: dims.0 as usize,
-                    chroma_width: dims.0 as usize,
-                    chroma_height: dims.1 as usize,
-                    chroma_shift_x: 0,
-                    chroma_shift_y: 0,
-                    storage_max: color::max_storage_code(depth),
-                    alpha_normalization: color::depth_normalization(depth),
-                    transfer,
-                    conversion: color::gray_color_conversion(
-                        depth,
-                        *full_range,
-                    ),
-                    luma: &planes.planes[0],
-                    chroma: None,
-                    alpha: planes.alpha.as_ref(),
-                }
-            }
-            Pixels::Yuv { spec, planes } => {
-                let depth = planes.depth;
-                let (_, chroma_dims) =
-                    pixels::plane_dims(dims, spec.subsampling);
-                let (chroma_shift_x, chroma_shift_y) =
-                    match spec.subsampling {
-                        Subsampling::Yuv444 => (0_u32, 0_u32),
-                        Subsampling::Yuv422 => (1, 0),
-                        Subsampling::Yuv420 => (1, 1),
-                    };
-                let [luma, cb, cr] = &planes.planes;
-                Self::Planar {
-                    width: dims.0 as usize,
-                    chroma_width: chroma_dims.0 as usize,
-                    chroma_height: chroma_dims.1 as usize,
-                    chroma_shift_x,
-                    chroma_shift_y,
-                    storage_max: color::max_storage_code(depth),
-                    alpha_normalization: color::depth_normalization(depth),
-                    transfer,
-                    conversion: color::yuv_color_conversion(
-                        depth,
-                        spec.full_range,
-                        spec.matrix,
-                    ),
-                    luma,
-                    chroma: Some((cb, cr)),
-                    alpha: planes.alpha.as_ref(),
-                }
-            }
-        }
-    }
-
-    fn sample_srgb(&self, column: usize, row: usize) -> [f32; 4] {
-        match *self {
-            Self::Rgba8 {
-                bytes,
-                width,
-                transfer,
-            } => {
-                let offset = (row * width + column) * RGBA_BYTES_PER_PIXEL;
-                let [red, green, blue, alpha] = bytes
-                    .get(offset..offset + RGBA_BYTES_PER_PIXEL)
-                    .and_then(|pixel_bytes| pixel_bytes.try_into().ok())
-                    .unwrap_or([0, 0, 0, u8::MAX]);
-                let rgb = [red, green, blue].map(|channel| {
-                    apply_transfer(
-                        f32::from(channel) / color::R8_STORAGE_MAX,
-                        transfer,
-                    )
-                });
-                let alpha = f32::from(alpha) / color::R8_STORAGE_MAX;
-                [rgb[0], rgb[1], rgb[2], alpha]
-            }
-            Self::Planar {
-                width,
-                chroma_width,
-                chroma_height,
-                chroma_shift_x,
-                chroma_shift_y,
-                storage_max,
-                alpha_normalization,
-                transfer,
-                conversion,
-                luma,
-                chroma,
-                alpha,
-            } => {
-                let luma_index = row * width + column;
-                let luma_sample =
-                    luma.sample_f32(luma_index) / storage_max;
-                let (blue_chroma, red_chroma) =
-                    chroma.map_or((0.0, 0.0), |(cb, cr)| {
-                        let chroma_row = (row >> chroma_shift_y)
-                            .min(chroma_height.saturating_sub(1));
-                        let chroma_column = (column >> chroma_shift_x)
-                            .min(chroma_width.saturating_sub(1));
-                        let chroma_index =
-                            chroma_row * chroma_width + chroma_column;
-                        (
-                            cb.sample_f32(chroma_index) / storage_max,
-                            cr.sample_f32(chroma_index) / storage_max,
-                        )
-                    });
-                let rgb = conversion
-                    .apply([luma_sample, blue_chroma, red_chroma])
-                    .map(|value| {
-                        apply_transfer(value.clamp(0.0, 1.0), transfer)
-                    });
-                let alpha_unit = alpha.map_or(1.0, |plane| {
-                    (plane.sample_f32(luma_index) / storage_max
-                        * alpha_normalization)
-                        .clamp(0.0, 1.0)
-                });
-                [rgb[0], rgb[1], rgb[2], alpha_unit]
-            }
-        }
-    }
-}
-
 fn downsample_to_rgba8(page: &Image, target: (u32, u32)) -> Vec<u8> {
-    let source_width = page.width() as usize;
-    let source_height = page.height() as usize;
-    let target_width = target.0 as usize;
-    let target_height = target.1 as usize;
-    let sampler = SourceSampler::from_image(page);
-    let mut rgba = Vec::with_capacity(
-        target_width * target_height * RGBA_BYTES_PER_PIXEL,
-    );
+    use crate::image::pixels::Depth;
 
-    for target_y in 0..target_height {
-        let (row_start, row_end) =
-            box_span(target_y, source_height, target_height);
-        let row_samples = axis_samples(row_start, row_end);
-        for target_x in 0..target_width {
-            let (column_start, column_end) =
-                box_span(target_x, source_width, target_width);
-            let column_samples = axis_samples(column_start, column_end);
-            let mut channel_sums = [0.0_f32; 4];
-            let mut sample_count = 0_u32;
-            for sample_row in row_samples.into_iter().flatten() {
-                for sample_column in column_samples.into_iter().flatten() {
-                    let pixel =
-                        sampler.sample_srgb(sample_column, sample_row);
-                    for (sum_slot, value) in
-                        channel_sums.iter_mut().zip(pixel)
-                    {
-                        *sum_slot += value;
+    let source_dims = (page.width() as usize, page.height() as usize);
+    let target_dims = (target.0 as usize, target.1 as usize);
+    let transfer = page.transfer();
+
+    match (page.pixels(), transfer) {
+        (Pixels::Rgba8(bytes), _) => {
+            downsample_grid(source_dims, target_dims, |rows, columns| {
+                let mut channel_sums = [0_u32; RGBA_BYTES_PER_PIXEL];
+                for &row in rows.as_slice() {
+                    for &column in columns.as_slice() {
+                        let offset = (row * source_dims.0 + column)
+                            * RGBA_BYTES_PER_PIXEL;
+                        let pixel = bytes
+                            .get(offset..offset + RGBA_BYTES_PER_PIXEL)
+                            .and_then(|slice| {
+                                <[u8; RGBA_BYTES_PER_PIXEL]>::try_from(
+                                    slice,
+                                )
+                                .ok()
+                            })
+                            .unwrap_or([0, 0, 0, u8::MAX]);
+                        for (sum, value) in channel_sums.iter_mut().zip(pixel)
+                        {
+                            *sum += u32::from(value);
+                        }
                     }
-                    sample_count += 1;
                 }
+                match transfer {
+                    Transfer::Srgb => {
+                        let sample_count =
+                            u32::from(rows.count) * u32::from(columns.count);
+                        channel_sums
+                            .map(|sum| average_u8(sum, sample_count))
+                    }
+                    Transfer::Pq => {
+                        let divisor = f32::from(rows.count)
+                            * f32::from(columns.count)
+                            * color::R8_STORAGE_MAX;
+                        let [red, green, blue, alpha] =
+                            channel_sums.map(|sum| {
+                                f32::from(u16::try_from(sum).unwrap_or(0))
+                                    / divisor
+                            });
+                        [
+                            color::pq_to_srgb_channel(red),
+                            color::pq_to_srgb_channel(green),
+                            color::pq_to_srgb_channel(blue),
+                            alpha,
+                        ]
+                        .map(quantize_unit)
+                    }
+                }
+            })
+        }
+        (Pixels::Gray { full_range: true, planes }, Transfer::Srgb)
+            if planes.depth == Depth::D8
+                && planes.alpha.is_none()
+                && let Plane::U8(luma) = &planes.planes[0] =>
+        {
+            downsample_grid(source_dims, target_dims, |rows, columns| {
+                let sum = sum_plane(luma, source_dims.0, rows, columns);
+                let sample_count =
+                    u32::from(rows.count) * u32::from(columns.count);
+                let gray = average_u8(sum, sample_count);
+                [gray, gray, gray, u8::MAX]
+            })
+        }
+        (Pixels::Gray { full_range, planes }, _) => downsample_planar(
+            page,
+            target_dims,
+            color::gray_color_conversion(planes.depth, *full_range),
+            &planes.planes[0],
+            None,
+            planes.alpha.as_ref(),
+        ),
+        (Pixels::Yuv { spec, planes }, _) => {
+            let [luma, cb, cr] = &planes.planes;
+            downsample_planar(
+                page,
+                target_dims,
+                color::yuv_color_conversion(
+                    planes.depth,
+                    spec.full_range,
+                    spec.matrix,
+                ),
+                luma,
+                Some((cb, cr, spec.subsampling)),
+                planes.alpha.as_ref(),
+            )
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AxisSamples {
+    positions: [usize; MAX_SAMPLES_PER_AXIS],
+    count: u8,
+}
+
+impl AxisSamples {
+    #[expect(
+        clippy::integer_division,
+        clippy::cast_possible_truncation,
+        reason = "box downsampling uses integer grid coordinates and at most MAX_SAMPLES_PER_AXIS samples"
+    )]
+    fn for_box(
+        target_index: usize,
+        source_extent: usize,
+        target_extent: usize,
+    ) -> Self {
+        let start = target_index * source_extent / target_extent;
+        let end = ((target_index + 1) * source_extent)
+            .div_ceil(target_extent)
+            .max(start + 1)
+            .min(source_extent);
+        let span = end.saturating_sub(start);
+        let mut positions = [0_usize; MAX_SAMPLES_PER_AXIS];
+        let count = if span <= MAX_SAMPLES_PER_AXIS {
+            for (offset, slot) in
+                positions.iter_mut().take(span).enumerate()
+            {
+                *slot = start + offset;
             }
-            let sample_divisor =
-                f32::from(u16::try_from(sample_count).unwrap_or(1));
-            for channel in channel_sums {
-                rgba.push(quantize_unit(channel / sample_divisor));
+            span as u8
+        } else {
+            for (offset, slot) in positions.iter_mut().enumerate() {
+                *slot = start
+                    + (offset * 2 + 1) * span / (MAX_SAMPLES_PER_AXIS * 2);
             }
+            MAX_SAMPLES_PER_AXIS as u8
+        };
+        Self { positions, count }
+    }
+
+    fn as_slice(&self) -> &[usize] {
+        self.positions.get(..usize::from(self.count)).unwrap_or(&[])
+    }
+
+    fn shifted(self, shift: u32, extent: usize) -> Self {
+        let max_index = extent.saturating_sub(1);
+        Self {
+            positions: self
+                .positions
+                .map(|index| (index >> shift).min(max_index)),
+            count: self.count,
+        }
+    }
+}
+
+fn downsample_grid(
+    source_dims: (usize, usize),
+    target_dims: (usize, usize),
+    mut sample_box: impl FnMut(
+        AxisSamples,
+        AxisSamples,
+    ) -> [u8; RGBA_BYTES_PER_PIXEL],
+) -> Vec<u8> {
+    let column_samples: Vec<AxisSamples> = (0..target_dims.0)
+        .map(|target_x| {
+            AxisSamples::for_box(target_x, source_dims.0, target_dims.0)
+        })
+        .collect();
+    let mut rgba = Vec::with_capacity(
+        target_dims.0 * target_dims.1 * RGBA_BYTES_PER_PIXEL,
+    );
+    for target_y in 0..target_dims.1 {
+        let rows =
+            AxisSamples::for_box(target_y, source_dims.1, target_dims.1);
+        for &columns in &column_samples {
+            rgba.extend_from_slice(&sample_box(rows, columns));
         }
     }
     rgba
@@ -309,46 +293,118 @@ fn downsample_to_rgba8(page: &Image, target: (u32, u32)) -> Vec<u8> {
 
 #[expect(
     clippy::integer_division,
-    reason = "box downsampling uses integer grid coordinates"
+    clippy::cast_possible_truncation,
+    reason = "averaged u8 sum fits u8 after dividing by positive count"
 )]
-fn box_span(
-    index: usize,
-    source_len: usize,
-    target_len: usize,
-) -> (usize, usize) {
-    let start = index * source_len / target_len;
-    let end = ((index + 1) * source_len)
-        .div_ceil(target_len)
-        .max(start + 1)
-        .min(source_len);
-    (start, end)
+fn average_u8(sum: u32, sample_count: u32) -> u8 {
+    let sample_count = sample_count.max(1);
+    ((sum + sample_count / 2) / sample_count) as u8
+}
+
+fn sum_plane<Sample>(
+    samples: &[Sample],
+    width: usize,
+    rows: AxisSamples,
+    columns: AxisSamples,
+) -> u32
+where
+    Sample: Copy + Into<u32>,
+{
+    let mut sum = 0_u32;
+    for &row in rows.as_slice() {
+        for &column in columns.as_slice() {
+            sum += samples
+                .get(row * width + column)
+                .copied()
+                .map_or(0, Into::into);
+        }
+    }
+    sum
 }
 
 #[expect(
-    clippy::integer_division,
-    reason = "box downsampling uses integer grid coordinates"
+    clippy::cast_precision_loss,
+    reason = "at most 16 u16 samples sum to <= 1_048_560, exact in f32"
 )]
-fn axis_samples(
-    start: usize,
-    end: usize,
-) -> [Option<usize>; MAX_SAMPLES_PER_AXIS] {
-    let span = end.saturating_sub(start);
-    let mut sample_positions = [None; MAX_SAMPLES_PER_AXIS];
-    if span <= MAX_SAMPLES_PER_AXIS {
-        for (offset, slot) in
-            sample_positions.iter_mut().take(span).enumerate()
-        {
-            *slot = Some(start + offset);
-        }
-    } else {
-        for (index, slot) in sample_positions.iter_mut().enumerate() {
-            *slot = Some(
-                start
-                    + (index * 2 + 1) * span / (MAX_SAMPLES_PER_AXIS * 2),
-            );
-        }
-    }
-    sample_positions
+fn average_plane(
+    plane: &Plane,
+    width: usize,
+    rows: AxisSamples,
+    columns: AxisSamples,
+) -> f32 {
+    let sum = match plane {
+        Plane::U8(samples) => sum_plane(samples, width, rows, columns),
+        Plane::U16(samples) => sum_plane(samples, width, rows, columns),
+    };
+    (sum as f32) / (f32::from(rows.count) * f32::from(columns.count))
+}
+
+fn downsample_planar(
+    page: &Image,
+    target_dims: (usize, usize),
+    conversion: Transform,
+    luma: &Plane,
+    chroma: Option<(&Plane, &Plane, Subsampling)>,
+    alpha: Option<&Plane>,
+) -> Vec<u8> {
+    let source_dims = (page.width() as usize, page.height() as usize);
+    let depth = page.pixels().depth();
+    let storage_max = color::max_storage_code(depth);
+    let alpha_normalization = color::depth_normalization(depth);
+    let transfer = page.transfer();
+    let chroma_layout = chroma.map(|(cb, cr, subsampling)| {
+        let (_, chroma_dims) =
+            pixels::plane_dims((page.width(), page.height()), subsampling);
+        let (shift_x, shift_y) = match subsampling {
+            Subsampling::Yuv444 => (0_u32, 0_u32),
+            Subsampling::Yuv422 => (1, 0),
+            Subsampling::Yuv420 => (1, 1),
+        };
+        (
+            cb,
+            cr,
+            chroma_dims.0 as usize,
+            chroma_dims.1 as usize,
+            shift_x,
+            shift_y,
+        )
+    });
+    downsample_grid(source_dims, target_dims, |rows, columns| {
+        let luma_unit =
+            average_plane(luma, source_dims.0, rows, columns) / storage_max;
+        let (blue_chroma, red_chroma) = chroma_layout.map_or(
+            (0.0, 0.0),
+            |(cb, cr, chroma_width, chroma_height, shift_x, shift_y)| {
+                let chroma_rows = rows.shifted(shift_y, chroma_height);
+                let chroma_columns =
+                    columns.shifted(shift_x, chroma_width);
+                (
+                    average_plane(
+                        cb,
+                        chroma_width,
+                        chroma_rows,
+                        chroma_columns,
+                    ) / storage_max,
+                    average_plane(
+                        cr,
+                        chroma_width,
+                        chroma_rows,
+                        chroma_columns,
+                    ) / storage_max,
+                )
+            },
+        );
+        let rgb = conversion
+            .apply([luma_unit, blue_chroma, red_chroma])
+            .map(|value| apply_transfer(value.clamp(0.0, 1.0), transfer));
+        let alpha_unit = alpha.map_or(1.0, |plane| {
+            (average_plane(plane, source_dims.0, rows, columns)
+                / storage_max
+                * alpha_normalization)
+                .clamp(0.0, 1.0)
+        });
+        [rgb[0], rgb[1], rgb[2], alpha_unit].map(quantize_unit)
+    })
 }
 
 fn apply_transfer(channel: f32, transfer: Transfer) -> f32 {
@@ -490,6 +546,42 @@ mod tests {
                 .expect("decoded gray10 webp");
         assert_eq!(dims, (THUMB_EDGE, 96));
         assert_rgba_close(&rgba, [255, 255, 255, 128], 4);
+    }
+
+    #[test]
+    fn downsample_handles_srgb_rgba8_and_gray8_with_integer_rounding() {
+        let rgba_pixels = vec![
+            0, 100, 200, 255,
+            10, 100, 201, 255,
+            20, 101, 202, 128,
+            30, 101, 203, 127,
+        ]
+        .into_boxed_slice();
+        let rgba_page = Image::rgba(
+            2,
+            2,
+            Format::Png,
+            Transfer::Srgb,
+            rgba_pixels,
+        )
+        .expect("rgba8 page");
+        assert_eq!(
+            downsample_to_rgba8(&rgba_page, (1, 1)),
+            vec![15, 101, 202, 191]
+        );
+
+        let gray_page = Image::gray_u8(
+            2,
+            2,
+            Format::Jpeg,
+            Transfer::Srgb,
+            vec![0, 50, 100, 200].into_boxed_slice(),
+        )
+        .expect("gray8 page");
+        assert_eq!(
+            downsample_to_rgba8(&gray_page, (1, 1)),
+            vec![88, 88, 88, 255]
+        );
     }
 
     fn dimension_strategy() -> impl Strategy<Value = u32> {

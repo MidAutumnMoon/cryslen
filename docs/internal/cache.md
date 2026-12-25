@@ -2,7 +2,7 @@
 
 ## Roles and layout
 
-- Two VRAM roles (`Thumb`, `Page`), `WorkPlan` construction, and sliding-window retention (`Page` ±8, `Thumb` ±64) live in `src/app/reading.rs`; slot storage and `retain` live in `src/render/cache.rs` (`SlotTable<Item>`), GPU upload in `src/render/textures.rs`, rendering in `src/render/frame.rs`, and box downsampling in `src/image/resample.rs`.
+- Two VRAM roles (`Thumb`, `Page`), `WorkPlan` construction, and sliding-window retention (`Page` ±12, `Thumb` ±64) live in `src/app/reading.rs`; slot storage and `retain` live in `src/render/cache.rs` (`SlotTable<Item>`), GPU upload in `src/render/textures.rs`, rendering in `src/render/frame.rs`, and box downsampling in `src/image/resample.rs`.
 - Layout and status use `PageInfo` (`dims`, `format`), so promoting `Thumb` to `Page` keeps spread pairing unchanged.
 - Only thumbnails persist to disk (frame 0 for animated pages).
 
@@ -14,8 +14,8 @@
 
 ## Decode pool (`src/book/loader.rs`)
 
-- In-process worker pool (`DecodePool`) over a strict 3-tier `WorkPlan`: `current` preempts `lookahead`, which preempts background `thumb_anchor` warmup.
-- Preemption cancels lower-tier decodes cooperatively (`src/image/decode/jxl.rs`), leaving canceled pages unfaulted; workers purge mimalloc arenas and flush dirty thumbs on exit.
+- In-process worker pool (`DecodePool`) over a strict 3-tier `WorkPlan`: `current` preempts `lookahead`, which preempts background `thumb_anchor` warmup. `Current` scales across CPU threads; `lookahead` and `thumb` decode single-threaded per worker.
+- Preemption cancels lower-tier decodes cooperatively (`src/image/decode/jxl.rs`), leaving canceled JXL pages unfaulted. Finished decodes still publish if in plan and record missing thumbs, deferring `redb` flushes on `current` or canceled jobs; workers purge mimalloc arenas and flush dirty thumbs on exit.
 - Decoded pages clamp to `MAX_TEXTURE_SIZE` (`resample::clamp_to_max_edge`) and publish directly to `Role::Page`; `Thumb` generation derives off the critical path via `resample::derive_thumb`.
 
 ## Presentation and input

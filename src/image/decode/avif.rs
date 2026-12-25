@@ -302,7 +302,7 @@ unsafe fn copy_plane<Sample>(
     height: u32,
 ) -> eros::Result<Box<[Sample]>>
 where
-    Sample: Copy + Default + Pod,
+    Sample: Copy + Pod,
 {
     if plane_pointer.is_null() {
         eros::bail!("avif: missing plane");
@@ -317,16 +317,22 @@ where
     if width == 0 || height == 0 {
         return Ok(Box::new([]));
     }
-    let mut samples = vec![Sample::default(); width * height];
-    // SAFETY: `plane_pointer` holds `height` live rows at `row_stride >= row_bytes`.
+    let sample_count = width * height;
+    let mut samples = Vec::<Sample>::with_capacity(sample_count);
+    // SAFETY: `plane_pointer` holds `height` live rows at `row_stride >= row_bytes`,
+    // and `samples` has capacity for `sample_count * size_of::<Sample>() == row_bytes * height` bytes.
     unsafe {
         copy_strided_bytes(
             plane_pointer,
             row_stride,
             row_bytes,
             height,
-            bytemuck::cast_slice_mut(&mut samples),
+            samples.as_mut_ptr().cast::<u8>(),
         );
+    }
+    // SAFETY: `copy_strided_bytes` wrote every byte of the `sample_count` `Pod` elements.
+    unsafe {
+        samples.set_len(sample_count);
     }
     Ok(samples.into_boxed_slice())
 }
@@ -334,32 +340,37 @@ where
 /// # Safety
 ///
 /// `plane_pointer` must hold `height` live rows at `row_stride`, each at
-/// least `row_bytes` wide, and `target.len() == row_bytes * height`.
+/// least `row_bytes` wide, and `target` must be valid for writes of
+/// `row_bytes * height` bytes without overlapping `plane_pointer`.
 unsafe fn copy_strided_bytes(
     plane_pointer: *const u8,
     row_stride: usize,
     row_bytes: usize,
     height: usize,
-    target: &mut [u8],
+    target: *mut u8,
 ) {
-    use std::slice;
+    use std::ptr;
 
     if row_stride == row_bytes {
-        // SAFETY: `row_stride == row_bytes` means all rows are contiguous.
-        let source = unsafe {
-            slice::from_raw_parts(plane_pointer, row_bytes * height)
-        };
-        target.copy_from_slice(source);
+        // SAFETY: `row_stride == row_bytes` means all rows are contiguous and non-overlapping.
+        unsafe {
+            ptr::copy_nonoverlapping(
+                plane_pointer,
+                target,
+                row_bytes * height,
+            );
+        }
         return;
     }
-    for (row, target_row) in target.chunks_exact_mut(row_bytes).enumerate()
-    {
-        // SAFETY: `row < height`, so the row pointer stays within the allocated plane.
-        let row_pointer = unsafe { plane_pointer.add(row * row_stride) };
-        // SAFETY: each row holds `row_bytes` live sample bytes.
-        let source =
-            unsafe { slice::from_raw_parts(row_pointer, row_bytes) };
-        target_row.copy_from_slice(source);
+    for row in 0..height {
+        // SAFETY: `row < height`, so the source row stays within the allocated plane.
+        let source_row = unsafe { plane_pointer.add(row * row_stride) };
+        // SAFETY: `row < height`, so the target row stays within `row_bytes * height` bytes.
+        let target_row = unsafe { target.add(row * row_bytes) };
+        // SAFETY: both row spans are live, non-overlapping, and hold `row_bytes` bytes.
+        unsafe {
+            ptr::copy_nonoverlapping(source_row, target_row, row_bytes);
+        }
     }
 }
 
