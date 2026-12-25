@@ -1,10 +1,7 @@
-//! In-process 3-tier decode pool (`Current > Lookahead > Thumb`) and native cache.
+//! In-process 3-tier decode pool (`Current > Lookahead > Thumb`).
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::collections::HashMap;
 use std::collections::HashSet;
-use std::collections::VecDeque;
 use std::fmt::Display;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -24,41 +21,29 @@ use crate::book::catalog::Direction;
 use crate::book::source::Source;
 use crate::book::thumbs::ThumbHandle;
 use crate::image::pixels::Image;
-use crate::image::pixels::ImageLimits;
-use crate::image::pixels::TargetRole;
 
 const DEFAULT_CPU_THREADS: usize = 2;
-
-const NATIVE_CACHE_CAP_BYTES: usize = 320 * 1024 * 1024;
-const NATIVE_CACHE_MAX_ENTRIES: usize = 8;
 
 const THUMB_WARM_AHEAD_PAGES: usize = 256;
 const THUMB_WARM_BEHIND_PAGES: usize = 32;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Request {
-    pub page: usize,
-    pub role: TargetRole,
-}
-
 /// Three-tier demand plan passed from `Reading` to [`DecodePool`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkPlan {
-    pub current: Vec<Request>,
+    pub current: Vec<usize>,
     pub lookahead: Vec<usize>,
     pub thumb_anchor: Option<(usize, Direction)>,
 }
 
+impl WorkPlan {
+    fn contains(&self, page: usize) -> bool {
+        self.current.contains(&page) || self.lookahead.contains(&page)
+    }
+}
+
 pub enum PageEvent {
-    Ready {
-        page: usize,
-        role: TargetRole,
-        image: Arc<Image>,
-    },
-    Failed {
-        page: usize,
-        fault: String,
-    },
+    Ready { page: usize, image: Arc<Image> },
+    Failed { page: usize, fault: String },
 }
 
 pub struct DecodePool {
@@ -71,7 +56,7 @@ impl DecodePool {
     pub fn start(
         source: Arc<Source>,
         thumbs: Option<Arc<ThumbHandle>>,
-        limits: ImageLimits,
+        max_texture_edge: u32,
         initial_plan: WorkPlan,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
@@ -84,7 +69,7 @@ impl DecodePool {
         let shared = Arc::new(Shared {
             source,
             thumbs,
-            limits,
+            max_texture_edge,
             budget,
             state: Mutex::new(BookState::new(initial_plan)),
             wake: Condvar::new(),
@@ -161,51 +146,6 @@ fn available_parallelism() -> NonZeroUsize {
         .unwrap_or(NonZeroUsize::MIN)
 }
 
-#[derive(Default)]
-struct NativeCache {
-    total_bytes: usize,
-    entries: HashMap<usize, Arc<Image>>,
-    order: VecDeque<usize>,
-}
-
-impl NativeCache {
-    fn get(&mut self, page: usize) -> Option<Arc<Image>> {
-        let image = self.entries.get(&page).map(Arc::clone)?;
-        self.touch(page);
-        Some(image)
-    }
-
-    fn insert(&mut self, page: usize, image: Arc<Image>) {
-        let bytes = image.resident_bytes();
-        if bytes > NATIVE_CACHE_CAP_BYTES {
-            return;
-        }
-        if let Some(previous) = self.entries.insert(page, image) {
-            self.total_bytes =
-                self.total_bytes.saturating_sub(previous.resident_bytes());
-        }
-        self.total_bytes = self.total_bytes.saturating_add(bytes);
-        self.touch(page);
-        while self.total_bytes > NATIVE_CACHE_CAP_BYTES
-            || self.entries.len() > NATIVE_CACHE_MAX_ENTRIES
-        {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(removed) = self.entries.remove(&oldest) {
-                self.total_bytes = self
-                    .total_bytes
-                    .saturating_sub(removed.resident_bytes());
-            }
-        }
-    }
-
-    fn touch(&mut self, page: usize) {
-        self.order.retain(|cached_page| *cached_page != page);
-        self.order.push_back(page);
-    }
-}
-
 #[derive(Clone, Copy)]
 struct ThreadBudget {
     cpu_threads: NonZeroUsize,
@@ -277,24 +217,14 @@ impl PageJob {
     }
 }
 
-fn plan_contains(plan: &WorkPlan, request: Request) -> bool {
-    plan.current.contains(&request)
-        || (request.role == TargetRole::Fit
-            && plan.lookahead.contains(&request.page))
-}
-
 struct BookState {
     plan: WorkPlan,
     work_updated_at: Instant,
-    /// Requests already handed over since they last entered the plan.
-    served: HashSet<Request>,
+    /// Pages already handed over since they last entered the plan.
+    served: HashSet<usize>,
     /// Pages whose first failure settled them for the session.
     failed: HashSet<usize>,
-    /// Pages that must not produce `TargetRole::Full` (animated pages or
-    /// failed `Full` derivations).
-    skip_full: HashSet<usize>,
     in_flight: BTreeMap<usize, InFlight>,
-    native_cache: NativeCache,
     stopped: bool,
 }
 
@@ -305,30 +235,13 @@ impl BookState {
             work_updated_at: Instant::now(),
             served: HashSet::new(),
             failed: HashSet::new(),
-            skip_full: HashSet::new(),
             in_flight: BTreeMap::new(),
-            native_cache: NativeCache::default(),
             stopped: false,
         }
     }
 
-    fn is_unsettled(&self, request: Request) -> bool {
-        let skipped = request.role == TargetRole::Full
-            && self.skip_full.contains(&request.page);
-        !(self.served.contains(&request)
-            || self.failed.contains(&request.page)
-            || skipped)
-    }
-
-    fn is_unsettled_fit(&self, page: usize) -> bool {
-        self.is_unsettled(Request {
-            page,
-            role: TargetRole::Fit,
-        })
-    }
-
-    fn plan_contains_current_page(&self, page: usize) -> bool {
-        self.plan.current.iter().any(|request| request.page == page)
+    fn is_unsettled(&self, page: usize) -> bool {
+        !(self.served.contains(&page) || self.failed.contains(&page))
     }
 
     fn active_plan_tier(
@@ -339,14 +252,14 @@ impl BookState {
             .plan
             .current
             .iter()
-            .any(|&request| self.is_unsettled(request))
+            .any(|&page| self.is_unsettled(page))
         {
             Some(JobTier::Current)
         } else if self
             .plan
             .lookahead
             .iter()
-            .any(|&page| self.is_unsettled_fit(page))
+            .any(|&page| self.is_unsettled(page))
         {
             Some(JobTier::Lookahead)
         } else if self.plan.thumb_anchor.is_some() && thumbs.is_some() {
@@ -362,16 +275,11 @@ impl BookState {
             .any(|job| job.tier == tier && job.is_active())
     }
 
-    fn wants_unserved(&self, page: usize, role: TargetRole) -> bool {
-        let request = Request { page, role };
-        plan_contains(&self.plan, request) && self.is_unsettled(request)
-    }
-
-    fn claim_publish(&mut self, page: usize, role: TargetRole) -> bool {
-        if !self.wants_unserved(page, role) {
+    fn claim_publish(&mut self, page: usize) -> bool {
+        if !self.plan.contains(page) || !self.is_unsettled(page) {
             return false;
         }
-        self.served.insert(Request { page, role });
+        self.served.insert(page);
         true
     }
 
@@ -381,13 +289,13 @@ impl BookState {
         thumbs: Option<&ThumbHandle>,
     ) {
         self.work_updated_at = Instant::now();
-        self.served.retain(|&request| plan_contains(&plan, request));
+        self.served.retain(|&page| plan.contains(page));
         self.plan = plan;
         let active_tier = self.active_plan_tier(thumbs);
         for (&page, job) in &self.in_flight {
             let keep = match active_tier {
                 Some(JobTier::Current) => {
-                    self.plan_contains_current_page(page)
+                    self.plan.current.contains(&page)
                 }
                 Some(JobTier::Lookahead) => {
                     self.plan.lookahead.contains(&page)
@@ -446,32 +354,22 @@ impl BookState {
                 && !thumbs.has(page)
                 && source.is_ready(page)
         };
+        let forward = |span: usize| {
+            anchor.saturating_add(1)
+                ..=anchor.saturating_add(span).min(page_count - 1)
+        };
+        let backward =
+            |span: usize| (anchor.saturating_sub(span)..anchor).rev();
         match direction {
             Direction::Forward => {
-                let mut forward_ahead = anchor.saturating_add(1)
-                    ..=anchor
-                        .saturating_add(THUMB_WARM_AHEAD_PAGES)
-                        .min(page_count - 1);
-                let mut backward_behind = (anchor
-                    .saturating_sub(THUMB_WARM_BEHIND_PAGES)
-                    ..anchor)
-                    .rev();
-                forward_ahead
-                    .find(is_eligible)
-                    .or_else(|| backward_behind.find(is_eligible))
+                forward(THUMB_WARM_AHEAD_PAGES).find(is_eligible).or_else(
+                    || backward(THUMB_WARM_BEHIND_PAGES).find(is_eligible),
+                )
             }
             Direction::Backward => {
-                let mut backward_ahead = (anchor
-                    .saturating_sub(THUMB_WARM_AHEAD_PAGES)
-                    ..anchor)
-                    .rev();
-                let mut forward_behind = anchor.saturating_add(1)
-                    ..=anchor
-                        .saturating_add(THUMB_WARM_BEHIND_PAGES)
-                        .min(page_count - 1);
-                backward_ahead
-                    .find(is_eligible)
-                    .or_else(|| forward_behind.find(is_eligible))
+                backward(THUMB_WARM_AHEAD_PAGES).find(is_eligible).or_else(
+                    || forward(THUMB_WARM_BEHIND_PAGES).find(is_eligible),
+                )
             }
         }
     }
@@ -482,14 +380,13 @@ impl BookState {
         thumbs: Option<&ThumbHandle>,
         budget: ThreadBudget,
     ) -> Option<PageJob> {
-        let mut current_pages = Vec::new();
-        for &request in &self.plan.current {
-            if self.is_unsettled(request)
-                && !current_pages.contains(&request.page)
-            {
-                current_pages.push(request.page);
-            }
-        }
+        let current_pages: Vec<usize> = self
+            .plan
+            .current
+            .iter()
+            .copied()
+            .filter(|&page| self.is_unsettled(page))
+            .collect();
         if let Some(&page) = current_pages.iter().find(|&&page| {
             !self.in_flight.contains_key(&page) && source.is_ready(page)
         }) {
@@ -514,7 +411,7 @@ impl BookState {
         }
 
         if let Some(&page) = self.plan.lookahead.iter().find(|&&page| {
-            self.is_unsettled_fit(page)
+            self.is_unsettled(page)
                 && !self.in_flight.contains_key(&page)
                 && source.is_ready(page)
         }) {
@@ -528,7 +425,7 @@ impl BookState {
             .plan
             .lookahead
             .iter()
-            .any(|&page| self.is_unsettled_fit(page))
+            .any(|&page| self.is_unsettled(page))
             || self.has_active_tier(JobTier::Lookahead);
         if lookahead_active {
             return None;
@@ -552,7 +449,7 @@ impl BookState {
 struct Shared {
     source: Arc<Source>,
     thumbs: Option<Arc<ThumbHandle>>,
-    limits: ImageLimits,
+    max_texture_edge: u32,
     budget: ThreadBudget,
     state: Mutex<BookState>,
     wake: Condvar,
@@ -621,77 +518,12 @@ impl Shared {
         }
     }
 
-    fn derive_for<'source>(
-        &self,
-        page: usize,
-        role: TargetRole,
-        source: &'source Image,
-        threads: usize,
-    ) -> Option<Cow<'source, Image>> {
-        use crate::image::resample;
-
-        let started = Instant::now();
-        match resample::derive(source, role, self.limits, threads) {
-            Ok(derived) => {
-                tracing::debug!(
-                    page,
-                    ?role,
-                    threads,
-                    elapsed = ?started.elapsed(),
-                    "derived"
-                );
-                Some(derived)
-            }
-            Err(fault) => {
-                match role {
-                    TargetRole::Full => {
-                        self.state.lock().skip_full.insert(page);
-                    }
-                    TargetRole::Fit => {
-                        self.record_failure(page, &fault);
-                    }
-                }
-                None
-            }
-        }
-    }
-
     fn emit(&self, event: PageEvent) {
         if self.events.send(event).is_err() {
             self.stop();
             return;
         }
         (self.ui_wake)();
-    }
-
-    fn deliver(
-        &self,
-        job: &PageJob,
-        role: TargetRole,
-        image: Arc<Image>,
-        native_cache_hit: bool,
-        started: Instant,
-    ) {
-        if !self.state.lock().claim_publish(job.page, role) {
-            return;
-        }
-        tracing::debug!(
-            page = job.page,
-            ?role,
-            width = image.width(),
-            height = image.height(),
-            animated = image.animated(),
-            tier = ?job.tier,
-            native_cache_hit,
-            waited = ?job.requested_at.elapsed(),
-            elapsed = ?started.elapsed(),
-            "served"
-        );
-        self.emit(PageEvent::Ready {
-            page: job.page,
-            role,
-            image,
-        });
     }
 
     fn record_failure(&self, page: usize, error: &dyn Display) {
@@ -702,16 +534,6 @@ impl Shared {
             });
         }
     }
-
-    fn read_source(&self, page: usize) -> Option<Arc<[u8]>> {
-        match self.source.bytes(page) {
-            Ok(bytes) => Some(bytes),
-            Err(error) => {
-                self.record_failure(page, &error);
-                None
-            }
-        }
-    }
 }
 
 fn decode_page_source(shared: &Shared, job: &PageJob) -> Option<Image> {
@@ -720,7 +542,13 @@ fn decode_page_source(shared: &Shared, job: &PageJob) -> Option<Image> {
     use crate::image::decode::codec::DecodeOutcome;
 
     let page = job.page;
-    let bytes = shared.read_source(page)?;
+    let bytes = match shared.source.bytes(page) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            shared.record_failure(page, &error);
+            return None;
+        }
+    };
     let Some(name) = shared.source.name(page) else {
         shared.record_failure(page, &"no such page");
         return None;
@@ -756,34 +584,7 @@ fn decode_page_source(shared: &Shared, job: &PageJob) -> Option<Image> {
     Some(decoded)
 }
 
-fn load_or_decode(
-    shared: &Shared,
-    job: &PageJob,
-) -> Option<(Arc<Image>, bool)> {
-    let cached = shared.state.lock().native_cache.get(job.page);
-    if let Some(cached) = cached {
-        return Some((cached, true));
-    }
-    decode_page_source(shared, job)
-        .map(|decoded| (Arc::new(decoded), false))
-}
-
-fn into_shared_image(
-    derived: Cow<'_, Image>,
-    backing: &Arc<Image>,
-) -> Arc<Image> {
-    match derived {
-        Cow::Borrowed(_) => Arc::clone(backing),
-        Cow::Owned(owned) => Arc::new(owned),
-    }
-}
-
-fn record_missing_thumb(
-    shared: &Shared,
-    job: &PageJob,
-    image: &Image,
-    threads: usize,
-) {
+fn record_missing_thumb(shared: &Shared, job: &PageJob, image: &Image) {
     use crate::image::resample;
 
     let Some(thumbs) = &shared.thumbs else {
@@ -792,7 +593,7 @@ fn record_missing_thumb(
     if thumbs.has(job.page) || job.is_canceled() {
         return;
     }
-    match resample::derive_thumb(image, threads) {
+    match resample::derive_thumb(image) {
         Ok(thumb) if !job.is_canceled() => thumbs.record(job.page, thumb),
         Ok(_) => {}
         Err(error) => {
@@ -802,77 +603,47 @@ fn record_missing_thumb(
 }
 
 fn produce_page(shared: &Shared, job: &PageJob) {
-    const ATTACHED_THUMB_THREADS: usize = 1;
+    use crate::image::resample;
 
     let started = Instant::now();
     let page = job.page;
-    let is_thumb = job.tier == JobTier::Thumb;
-    let Some((native, native_cache_hit)) = load_or_decode(shared, job)
-    else {
+    let Some(decoded) = decode_page_source(shared, job) else {
         return;
     };
     if job.is_canceled() {
         return;
     }
 
-    let (want_full, want_fit) = {
-        let mut state = shared.state.lock();
-        if native.animated() {
-            state.skip_full.insert(page);
+    let image = match resample::clamp_to_max_edge(
+        decoded,
+        shared.max_texture_edge,
+    ) {
+        Ok(image) => Arc::new(image),
+        Err(fault) => {
+            shared.record_failure(page, &fault);
+            return;
         }
-        let want_full = state.wants_unserved(page, TargetRole::Full);
-        let want_fit = state.wants_unserved(page, TargetRole::Fit);
-        if !native_cache_hit
-            && !native.animated()
-            && (!is_thumb || want_full || want_fit)
-        {
-            state.native_cache.insert(page, Arc::clone(&native));
-        }
-        drop(state);
-        (want_full, want_fit)
     };
-    if !want_full && !want_fit {
-        if is_thumb {
-            record_missing_thumb(shared, job, &native, job.threads);
-        }
-        return;
-    }
 
-    if want_full
-        && let Some(full) =
-            shared.derive_for(page, TargetRole::Full, &native, job.threads)
-    {
-        shared.deliver(
-            job,
-            TargetRole::Full,
-            into_shared_image(full, &native),
-            native_cache_hit,
-            started,
+    let published = shared.state.lock().claim_publish(page);
+    if published {
+        tracing::debug!(
+            page,
+            width = image.width(),
+            height = image.height(),
+            animated = image.animated(),
+            tier = ?job.tier,
+            waited = ?job.requested_at.elapsed(),
+            elapsed = ?started.elapsed(),
+            "served"
         );
+        shared.emit(PageEvent::Ready {
+            page,
+            image: Arc::clone(&image),
+        });
     }
-
-    if job.is_canceled() {
-        return;
-    }
-
-    if want_fit
-        && let Some(fit) =
-            shared.derive_for(page, TargetRole::Fit, &native, job.threads)
-    {
-        let fit_image = into_shared_image(fit, &native);
-        shared.deliver(
-            job,
-            TargetRole::Fit,
-            Arc::clone(&fit_image),
-            native_cache_hit,
-            started,
-        );
-        record_missing_thumb(
-            shared,
-            job,
-            &fit_image,
-            ATTACHED_THUMB_THREADS,
-        );
+    if published || job.tier == JobTier::Thumb {
+        record_missing_thumb(shared, job, &image);
     }
 }
 
@@ -913,7 +684,7 @@ mod tests {
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/two_pages.7z"
     );
-    const UNSCALED_FIT_EDGE: u32 = 16;
+    const UNSCALED_EDGE: u32 = 16;
 
     fn temp_thumbs(
         path: &Path,
@@ -945,20 +716,6 @@ mod tests {
         (dir, source)
     }
 
-    fn request_fit(page: usize) -> Request {
-        Request {
-            page,
-            role: TargetRole::Fit,
-        }
-    }
-
-    fn request_full(page: usize) -> Request {
-        Request {
-            page,
-            role: TargetRole::Full,
-        }
-    }
-
     struct LoaderHarness {
         loader: DecodePool,
         seen: Mutex<Vec<PageEvent>>,
@@ -974,7 +731,7 @@ mod tests {
                 loader: DecodePool::start(
                     source,
                     thumbs,
-                    testkit::limits(),
+                    testkit::TEST_MAX_TEXTURE_EDGE,
                     plan,
                     testkit::noop_wake(),
                 ),
@@ -987,17 +744,11 @@ mod tests {
             seen.extend(self.loader.drain());
         }
 
-        fn ready(
-            &self,
-            what: &str,
-            want: impl Fn(usize, TargetRole) -> bool,
-        ) -> Arc<Image> {
+        fn ready(&self, what: &str, want: usize) -> Arc<Image> {
             testkit::eventually(what, || {
                 self.drain();
                 self.seen.lock().iter().find_map(|event| match event {
-                    PageEvent::Ready { page, role, image }
-                        if want(*page, *role) =>
-                    {
+                    PageEvent::Ready { page, image } if *page == want => {
                         Some(Arc::clone(image))
                     }
                     PageEvent::Ready { .. } | PageEvent::Failed { .. } => {
@@ -1023,11 +774,7 @@ mod tests {
             });
         }
 
-        fn delivered(
-            &self,
-            page: usize,
-            want: impl Fn(TargetRole) -> bool,
-        ) -> usize {
+        fn delivered(&self, page: usize) -> usize {
             self.drain();
             self.seen
                 .lock()
@@ -1035,11 +782,8 @@ mod tests {
                 .filter(|event| {
                     matches!(
                         event,
-                        PageEvent::Ready {
-                            page: delivered,
-                            role,
-                            ..
-                        } if *delivered == page && want(*role)
+                        PageEvent::Ready { page: delivered, .. }
+                            if *delivered == page
                     )
                 })
                 .count()
@@ -1053,7 +797,8 @@ mod tests {
                 .filter(|event| {
                     matches!(
                         event,
-                        PageEvent::Failed { page: failed, .. } if *failed == page
+                        PageEvent::Failed { page: failed, .. }
+                            if *failed == page
                     )
                 })
                 .count()
@@ -1067,73 +812,7 @@ mod tests {
     }
 
     #[test]
-    fn animated_page_reports_animated_and_skips_full() {
-        use image::codecs::gif::Repeat;
-
-        let (source, slots) =
-            Source::from_test_slots(vec![String::from("000.gif")])
-                .expect("test source");
-        slots.fill(
-            0,
-            Arc::from(testkit::tiny_animated_gif(
-                16,
-                16,
-                &[[255, 0, 0, 255], [0, 255, 0, 255]],
-                50,
-                Repeat::Infinite,
-            )),
-        );
-        let source = Arc::new(source);
-        let (event_sender, events) = crossbeam_channel::unbounded();
-        let budget = ThreadBudget::for_cpus(testkit::nz(4));
-        let shared = Shared {
-            source: Arc::clone(&source),
-            thumbs: None,
-            limits: testkit::limits(),
-            budget,
-            state: Mutex::new(BookState::new(WorkPlan {
-                current: vec![request_fit(0), request_full(0)],
-                ..WorkPlan::default()
-            })),
-            wake: Condvar::new(),
-            events: event_sender,
-            ui_wake: testkit::noop_wake(),
-            remaining_workers: AtomicUsize::new(0),
-        };
-        let job = shared
-            .state
-            .lock()
-            .take_job(&source, None, budget)
-            .expect("animated job");
-        produce_page(&shared, &job);
-        shared.finish_page_job(job.page);
-
-        let delivered: Vec<_> = events.try_iter().collect();
-        assert_eq!(delivered.len(), 1);
-        assert!(matches!(
-            delivered.first(),
-            Some(PageEvent::Ready {
-                page: 0,
-                role: TargetRole::Fit,
-                image,
-            }) if image.animated()
-        ));
-        assert!(
-            shared.state.lock().native_cache.get(0).is_none(),
-            "animated page must not enter native_cache"
-        );
-        assert!(
-            shared
-                .state
-                .lock()
-                .take_job(&source, None, budget)
-                .is_none(),
-            "skip_full must prevent scheduling Full"
-        );
-    }
-
-    #[test]
-    fn an_archive_serves_fit_and_records_thumb() {
+    fn an_archive_serves_page_and_records_thumb() {
         let fixture = Path::new(SEVENZ_FIXTURE);
         let source = Arc::new(Source::open(fixture).expect("7z opens"));
         let (_cache_dir, thumbs) = temp_thumbs(fixture, &source);
@@ -1141,75 +820,16 @@ mod tests {
             Arc::clone(&source),
             Some(Arc::clone(&thumbs)),
             WorkPlan {
-                current: vec![request_fit(0)],
+                current: vec![0],
                 ..WorkPlan::default()
             },
         );
 
-        let image = harness
-            .ready("the archive page never served", |page, role| {
-                page == 0 && role == TargetRole::Fit
-            });
+        let image = harness.ready("the archive page never served", 0);
         assert_eq!((image.width(), image.height()), (40, 30));
         let thumb =
             testkit::eventually("thumb never recorded", || thumbs.load(0));
         assert_eq!(thumb.dims, (40, 30));
-    }
-
-    #[test]
-    fn fit_delivery_records_scaled_thumb_and_native_cache_serves_full() {
-        use crate::image::pixels::THUMB_EDGE;
-        use crate::testkit::TEST_FIT_BOX;
-
-        const PAGE_WIDTH: u32 = TEST_FIT_BOX.0 + 40;
-        const PAGE_HEIGHT: u32 = 100;
-
-        let dir = TempDir::new().expect("create temp dir");
-        let path = dir.path().join("p0000.png");
-        fs::write(
-            &path,
-            testkit::tiny_png(PAGE_WIDTH, PAGE_HEIGHT, [10, 20, 30, 255]),
-        )
-        .expect("write page");
-        let source =
-            Arc::new(Source::open(dir.path()).expect("temp source opens"));
-        let (_cache_dir, thumbs) = temp_thumbs(dir.path(), &source);
-        let harness = LoaderHarness::start(
-            Arc::clone(&source),
-            Some(Arc::clone(&thumbs)),
-            WorkPlan {
-                current: vec![request_fit(0)],
-                ..WorkPlan::default()
-            },
-        );
-
-        let fit = harness.ready("fit never arrived", |page, role| {
-            page == 0 && role == TargetRole::Fit
-        });
-        assert_eq!(
-            (fit.width(), fit.height()),
-            (TEST_FIT_BOX.0, fit.height())
-        );
-        let thumb =
-            testkit::eventually("thumb never recorded", || thumbs.load(0));
-        assert_eq!(thumb.dims.0.max(thumb.dims.1), THUMB_EDGE);
-
-        // Delete the backing file: `TargetRole::Full` must still succeed from
-        // `native_cache` without touching disk!
-        fs::remove_file(&path).expect("remove source file");
-        harness.loader.set_work(WorkPlan {
-            current: vec![request_full(0)],
-            ..WorkPlan::default()
-        });
-        let full = harness.ready(
-            "full never arrived from native cache",
-            |page, role| page == 0 && role == TargetRole::Full,
-        );
-        assert_eq!(
-            (full.width(), full.height()),
-            (PAGE_WIDTH, PAGE_HEIGHT)
-        );
-        assert_eq!(harness.failures(0), 0);
     }
 
     #[test]
@@ -1221,8 +841,8 @@ mod tests {
             fs::write(
                 dir.path().join(format!("p{page:03}.png")),
                 testkit::tiny_png(
-                    UNSCALED_FIT_EDGE,
-                    UNSCALED_FIT_EDGE,
+                    UNSCALED_EDGE,
+                    UNSCALED_EDGE,
                     [page, 20, 30, 255],
                 ),
             )
@@ -1234,15 +854,12 @@ mod tests {
             Arc::clone(&source),
             None,
             WorkPlan {
-                current: (0..5).map(request_fit).collect(),
+                current: (0..5).collect(),
                 ..WorkPlan::default()
             },
         );
         harness.failure(0);
-        harness
-            .ready("the failure stalled remaining items", |page, role| {
-                page == 4 && role == TargetRole::Fit
-            });
+        harness.ready("the failure stalled remaining items", 4);
         assert_eq!(
             harness.failures(0),
             1,
@@ -1251,43 +868,40 @@ mod tests {
     }
 
     #[test]
-    fn a_fit_leaving_plan_is_served_again_when_readded() {
+    fn a_page_leaving_plan_is_served_again_when_readded() {
         use std::time::Duration;
 
         const REDUNDANT_DELIVERY_WAIT: Duration =
             Duration::from_millis(50);
 
-        let (_dir, source) = page_dir(1, UNSCALED_FIT_EDGE);
+        let (_dir, source) = page_dir(1, UNSCALED_EDGE);
         let harness = LoaderHarness::start(
             Arc::clone(&source),
             None,
             WorkPlan {
-                current: vec![request_fit(0)],
+                current: vec![0],
                 ..WorkPlan::default()
             },
         );
 
-        harness.ready("fit never delivered", |page, role| {
-            page == 0 && role == TargetRole::Fit
-        });
+        harness.ready("page never delivered", 0);
         harness.loader.set_work(WorkPlan {
-            current: vec![request_fit(0)],
+            current: vec![0],
             ..WorkPlan::default()
         });
         thread::sleep(REDUNDANT_DELIVERY_WAIT);
         assert_eq!(
-            harness.delivered(0, |role| role == TargetRole::Fit),
+            harness.delivered(0),
             1,
-            "unchanged work fetched fit twice"
+            "unchanged work fetched twice"
         );
         harness.loader.set_work(WorkPlan::default());
         harness.loader.set_work(WorkPlan {
-            current: vec![request_fit(0)],
+            current: vec![0],
             ..WorkPlan::default()
         });
-        testkit::eventually("re-added fit never served", || {
-            (harness.delivered(0, |role| role == TargetRole::Fit) >= 2)
-                .then_some(())
+        testkit::eventually("re-added page never served", || {
+            (harness.delivered(0) >= 2).then_some(())
         });
     }
 
@@ -1304,44 +918,26 @@ mod tests {
         let (source, slots) =
             Source::from_test_slots(names).expect("test archive");
         let source = Arc::new(source);
-        slots.fill(
-            0,
-            Arc::from(testkit::tiny_png(16, 16, [10, 20, 30, 255])),
-        );
+        slots.fill(0, testkit::tiny_png(16, 16, [10, 20, 30, 255]));
 
         let harness = LoaderHarness::start(
             Arc::clone(&source),
             None,
             WorkPlan {
-                current: vec![
-                    request_fit(1),
-                    request_fit(2),
-                    request_fit(0),
-                ],
+                current: vec![1, 2, 0],
                 ..WorkPlan::default()
             },
         );
-        harness.ready(
-            "ready page 0 starved behind unready requests",
-            |page, role| page == 0 && role == TargetRole::Fit,
-        );
+        harness.ready("ready page 0 starved behind unready requests", 0);
 
         thread::sleep(WORKER_PARK_SETTLE);
-        slots.fill(
-            1,
-            Arc::from(testkit::tiny_png(12, 12, [40, 50, 60, 255])),
-        );
-        harness.ready(
-            "worker never woke when requested slot filled",
-            |page, role| page == 1 && role == TargetRole::Fit,
-        );
+        slots.fill(1, testkit::tiny_png(12, 12, [40, 50, 60, 255]));
+        harness.ready("worker never woke when requested slot filled", 1);
     }
 
     #[test]
-    fn background_thumb_tier_records_thumbs_without_fit() {
-        const PAGE_EDGE: u32 = 16;
-
-        let (dir, source) = page_dir(3, PAGE_EDGE);
+    fn background_thumb_tier_records_thumbs_without_page_delivery() {
+        let (dir, source) = page_dir(3, UNSCALED_EDGE);
         let (_cache_dir, thumbs) = temp_thumbs(dir.path(), &source);
         let harness = LoaderHarness::start(
             Arc::clone(&source),
@@ -1357,9 +953,9 @@ mod tests {
                 thumbs.load(page)
             });
             assert_eq!(
-                harness.delivered(page, |_| true),
+                harness.delivered(page),
                 0,
-                "background thumb tier must not deliver Fit/Full images"
+                "background thumb tier must not deliver page images"
             );
         }
     }
@@ -1400,7 +996,7 @@ mod tests {
         let (source, slots) =
             Source::from_test_slots(names).expect("test archive");
         for index in 0..6 {
-            slots.fill(index, Arc::from([]));
+            slots.fill(index, []);
         }
         let source = Arc::new(source);
         let cache_dir = TempDir::new().expect("cache dir");
@@ -1413,10 +1009,10 @@ mod tests {
         let shared = Shared {
             source: Arc::clone(&source),
             thumbs: Some(Arc::clone(&thumbs)),
-            limits: testkit::limits(),
+            max_texture_edge: testkit::TEST_MAX_TEXTURE_EDGE,
             budget,
             state: Mutex::new(BookState::new(WorkPlan {
-                current: vec![request_fit(0)],
+                current: vec![0],
                 lookahead: vec![1, 2],
                 thumb_anchor: Some((2, Direction::Forward)),
             })),
@@ -1448,7 +1044,7 @@ mod tests {
             "lower tiers stay blocked while Tier 1 is in flight"
         );
         shared.finish_page_job(0);
-        shared.state.lock().served.insert(request_fit(0));
+        shared.state.lock().served.insert(0);
 
         let first_lookahead = shared
             .state
@@ -1486,7 +1082,7 @@ mod tests {
         );
 
         shared.apply_work(WorkPlan {
-            current: vec![request_fit(5), request_fit(4)],
+            current: vec![5, 4],
             lookahead: vec![1, 2],
             thumb_anchor: Some((2, Direction::Forward)),
         });
@@ -1548,7 +1144,7 @@ mod tests {
 
         // Jumping onto page 3 promotes the in-flight thumb job without canceling it.
         shared.apply_work(WorkPlan {
-            current: vec![request_fit(3)],
+            current: vec![3],
             lookahead: Vec::new(),
             thumb_anchor: None,
         });

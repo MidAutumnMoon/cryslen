@@ -7,7 +7,6 @@
 
 use std::sync::Arc;
 
-use bytemuck::Pod;
 use egui_glow::glow;
 use egui_glow::glow::Context;
 use egui_glow::glow::HasContext as _;
@@ -17,33 +16,33 @@ use egui_glow::glow::UniformLocation;
 use indoc::indoc;
 
 use crate::image::color;
+use crate::image::color::Transform;
 use crate::image::pixels::Depth;
 use crate::image::pixels::Image;
 use crate::image::pixels::PageInfo;
 use crate::image::pixels::Pixels;
-use crate::image::pixels::TargetRole;
+use crate::image::pixels::Plane;
+use crate::image::pixels::RGBA_BYTES_PER_PIXEL;
 use crate::image::pixels::TextureFault;
 use crate::image::pixels::ThumbImage;
 use crate::image::pixels::Transfer;
-use crate::image::pixels::YuvSpec;
-use crate::render::cache::InsertOutcome;
 use crate::render::cache::Role;
 use crate::render::cache::Slot;
 use crate::render::cache::SlotTable;
-use crate::render::ewa::Resampler;
+use crate::render::lanczos::Resampler;
 use crate::render::program;
 use crate::render::program::BASE_MIP_LEVEL;
 use crate::render::program::DrawSource;
 use crate::render::program::DrawTarget;
 use crate::render::program::EmptyVao;
 use crate::render::program::PixelLayout;
+use crate::render::program::PlanarTexture;
 use crate::render::program::QuadUniforms;
 use crate::render::program::SeatGeometry;
 use crate::render::program::ShaderPipeline;
+use crate::render::program::SourceUniforms;
 use crate::render::program::StubTextures;
-use crate::render::program::YuvUniforms;
 
-const RGBA_BYTES_PER_PIXEL: usize = 4;
 const RGBA_UNPACK_ALIGNMENT: i32 = 4;
 const PLANE_UNPACK_ALIGNMENT: i32 = 1;
 
@@ -51,17 +50,7 @@ const PAGE_FRAGMENT_BODY: &str = indoc! {"
     in vec2 v_seat_px;
     layout(location = 0) out vec4 out_color;
     uniform vec2 u_page_uv_per_screen_px;
-    uniform vec2 u_chroma_uv_per_screen_px; // screen px -> chroma texture UV
-    uniform mat3 u_color_matrix;             // storage samples -> gamma RGB
-    uniform vec3 u_color_offset;             // u_color_matrix times the quantization anchors
-    uniform float u_alpha_normalization;     // depth normalize of the alpha sample; 1.0 for 8-bit storage
-    uniform vec2 u_luma_gain_offset;
-    uniform int u_pixel_layout;
     uniform int u_dither;                    // 0 = 8-bit sRGB, 1 = PQ or >8-bit source
-    uniform sampler2D u_rgba_or_luma;
-    uniform sampler2D u_cb;
-    uniform sampler2D u_cr;
-    uniform sampler2D u_alpha;
     void main() {
         // Fragment centers land on texel centers at 1:1 zoom with
         // whole-pixel origins.
@@ -70,26 +59,19 @@ const PAGE_FRAGMENT_BODY: &str = indoc! {"
         if (u_dither != 0) {
             dither = dither_offset(gl_FragCoord.xy);
         }
-        if (u_pixel_layout == PIXEL_LAYOUT_MONO) {
-            float luma_sample = texture(u_rgba_or_luma, seat_px * u_page_uv_per_screen_px).r;
-            float gray = clamp(
-                to_srgb(vec3(luma_sample * u_luma_gain_offset.x - u_luma_gain_offset.y)).r + dither,
-                0.0,
-                1.0);
-            out_color = vec4(gray, gray, gray, 1.0);
-            return;
-        }
         if (u_pixel_layout == PIXEL_LAYOUT_RGBA) {
             vec4 rgba_texel = texture(u_rgba_or_luma, seat_px * u_page_uv_per_screen_px);
-            out_color = vec4((to_srgb(rgba_texel.rgb) + dither) * rgba_texel.a, rgba_texel.a);
+            vec3 rgb = clamp(to_srgb(rgba_texel.rgb) + dither, 0.0, 1.0);
+            out_color = vec4(rgb * rgba_texel.a, rgba_texel.a);
             return;
         }
-        vec3 yuv_samples = vec3(
+        vec3 planar_samples = vec3(
             texture(u_rgba_or_luma, seat_px * u_page_uv_per_screen_px).r,
-            texture(u_cb, seat_px * u_chroma_uv_per_screen_px).r,
-            texture(u_cr, seat_px * u_chroma_uv_per_screen_px).r);
+            texture(u_cb, seat_px * u_chroma_uv_per_step).r,
+            texture(u_cr, seat_px * u_chroma_uv_per_step).r);
         float alpha = texture(u_alpha, seat_px * u_page_uv_per_screen_px).r * u_alpha_normalization;
-        out_color = vec4((to_srgb(u_color_matrix * yuv_samples - u_color_offset) + dither) * alpha, alpha);
+        vec3 rgb = clamp(to_srgb(u_color_matrix * planar_samples - u_color_offset) + dither, 0.0, 1.0);
+        out_color = vec4(rgb * alpha, alpha);
     }
 "};
 
@@ -98,7 +80,6 @@ pub struct DrawQuad {
     pub page: usize,
     pub origin: (f64, f64),
     pub size: (f64, f64),
-    pub page_dims: (u32, u32),
 }
 
 struct SharedStubs {
@@ -111,9 +92,10 @@ impl SharedStubs {
         const OPAQUE_ALPHA_8BIT: u8 = u8::MAX;
         const STUB_DIMS: (u32, u32) = (1, 1);
 
-        let opaque_alpha = upload_plane(
+        let opaque_alpha = upload_plane_bytes(
             &gl,
             &[OPAQUE_ALPHA_8BIT],
+            false,
             STUB_DIMS,
             MagnificationFilter::Linear,
         );
@@ -123,9 +105,10 @@ impl SharedStubs {
             opaque_alpha.0.get(),
             "stub opaque alpha",
         );
-        let neutral_chroma = upload_plane(
+        let neutral_chroma = upload_plane_bytes(
             &gl,
             &[color::CHROMA_NEUTRAL_8BIT],
+            false,
             STUB_DIMS,
             MagnificationFilter::Linear,
         );
@@ -160,20 +143,14 @@ struct Pipeline {
     quad: QuadUniforms,
     page_uv_per_screen_px: UniformLocation,
     dither: UniformLocation,
-    pixel_layout: UniformLocation,
-    transfer_code: UniformLocation,
-    luma_gain_offset: UniformLocation,
-    yuv: YuvUniforms,
+    source: SourceUniforms,
 }
 
 fn create_pipeline(gl: Arc<Context>) -> eros::Result<Pipeline> {
-    use crate::render::program::ALPHA_SAMPLER_UNIT;
-    use crate::render::program::CB_SAMPLER_UNIT;
-    use crate::render::program::CR_SAMPLER_UNIT;
     use crate::render::program::GLSL_BAYER4;
-    use crate::render::program::GLSL_TRANSFER_HEADER;
+    use crate::render::program::GLSL_SOURCE_HEADER;
     use crate::render::program::GLSL_VERSION;
-    use crate::render::program::RGBA_OR_LUMA_SAMPLER_UNIT;
+    use crate::render::program::SOURCE_SAMPLERS;
     use crate::render::program::VERTEX_SHADER_SOURCE;
 
     let shader = program::link(
@@ -181,35 +158,23 @@ fn create_pipeline(gl: Arc<Context>) -> eros::Result<Pipeline> {
         VERTEX_SHADER_SOURCE,
         &[
             GLSL_VERSION,
-            GLSL_TRANSFER_HEADER,
+            GLSL_SOURCE_HEADER,
             GLSL_BAYER4,
             PAGE_FRAGMENT_BODY,
         ],
-        &[
-            (RGBA_OR_LUMA_SAMPLER_UNIT, "u_rgba_or_luma"),
-            (CB_SAMPLER_UNIT, "u_cb"),
-            (CR_SAMPLER_UNIT, "u_cr"),
-            (ALPHA_SAMPLER_UNIT, "u_alpha"),
-        ],
+        &SOURCE_SAMPLERS,
         "page program",
     )?;
     let location = |name: &str| {
         program::uniform_location(&shader.gl, shader.program, name)
     };
     let quad = QuadUniforms::lookup(&shader.gl, shader.program);
-    let yuv = YuvUniforms::lookup(
-        &shader.gl,
-        shader.program,
-        "u_chroma_uv_per_screen_px",
-    );
+    let source = SourceUniforms::lookup(&shader.gl, shader.program);
     Ok(Pipeline {
         quad,
         page_uv_per_screen_px: location("u_page_uv_per_screen_px"),
         dither: location("u_dither"),
-        pixel_layout: location("u_pixel_layout"),
-        transfer_code: location("u_transfer_code"),
-        luma_gain_offset: location("u_luma_gain_offset"),
-        yuv,
+        source,
         shader,
     })
 }
@@ -219,6 +184,7 @@ pub struct PageTexture {
     gl: Arc<Context>,
     texture_dims: (u32, u32),
     page_info: PageInfo,
+    animated: bool,
     transfer: Transfer,
     needs_dither: bool,
     layout: PixelLayout,
@@ -236,12 +202,12 @@ impl PageTexture {
 }
 
 impl Slot for PageTexture {
-    fn dims(&self) -> (u32, u32) {
-        self.texture_dims
-    }
-
     fn page_info(&self) -> PageInfo {
         self.page_info
+    }
+
+    fn is_animated(&self) -> bool {
+        self.animated
     }
 }
 
@@ -255,13 +221,11 @@ impl Drop for PageTexture {
                 PixelLayout::Rgba { texture } => {
                     self.gl.delete_texture(*texture);
                 }
-                PixelLayout::Mono { luma, .. } => {
-                    self.gl.delete_texture(*luma);
-                }
-                PixelLayout::Yuv(yuv) => {
-                    self.gl.delete_texture(yuv.luma);
-                    for texture in
-                        [yuv.cb, yuv.cr, yuv.alpha].into_iter().flatten()
+                PixelLayout::Planar(planar) => {
+                    self.gl.delete_texture(planar.luma);
+                    for texture in [planar.cb, planar.cr, planar.alpha]
+                        .into_iter()
+                        .flatten()
                     {
                         self.gl.delete_texture(texture);
                     }
@@ -271,20 +235,11 @@ impl Drop for PageTexture {
     }
 }
 
-impl From<TargetRole> for Role {
-    fn from(role: TargetRole) -> Self {
-        match role {
-            TargetRole::Fit => Self::Fit,
-            TargetRole::Full => Self::Full,
-        }
-    }
-}
-
 pub struct PageRenderer {
     gl: Arc<Context>,
     vao: EmptyVao,
     pipeline: Pipeline,
-    ewa: Resampler,
+    resampler: Resampler,
     stubs: SharedStubs,
     cache: SlotTable<PageTexture>,
     max_texture_edge: u32,
@@ -307,13 +262,13 @@ impl PageRenderer {
         }
         let vao = EmptyVao::new(Arc::clone(&gl), "page quad")?;
         let pipeline = create_pipeline(Arc::clone(&gl))?;
-        let ewa = Resampler::new(Arc::clone(&gl), gl_max_edge)?;
+        let resampler = Resampler::new(Arc::clone(&gl), gl_max_edge)?;
         let stubs = SharedStubs::new(Arc::clone(&gl));
         Ok(Self {
             gl,
             vao,
             pipeline,
-            ewa,
+            resampler,
             stubs,
             cache: SlotTable::default(),
             max_texture_edge,
@@ -334,21 +289,19 @@ impl PageRenderer {
         &mut self.cache
     }
 
-    /// Upload `image` as `page`'s `role`; no-op if present, never evicts.
+    /// Upload `image` as `page`'s `Role::Page`; returns `false` if already present.
     pub fn insert_image(
         &mut self,
         page: usize,
-        role: TargetRole,
         image: &Image,
-    ) -> Result<InsertOutcome, TextureFault> {
+    ) -> Result<bool, TextureFault> {
         use std::time::Duration;
         use std::time::Instant;
 
         const SLOW_UPLOAD_THRESHOLD: Duration = Duration::from_millis(30);
 
-        let slot_role = Role::from(role);
-        if self.cache.has(page, slot_role) {
-            return Ok(InsertOutcome::Skipped);
+        if self.cache.has(page, Role::Page) {
+            return Ok(false);
         }
         let texture_dims = (image.width(), image.height());
         TextureFault::check_dims(texture_dims, self.max_texture_edge)?;
@@ -358,7 +311,6 @@ impl PageRenderer {
         let elapsed = upload_started.elapsed();
         tracing::debug!(
             page,
-            role = ?slot_role,
             width = texture_dims.0,
             height = texture_dims.1,
             ?elapsed,
@@ -367,15 +319,14 @@ impl PageRenderer {
         if elapsed >= SLOW_UPLOAD_THRESHOLD {
             tracing::info!(
                 page,
-                role = ?slot_role,
                 width = texture_dims.0,
                 height = texture_dims.1,
                 ?elapsed,
                 "slow upload"
             );
         }
-        label_entry(&self.gl, page, slot_role.into(), &page_texture);
-        Ok(self.cache.insert(page, slot_role, page_texture))
+        label_entry(&self.gl, page, Role::Page.into(), &page_texture);
+        Ok(self.cache.insert(page, Role::Page, page_texture))
     }
 
     /// Upload an 8-bit sRGB thumbnail to `page`'s `Role::Thumb` slot.
@@ -396,7 +347,7 @@ impl PageRenderer {
         self.cache.insert(page, Role::Thumb, page_texture);
     }
 
-    pub fn update_fit_frame(
+    pub fn update_page_frame(
         &mut self,
         page: usize,
         image: &Image,
@@ -404,7 +355,7 @@ impl PageRenderer {
         let texture_dims = (image.width(), image.height());
         TextureFault::check_dims(texture_dims, self.max_texture_edge)?;
         let gl = &self.gl;
-        self.cache.update_fit_frame(
+        self.cache.update_page_frame(
             page,
             |present_texture| {
                 if let PixelLayout::Rgba { texture } =
@@ -421,9 +372,10 @@ impl PageRenderer {
                 }
             },
             || {
-                let page_texture =
+                let mut page_texture =
                     upload_page_texture(Arc::clone(gl), image);
-                label_entry(gl, page, Role::Fit.into(), &page_texture);
+                page_texture.animated = true;
+                label_entry(gl, page, Role::Page.into(), &page_texture);
                 page_texture
             },
         );
@@ -437,46 +389,37 @@ impl PageRenderer {
         clip_size: (u32, u32),
         quads: &[DrawQuad],
     ) {
-        use crate::render::ewa;
+        use crate::render::lanczos;
 
         let Some(target) = DrawTarget::new(window_size, clip_size) else {
             return;
         };
         program::begin_frame(&self.gl, self.vao.handle(), target);
         for quad in quads {
-            if quad.size.0 <= 0.0 || quad.size.1 <= 0.0 {
-                continue;
-            }
-            let Some(page_texture) =
-                self.cache.best_slot(quad.page, quad.size)
+            let Some(page_texture) = self.cache.best_slot(quad.page)
             else {
                 continue;
             };
-            check_seat_page_dims(
-                quad.page,
-                quad.page_dims,
-                page_texture.page_info.dims,
-            );
             let seat = SeatGeometry {
                 origin: quad.origin,
                 size: quad.size,
             };
-            let Some(slice) = ewa::compute_visible_slice(
+            let Some(slice) = lanczos::compute_visible_slice(
                 seat,
                 target.clip,
                 page_texture.texture_dims,
             ) else {
                 continue;
             };
-            let drew_ewa = slice.is_minified()
-                && self.ewa.draw_minified(
+            let drew_minified = slice.is_minified()
+                && self.resampler.draw_minified(
                     target,
                     self.stubs.textures,
                     page_texture.as_draw_source(),
                     seat,
                     &slice,
                 );
-            if !drew_ewa {
+            if !drew_minified {
                 draw_page(
                     &self.gl,
                     &self.pipeline,
@@ -498,25 +441,6 @@ impl PageRenderer {
     }
 }
 
-fn check_seat_page_dims(
-    page: usize,
-    layout_dims: (u32, u32),
-    texture_page_dims: (u32, u32),
-) {
-    if layout_dims != texture_page_dims {
-        tracing::debug!(
-            page,
-            ?layout_dims,
-            ?texture_page_dims,
-            "seat layout disagrees with the texture's page dims"
-        );
-    }
-    debug_assert_eq!(
-        layout_dims, texture_page_dims,
-        "seat layout and texture page dims disagree for page {page}"
-    );
-}
-
 fn draw_page(
     gl: &Context,
     pipeline: &Pipeline,
@@ -527,7 +451,6 @@ fn draw_page(
     source_per_screen_px: (f64, f64),
 ) {
     use crate::render::program::FIRST_VERTEX_INDEX;
-    use crate::render::program::PIXEL_LAYOUT_MONO;
     use crate::render::program::QUAD_VERTEX_COUNT;
 
     // SAFETY: Context is current; `pipeline` and `page_texture` own live objects
@@ -544,40 +467,12 @@ fn draw_page(
             Some(&pipeline.dither),
             i32::from(page_texture.needs_dither),
         );
-        gl.uniform_1_i32(
-            Some(&pipeline.transfer_code),
-            program::transfer_code(page_texture.transfer),
+        pipeline.source.bind(
+            gl,
+            page_texture.as_draw_source(),
+            stubs,
+            source_per_screen_px,
         );
-        match &page_texture.layout {
-            PixelLayout::Mono { luma, gain, offset } => {
-                gl.uniform_1_i32(
-                    Some(&pipeline.pixel_layout),
-                    PIXEL_LAYOUT_MONO,
-                );
-                program::bind_mono_luma(
-                    gl,
-                    pipeline.luma_gain_offset,
-                    *luma,
-                    (*gain, *offset),
-                );
-            }
-            PixelLayout::Rgba { texture } => {
-                program::bind_rgba_source(
-                    gl,
-                    pipeline.pixel_layout,
-                    *texture,
-                );
-            }
-            PixelLayout::Yuv(yuv) => {
-                pipeline.yuv.bind(
-                    gl,
-                    pipeline.pixel_layout,
-                    yuv,
-                    stubs,
-                    source_per_screen_px,
-                );
-            }
-        }
         gl.draw_arrays(
             glow::TRIANGLE_STRIP,
             FIRST_VERTEX_INDEX,
@@ -602,22 +497,18 @@ fn label_entry(
             texture.0.get(),
             &format!("page {page} {slot_label} rgba"),
         ),
-        PixelLayout::Mono { luma, .. } => program::label(
-            gl,
-            glow::TEXTURE,
-            luma.0.get(),
-            &format!("page {page} {slot_label} luma"),
-        ),
-        PixelLayout::Yuv(yuv) => {
+        PixelLayout::Planar(planar) => {
             program::label(
                 gl,
                 glow::TEXTURE,
-                yuv.luma.0.get(),
+                planar.luma.0.get(),
                 &format!("page {page} {slot_label} luma"),
             );
-            for (texture, name) in
-                [(yuv.cb, "cb"), (yuv.cr, "cr"), (yuv.alpha, "alpha")]
-            {
+            for (texture, name) in [
+                (planar.cb, "cb"),
+                (planar.cr, "cr"),
+                (planar.alpha, "alpha"),
+            ] {
                 if let Some(plane_texture) = texture {
                     program::label(
                         gl,
@@ -655,21 +546,6 @@ fn magnification_filter(
     } else {
         MagnificationFilter::Linear
     }
-}
-
-trait GlSample: Pod {
-    const INTERNAL_FORMAT: u32;
-    const PIXEL_TYPE: u32;
-}
-
-impl GlSample for u8 {
-    const INTERNAL_FORMAT: u32 = glow::R8;
-    const PIXEL_TYPE: u32 = glow::UNSIGNED_BYTE;
-}
-
-impl GlSample for u16 {
-    const INTERNAL_FORMAT: u32 = glow::R16;
-    const PIXEL_TYPE: u32 = glow::UNSIGNED_SHORT;
 }
 
 /// Dither hides precision loss from a PQ or >8-bit source; 8-bit sRGB
@@ -750,23 +626,45 @@ fn update_rgba(
     }
 }
 
-fn upload_plane<Sample>(
+fn upload_plane(
     gl: &Context,
-    samples: &[Sample],
+    plane: &Plane,
     plane_dims: (u32, u32),
     magnification: MagnificationFilter,
-) -> Texture
-where
-    Sample: GlSample,
-{
+) -> Texture {
+    upload_plane_bytes(
+        gl,
+        plane.as_bytes(),
+        plane.is_wide(),
+        plane_dims,
+        magnification,
+    )
+}
+
+fn upload_plane_bytes(
+    gl: &Context,
+    data: &[u8],
+    is_wide: bool,
+    plane_dims: (u32, u32),
+    magnification: MagnificationFilter,
+) -> Texture {
     use crate::render::program::NO_BORDER;
 
+    let sample_bytes = if is_wide {
+        size_of::<u16>()
+    } else {
+        size_of::<u8>()
+    };
+    let (internal_format, pixel_type) = if is_wide {
+        (glow::R16, glow::UNSIGNED_SHORT)
+    } else {
+        (glow::R8, glow::UNSIGNED_BYTE)
+    };
     assert_eq!(
-        samples.len(),
-        plane_dims.0 as usize * plane_dims.1 as usize,
-        "plane sample count"
+        data.len(),
+        plane_dims.0 as usize * plane_dims.1 as usize * sample_bytes,
+        "plane byte length"
     );
-    let data = bytemuck::cast_slice(samples);
     let texture = program::create_2d_texture(
         gl,
         glow::LINEAR,
@@ -774,7 +672,7 @@ where
         None,
     );
     // SAFETY: `create_2d_texture` leaves `texture` bound on the current
-    // context and `data` matches `plane_dims.0 * plane_dims.1 * size_of::<Sample>()` bytes.
+    // context and `data` matches `plane_dims.0 * plane_dims.1 * sample_bytes` bytes.
     unsafe {
         // Odd row widths: GL's default 4-byte unpack alignment would desync
         // every row after the first.
@@ -782,123 +680,94 @@ where
         gl.tex_image_2d(
             glow::TEXTURE_2D,
             BASE_MIP_LEVEL,
-            Sample::INTERNAL_FORMAT.cast_signed(),
+            internal_format.cast_signed(),
             program::gl_size(plane_dims.0),
             program::gl_size(plane_dims.1),
             NO_BORDER,
             glow::RED,
-            Sample::PIXEL_TYPE,
+            pixel_type,
             PixelUnpackData::Slice(Some(data)),
         );
     }
     texture
 }
 
-fn upload_gray_layout<Sample>(
-    gl: &Context,
-    depth: Depth,
-    full_range: bool,
-    [luma]: &[Box<[Sample]>; 1],
-    alpha: Option<&[Sample]>,
-    texture_dims: (u32, u32),
-    magnification: MagnificationFilter,
-) -> PixelLayout
-where
-    Sample: GlSample,
-{
-    use crate::image::color::YuvMatrix;
-    use crate::render::program::YuvTexture;
+struct ChromaPlanes<'planes> {
+    cb: &'planes Plane,
+    cr: &'planes Plane,
+    dims: (u32, u32),
+    ratio: (f64, f64),
+}
 
+fn upload_planar_layout(
+    gl: &Context,
+    luma: &Plane,
+    chroma: Option<ChromaPlanes<'_>>,
+    alpha: Option<&Plane>,
+    depth: Depth,
+    color_conversion: Transform,
+    luma_target: ((u32, u32), MagnificationFilter),
+) -> PixelLayout {
     const UNUSED_CHROMA_UV_PER_LUMA_TEXEL: (f64, f64) = (1.0, 1.0);
 
+    let (texture_dims, magnification) = luma_target;
     let luma_texture = upload_plane(gl, luma, texture_dims, magnification);
-    let (gain, offset) = color::gray_gain_offset(depth, full_range);
-    alpha.map_or_else(
-        || PixelLayout::Mono {
-            luma: luma_texture,
-            gain,
-            offset,
-        },
-        |alpha| {
-            // `EWA_MONO` packs `(gray2, weight2)` with no alpha channel,
-            // so gray+alpha rides the YUV path with shared neutral chroma stubs.
-            PixelLayout::Yuv(YuvTexture {
-                luma: luma_texture,
-                cb: None,
-                cr: None,
-                alpha: Some(upload_plane(
+    let (
+        blue_chroma_texture,
+        red_chroma_texture,
+        chroma_uv_per_luma_texel,
+    ) = chroma.map_or(
+        (None, None, UNUSED_CHROMA_UV_PER_LUMA_TEXEL),
+        |planes| {
+            let chroma_texels =
+                (f64::from(planes.dims.0), f64::from(planes.dims.1));
+            (
+                Some(upload_plane(
                     gl,
-                    alpha,
+                    planes.cb,
+                    planes.dims,
+                    MagnificationFilter::Linear,
+                )),
+                Some(upload_plane(
+                    gl,
+                    planes.cr,
+                    planes.dims,
+                    MagnificationFilter::Linear,
+                )),
+                (
+                    planes.ratio.0 / chroma_texels.0,
+                    planes.ratio.1 / chroma_texels.1,
+                ),
+            )
+        },
+    );
+    let (alpha_texture, alpha_normalization) = alpha.map_or_else(
+        || (None, color::depth_normalization(Depth::D8)),
+        |alpha_plane| {
+            (
+                Some(upload_plane(
+                    gl,
+                    alpha_plane,
                     texture_dims,
                     magnification,
                 )),
-                chroma_uv_per_luma_texel: UNUSED_CHROMA_UV_PER_LUMA_TEXEL,
-                color_conversion: YuvMatrix::gray(gain, offset),
-                alpha_normalization: color::depth_normalization(depth),
-            })
-        },
-    )
-}
-
-fn upload_yuv_layout<Sample>(
-    gl: &Context,
-    depth: Depth,
-    spec: YuvSpec,
-    [luma, cb, cr]: &[Box<[Sample]>; 3],
-    alpha: Option<&[Sample]>,
-    texture_dims: (u32, u32),
-    magnification: MagnificationFilter,
-) -> PixelLayout
-where
-    Sample: GlSample,
-{
-    use crate::image::pixels;
-    use crate::render::program::YuvTexture;
-
-    let ((luma_width, luma_height), (chroma_width, chroma_height)) =
-        pixels::plane_dims(texture_dims, spec.subsampling);
-    let luma_texture =
-        upload_plane(gl, luma, (luma_width, luma_height), magnification);
-    let color_conversion =
-        color::yuv_color_conversion(depth, spec.full_range, spec.matrix);
-    let (alpha_texture, alpha_normalization) = alpha.map_or_else(
-        || (None, color::depth_normalization(Depth::D8)),
-        |alpha| {
-            (
-                Some(upload_plane(gl, alpha, texture_dims, magnification)),
                 color::depth_normalization(depth),
             )
         },
     );
-    let chroma_texels =
-        (f64::from(chroma_width), f64::from(chroma_height));
-    let chroma_ratio = spec.subsampling.chroma_ratio();
-    PixelLayout::Yuv(YuvTexture {
+    PixelLayout::Planar(PlanarTexture {
         luma: luma_texture,
-        cb: Some(upload_plane(
-            gl,
-            cb,
-            (chroma_width, chroma_height),
-            MagnificationFilter::Linear,
-        )),
-        cr: Some(upload_plane(
-            gl,
-            cr,
-            (chroma_width, chroma_height),
-            MagnificationFilter::Linear,
-        )),
+        cb: blue_chroma_texture,
+        cr: red_chroma_texture,
         alpha: alpha_texture,
-        chroma_uv_per_luma_texel: (
-            chroma_ratio.0 / chroma_texels.0,
-            chroma_ratio.1 / chroma_texels.1,
-        ),
+        chroma_uv_per_luma_texel,
         color_conversion,
         alpha_normalization,
     })
 }
 
 fn upload_page_texture(gl: Arc<Context>, image: &Image) -> PageTexture {
-    use crate::image::pixels::SamplePlanes;
+    use crate::image::pixels;
 
     let texture_dims = (image.width(), image.height());
     let page_dims = image.page_dims();
@@ -912,61 +781,44 @@ fn upload_page_texture(gl: Arc<Context>, image: &Image) -> PageTexture {
                 magnification,
             ),
         },
-        Pixels::Gray { full_range, planes } => {
-            let depth = planes.depth();
-            match planes {
-                SamplePlanes::U8 { planes, alpha } => upload_gray_layout(
-                    &gl,
-                    depth,
-                    *full_range,
-                    planes,
-                    alpha.as_deref(),
-                    texture_dims,
-                    magnification,
-                ),
-                SamplePlanes::U16 { planes, alpha, .. } => {
-                    upload_gray_layout(
-                        &gl,
-                        depth,
-                        *full_range,
-                        planes,
-                        alpha.as_deref(),
-                        texture_dims,
-                        magnification,
-                    )
-                }
-            }
-        }
+        Pixels::Gray { full_range, planes } => upload_planar_layout(
+            &gl,
+            &planes.planes[0],
+            None,
+            planes.alpha.as_ref(),
+            planes.depth,
+            color::gray_color_conversion(planes.depth, *full_range),
+            (texture_dims, magnification),
+        ),
         Pixels::Yuv { spec, planes } => {
-            let depth = planes.depth();
-            match planes {
-                SamplePlanes::U8 { planes, alpha } => upload_yuv_layout(
-                    &gl,
-                    depth,
-                    *spec,
-                    planes,
-                    alpha.as_deref(),
-                    texture_dims,
-                    magnification,
+            let [luma, cb, cr] = &planes.planes;
+            let (luma_dims, chroma_dims) =
+                pixels::plane_dims(texture_dims, spec.subsampling);
+            upload_planar_layout(
+                &gl,
+                luma,
+                Some(ChromaPlanes {
+                    cb,
+                    cr,
+                    dims: chroma_dims,
+                    ratio: spec.subsampling.chroma_ratio(),
+                }),
+                planes.alpha.as_ref(),
+                planes.depth,
+                color::yuv_color_conversion(
+                    planes.depth,
+                    spec.full_range,
+                    spec.matrix,
                 ),
-                SamplePlanes::U16 { planes, alpha, .. } => {
-                    upload_yuv_layout(
-                        &gl,
-                        depth,
-                        *spec,
-                        planes,
-                        alpha.as_deref(),
-                        texture_dims,
-                        magnification,
-                    )
-                }
-            }
+                (luma_dims, magnification),
+            )
         }
     };
     PageTexture {
         gl,
         texture_dims,
         page_info: image.page_info(),
+        animated: image.animated(),
         transfer: image.transfer(),
         needs_dither: needs_dither(
             image.transfer(),
@@ -986,6 +838,7 @@ fn upload_thumb_texture(
         gl,
         texture_dims: thumb.dims,
         page_info: thumb.info,
+        animated: false,
         transfer: Transfer::Srgb,
         needs_dither: false,
         layout: PixelLayout::Rgba { texture },

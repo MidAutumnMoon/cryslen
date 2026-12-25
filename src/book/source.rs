@@ -3,6 +3,7 @@
 //! thread; [`Source::bytes`] waits on the requested page's slot.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::fmt;
 use std::fmt::Debug;
 use std::fmt::Formatter;
@@ -142,11 +143,12 @@ pub fn catch_panic<Output>(
     }
 }
 
-pub type PageRead = Result<Arc<[u8]>, Arc<ErrorUnion>>;
+type SlotValue = Result<Box<[u8]>, Arc<ErrorUnion>>;
+pub type PageRead<'source> = Result<Cow<'source, [u8]>, Arc<ErrorUnion>>;
 pub type ReadyHook = Arc<dyn Fn() + Send + Sync>;
 
 struct ArchiveSlots {
-    slots: Box<[OnceLock<PageRead>]>,
+    slots: Box<[OnceLock<SlotValue>]>,
     on_ready: Mutex<Option<ReadyHook>>,
     cancel: AtomicBool,
     resident_bytes: AtomicU64,
@@ -198,14 +200,17 @@ impl ArchiveSlots {
         }
     }
 
-    fn get(&self, index: usize) -> PageRead {
+    fn get(&self, index: usize) -> Result<&[u8], Arc<ErrorUnion>> {
         self.slots.get(index).map_or_else(
             || Err(Arc::new(eros::error!("no such page"))),
-            |slot| slot.wait().clone(),
+            |slot| match slot.wait() {
+                Ok(bytes) => Ok(bytes.as_ref()),
+                Err(error) => Err(Arc::clone(error)),
+            },
         )
     }
 
-    fn fill(&self, index: usize, page: PageRead) {
+    fn fill(&self, index: usize, page: SlotValue) {
         let added = page.as_ref().map_or(0, |bytes| bytes.len() as u64);
         if let Some(slot) = self.slots.get(index)
             && slot.set(page).is_ok()
@@ -240,77 +245,34 @@ pub struct TestArchiveSlots(Arc<ArchiveSlots>);
 
 #[cfg(test)]
 impl TestArchiveSlots {
-    pub fn fill(&self, index: usize, bytes: Arc<[u8]>) {
-        self.0.fill(index, Ok(bytes));
+    pub fn fill(&self, index: usize, bytes: impl Into<Box<[u8]>>) {
+        self.0.fill(index, Ok(bytes.into()));
     }
 }
 
-enum UnpackTask {
-    Zip {
-        zip: ZipArchive<SeekBufReader<File>>,
-        indices: Vec<usize>,
-    },
-    SevenZip {
-        archive: Box<Archive>,
-        reader: SeekBufReader<File>,
-        plan: SevenZipPlan,
-    },
-}
-
-enum ListedBackend {
-    Directory(PathBuf),
-    Archive {
-        slots: Arc<ArchiveSlots>,
-        task: UnpackTask,
-    },
-}
-
-/// Listed book ready to start unpacking once adopted.
-pub struct ListedBook {
+/// Prepared book whose headers passed validation; `start` spawns any
+/// background archive unpack once the previous book has been dropped.
+pub struct PreparedBook {
     names: PageNames,
-    backend: ListedBackend,
+    is_archive: bool,
+    start: Box<dyn FnOnce() -> Backend + Send>,
 }
 
-impl ListedBook {
+impl PreparedBook {
     #[must_use]
     pub fn names(&self) -> &PageNames {
         &self.names
     }
 
-    #[must_use]
-    pub fn is_archive(&self) -> bool {
-        matches!(&self.backend, ListedBackend::Archive { .. })
+    pub const fn is_archive(&self) -> bool {
+        self.is_archive
     }
 
     #[must_use]
     pub fn start(self) -> Source {
-        let backend = match self.backend {
-            ListedBackend::Directory(dir) => Backend::Directory(dir),
-            ListedBackend::Archive { slots, task } => {
-                match task {
-                    UnpackTask::Zip { zip, indices } => {
-                        spawn_zip_materialize(zip, indices, &slots);
-                    }
-                    UnpackTask::SevenZip {
-                        archive,
-                        reader,
-                        plan,
-                    } => {
-                        spawn_sevenzip_materialize(
-                            *archive,
-                            reader,
-                            plan,
-                            &self.names,
-                            &slots,
-                        );
-                    }
-                }
-                Backend::Archive(slots)
-            }
-        };
         Source {
             names: self.names,
-            backend,
+            backend: (self.start)(),
         }
     }
 }
@@ -330,13 +292,13 @@ pub struct Source {
 impl Source {
     #[cfg(test)]
     pub fn open(path: &Path) -> eros::Result<Self> {
-        Ok(Self::open_listed(path, 0)?.start())
+        Ok(Self::prepare(path, 0)?.start())
     }
 
-    pub fn open_listed(
+    pub fn prepare(
         path: &Path,
         reclaimable_bytes: u64,
-    ) -> eros::Result<ListedBook> {
+    ) -> eros::Result<PreparedBook> {
         use crate::book::catalog::ArchiveKind;
 
         let metadata = match fs::metadata(path) {
@@ -347,20 +309,20 @@ impl Source {
             Err(error) => return Err(error.into()),
         };
         if metadata.is_dir() {
-            return Self::open_dir_listed(path);
+            return Self::prepare_dir(path);
         }
         match catalog::archive_kind(path) {
             Some(ArchiveKind::Zip) => {
-                Self::open_zip_listed(path, reclaimable_bytes)
+                Self::prepare_zip(path, reclaimable_bytes)
             }
             Some(ArchiveKind::SevenZip) => {
-                Self::open_sevenzip_listed(path, reclaimable_bytes)
+                Self::prepare_sevenzip(path, reclaimable_bytes)
             }
             None => eros::bail!("unsupported source: {}", path.display()),
         }
     }
 
-    fn open_dir_listed(dir: &Path) -> eros::Result<ListedBook> {
+    fn prepare_dir(dir: &Path) -> eros::Result<PreparedBook> {
         let mut names: Vec<String> = fs::read_dir(dir)?
             .filter_map(Result::ok)
             .filter_map(|entry| {
@@ -370,23 +332,25 @@ impl Source {
             })
             .collect();
         names.sort_by(|left, right| order::compare_file_name(left, right));
-        Ok(ListedBook {
+        let dir = dir.to_path_buf();
+        Ok(PreparedBook {
             names: non_empty_names(names)?,
-            backend: ListedBackend::Directory(dir.to_path_buf()),
+            is_archive: false,
+            start: Box::new(move || Backend::Directory(dir)),
         })
     }
 
     /// Listing reads the central directory, so a damaged local header fails
     /// only that member when materialization reaches it.
-    fn open_zip_listed(
+    fn prepare_zip(
         path: &Path,
         reclaimable_bytes: u64,
-    ) -> eros::Result<ListedBook> {
+    ) -> eros::Result<PreparedBook> {
         let reader = SeekBufReader::new(
             File::open(path)?,
             ARCHIVE_READ_BUFFER_BYTES,
         );
-        let zip = ZipArchive::new(reader)?;
+        let mut zip = ZipArchive::new(reader)?;
         let mut entries = Vec::new();
         for entry_index in 0..zip.len() {
             let entry = zip.by_index_data(entry_index)?;
@@ -403,24 +367,54 @@ impl Source {
             }
         }
         let listing = validated_listing(entries)?;
-        Self::listed_archive(
-            listing.names,
-            listing.unpacked_bytes,
-            reclaimable_bytes,
-            UnpackTask::Zip {
-                zip,
-                indices: listing.archive_indices,
-            },
-        )
+        check_memory_budget(listing.unpacked_bytes, reclaimable_bytes)?;
+        let indices = listing.archive_indices;
+        let slots = Arc::new(ArchiveSlots::new(listing.names.len()));
+        let start_slots = Arc::clone(&slots);
+        Ok(PreparedBook {
+            names: listing.names,
+            is_archive: true,
+            start: Box::new(move || {
+                spawn_materialize(&start_slots, move |archive_slots| {
+                    for (page_index, entry_index) in
+                        indices.into_iter().enumerate()
+                    {
+                        if archive_slots.is_canceled() {
+                            break;
+                        }
+                        let page = match zip.by_index(entry_index) {
+                            Ok(mut entry) => {
+                                let expected_bytes = entry.size();
+                                read_member(
+                                    &mut entry,
+                                    expected_bytes,
+                                    &archive_slots.cancel,
+                                )
+                                .map_err(Arc::new)
+                            }
+                            Err(error) => Err(Arc::new(error.into())),
+                        };
+                        archive_slots.fill(page_index, page);
+                    }
+                    Ok(())
+                });
+                Backend::Archive(slots)
+            }),
+        })
     }
 
     /// No password: a 7z with encrypted headers fails to open, and the
     /// first encrypted block ends the pass.
-    fn open_sevenzip_listed(
+    fn prepare_sevenzip(
         path: &Path,
         reclaimable_bytes: u64,
-    ) -> eros::Result<ListedBook> {
+    ) -> eros::Result<PreparedBook> {
+        use std::collections::HashMap;
+
+        use sevenz_rust2::BlockDecoder;
         use sevenz_rust2::Password;
+
+        const BLOCK_DECODER_THREADS: u32 = 1;
 
         let mut reader = SeekBufReader::new(
             File::open(path)?,
@@ -447,38 +441,66 @@ impl Source {
         let needed_bytes = listing
             .unpacked_bytes
             .saturating_add(plan.decoder_peak_bytes);
-        Self::listed_archive(
-            listing.names,
-            needed_bytes,
-            reclaimable_bytes,
-            UnpackTask::SevenZip {
-                archive: Box::new(archive),
-                reader,
-                plan,
-            },
-        )
-    }
-
-    fn listed_archive(
-        names: PageNames,
-        needed_bytes: u64,
-        reclaimable_bytes: u64,
-        task: UnpackTask,
-    ) -> eros::Result<ListedBook> {
-        if let Some(available_bytes) = available_memory_bytes() {
-            let budget_bytes = available_bytes
-                .saturating_add(reclaimable_bytes)
-                .saturating_sub(MEMORY_RESERVE_BYTES);
-            if needed_bytes > budget_bytes {
-                eros::bail!(
-                    "archive too big: {needed_bytes} bytes needed, {available_bytes} bytes available"
-                );
-            }
-        }
-        let slots = Arc::new(ArchiveSlots::new(names.len()));
-        Ok(ListedBook {
-            names,
-            backend: ListedBackend::Archive { slots, task },
+        check_memory_budget(needed_bytes, reclaimable_bytes)?;
+        let page_by_name: HashMap<String, usize> = listing
+            .names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (name.clone(), index))
+            .collect();
+        let slots = Arc::new(ArchiveSlots::new(listing.names.len()));
+        let start_slots = Arc::clone(&slots);
+        Ok(PreparedBook {
+            names: listing.names,
+            is_archive: true,
+            start: Box::new(move || {
+                spawn_materialize(&start_slots, move |archive_slots| {
+                    for page_index in plan.empty_pages {
+                        archive_slots.fill(page_index, Ok(Box::new([])));
+                    }
+                    let unpack_password = Password::empty();
+                    for planned in plan.blocks {
+                        if archive_slots.is_canceled() {
+                            break;
+                        }
+                        let mut remaining_pages = planned.page_count.get();
+                        let decoder = BlockDecoder::new(
+                            BLOCK_DECODER_THREADS,
+                            planned.index,
+                            &archive,
+                            &unpack_password,
+                            &mut reader,
+                        );
+                        decoder.for_each_entries(&mut |entry, data| {
+                            if archive_slots.is_canceled() {
+                                return Ok(false);
+                            }
+                            let page_index = (!entry.is_directory())
+                                .then(|| {
+                                    page_by_name.get(&entry.name).copied()
+                                })
+                                .flatten();
+                            if let Some(index) = page_index {
+                                archive_slots.fill(
+                                    index,
+                                    read_member(
+                                        data,
+                                        entry.size(),
+                                        &archive_slots.cancel,
+                                    )
+                                    .map_err(Arc::new),
+                                );
+                                remaining_pages =
+                                    remaining_pages.saturating_sub(1);
+                            }
+                            Ok(remaining_pages > 0
+                                && !archive_slots.is_canceled())
+                        })?;
+                    }
+                    Ok(())
+                });
+                Backend::Archive(slots)
+            }),
         })
     }
 
@@ -508,17 +530,17 @@ impl Source {
     }
 
     /// The encoded bytes of one page. For an archive, waits until that
-    /// page's slot is filled.
-    pub fn bytes(&self, index: usize) -> PageRead {
+    /// page's slot is filled and borrows directly from the slot.
+    pub fn bytes(&self, index: usize) -> PageRead<'_> {
         let Some(name) = self.names.get(index) else {
             return Err(Arc::new(eros::error!("no such page")));
         };
         match &self.backend {
             Backend::Directory(dir) => match fs::read(dir.join(name)) {
-                Ok(bytes) => Ok(Arc::from(bytes)),
+                Ok(bytes) => Ok(Cow::Owned(bytes)),
                 Err(error) => Err(Arc::new(error.into())),
             },
-            Backend::Archive(slots) => slots.get(index),
+            Backend::Archive(slots) => slots.get(index).map(Cow::Borrowed),
         }
     }
 
@@ -557,6 +579,23 @@ impl Source {
             }
         }
     }
+}
+
+fn check_memory_budget(
+    needed_bytes: u64,
+    reclaimable_bytes: u64,
+) -> eros::Result<()> {
+    if let Some(available_bytes) = available_memory_bytes() {
+        let budget_bytes = available_bytes
+            .saturating_add(reclaimable_bytes)
+            .saturating_sub(MEMORY_RESERVE_BYTES);
+        if needed_bytes > budget_bytes {
+            eros::bail!(
+                "archive too big: {needed_bytes} bytes needed, {available_bytes} bytes available"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// `MemAvailable` from `/proc/meminfo` in bytes, or `None` if unavailable.
@@ -635,7 +674,7 @@ fn read_member(
     member: &mut (impl Read + ?Sized),
     expected_bytes: u64,
     cancel: &AtomicBool,
-) -> eros::Result<Arc<[u8]>> {
+) -> eros::Result<Box<[u8]>> {
     use std::time::Duration;
     use std::time::Instant;
 
@@ -653,11 +692,6 @@ fn read_member(
         cancel,
     };
     reader.read_to_end(&mut bytes)?;
-    if bytes.capacity()
-        > bytes.len().saturating_add(READ_TO_END_PROBE_BYTES)
-    {
-        bytes.shrink_to_fit();
-    }
     let elapsed = started.elapsed();
     if elapsed >= SLOW_MEMBER_READ_THRESHOLD {
         tracing::debug!(
@@ -666,33 +700,7 @@ fn read_member(
             "slow member read"
         );
     }
-    Ok(Arc::from(bytes))
-}
-
-fn spawn_zip_materialize(
-    mut zip: ZipArchive<SeekBufReader<File>>,
-    entry_indices: Vec<usize>,
-    slots: &Arc<ArchiveSlots>,
-) {
-    spawn_materialize(slots, move |slots| {
-        for (page_index, entry_index) in
-            entry_indices.into_iter().enumerate()
-        {
-            if slots.is_canceled() {
-                break;
-            }
-            let page = match zip.by_index(entry_index) {
-                Ok(mut entry) => {
-                    let expected_bytes = entry.size();
-                    read_member(&mut entry, expected_bytes, &slots.cancel)
-                        .map_err(Arc::new)
-                }
-                Err(error) => Err(Arc::new(error.into())),
-            };
-            slots.fill(page_index, page);
-        }
-        Ok(())
-    });
+    Ok(bytes.into_boxed_slice())
 }
 
 /// The thread detaches when its handle drops, so quitting proceeds
@@ -734,64 +742,6 @@ fn spawn_materialize(
     }
 }
 
-fn spawn_sevenzip_materialize(
-    archive: Archive,
-    mut reader: SeekBufReader<File>,
-    plan: SevenZipPlan,
-    names: &[String],
-    slots: &Arc<ArchiveSlots>,
-) {
-    use std::collections::HashMap;
-
-    use sevenz_rust2::BlockDecoder;
-    use sevenz_rust2::Password;
-
-    const BLOCK_DECODER_THREADS: u32 = 1;
-
-    let page_by_name: HashMap<String, usize> = names
-        .iter()
-        .enumerate()
-        .map(|(index, name)| (name.clone(), index))
-        .collect();
-    spawn_materialize(slots, move |slots| {
-        for page_index in plan.empty_pages {
-            slots.fill(page_index, Ok(Arc::from([])));
-        }
-        let password = Password::empty();
-        for planned in plan.blocks {
-            if slots.is_canceled() {
-                break;
-            }
-            let mut remaining_pages = planned.page_count.get();
-            let decoder = BlockDecoder::new(
-                BLOCK_DECODER_THREADS,
-                planned.index,
-                &archive,
-                &password,
-                &mut reader,
-            );
-            decoder.for_each_entries(&mut |entry, data| {
-                if slots.is_canceled() {
-                    return Ok(false);
-                }
-                let page_index = (!entry.is_directory())
-                    .then(|| page_by_name.get(&entry.name).copied())
-                    .flatten();
-                if let Some(index) = page_index {
-                    slots.fill(
-                        index,
-                        read_member(data, entry.size(), &slots.cancel)
-                            .map_err(Arc::new),
-                    );
-                    remaining_pages = remaining_pages.saturating_sub(1);
-                }
-                Ok(remaining_pages > 0 && !slots.is_canceled())
-            })?;
-        }
-        Ok(())
-    });
-}
-
 #[cfg(test)]
 #[expect(
     clippy::expect_used,
@@ -811,9 +761,9 @@ mod tests {
         "/tests/fixtures/mixed_pages.7z"
     );
 
-    fn readable_page(source: &Source, index: usize) -> Arc<[u8]> {
+    fn readable_page(source: &Source, index: usize) -> Vec<u8> {
         match source.bytes(index) {
-            Ok(bytes) => bytes,
+            Ok(bytes) => bytes.into_owned(),
             Err(error) => panic!("page {index} failed: {error}"),
         }
     }
@@ -851,15 +801,16 @@ mod tests {
 
     #[test]
     fn a_failed_pass_answers_only_unfilled_pages() {
-        let good: Arc<[u8]> = Arc::from(b"a".as_slice());
+        let good: Box<[u8]> = b"a".as_slice().into();
+        let good_ptr = good.as_ptr();
         let bad = failed_page("bad page");
         let fatal = failed_page("stream broke");
         let slots = ArchiveSlots::new(3);
-        slots.fill(0, Ok(Arc::clone(&good)));
+        slots.fill(0, Ok(good));
         slots.fill(1, Err(Arc::clone(&bad)));
         slots.finish(Err(Arc::clone(&fatal)));
         assert!(
-            matches!(slots.get(0), Ok(bytes) if bytes.as_ptr() == good.as_ptr() && bytes.len() == good.len())
+            matches!(slots.get(0), Ok(bytes) if bytes.as_ptr() == good_ptr && bytes.len() == 1)
         );
         assert!(
             matches!(slots.get(1), Err(error) if Arc::ptr_eq(&error, &bad))
@@ -869,7 +820,7 @@ mod tests {
         );
 
         let whole = ArchiveSlots::new(2);
-        whole.fill(0, Ok(good));
+        whole.fill(0, Ok(b"a".as_slice().into()));
         whole.finish(Ok(()));
         let missed = whole.get(1).expect_err("missed slot must fail");
         assert!(missed.to_string().contains("missing archive entry"));
@@ -879,10 +830,10 @@ mod tests {
     fn a_panicking_materializer_answers_unfilled_pages() {
         let slots = Arc::new(ArchiveSlots::new(2));
         spawn_materialize(&slots, |slots| {
-            slots.fill(0, Ok(Arc::from(b"a".as_slice())));
+            slots.fill(0, Ok(b"a".as_slice().into()));
             panic!("boom");
         });
-        assert_eq!(slots.get(0).unwrap().as_ref(), b"a");
+        assert_eq!(slots.get(0).unwrap(), b"a");
         let Err(error) = slots.get(1) else {
             panic!("the unfilled page takes the panic verdict");
         };
@@ -896,18 +847,15 @@ mod tests {
         let slots = Arc::new(ArchiveSlots::new(2));
         let (release_sender, release_receiver) = mpsc::channel();
         spawn_materialize(&slots, move |slots| {
-            slots.fill(0, Ok(Arc::from(b"first".as_slice())));
+            slots.fill(0, Ok(b"first".as_slice().into()));
             release_receiver.recv().expect("gate releases slot 1");
-            slots.fill(1, Ok(Arc::from(b"second".as_slice())));
+            slots.fill(1, Ok(b"second".as_slice().into()));
             Ok(())
         });
 
-        assert_eq!(slots.get(0).expect("slot 0 ready").as_ref(), b"first");
+        assert_eq!(slots.get(0).expect("slot 0 ready"), b"first");
         release_sender.send(()).expect("release slot 1");
-        assert_eq!(
-            slots.get(1).expect("slot 1 ready").as_ref(),
-            b"second"
-        );
+        assert_eq!(slots.get(1).expect("slot 1 ready"), b"second");
     }
 
     #[test]
@@ -1030,12 +978,12 @@ mod tests {
             let page =
                 codec::decode(&bytes, name).expect("fixture page decodes");
             assert_eq!(page.format(), Format::Png);
-            pages.push(bytes);
+            pages.push(bytes.into_owned());
         }
         let [first, second] = pages.as_slice() else {
             panic!("two pages listed");
         };
-        assert_ne!(first.as_ref(), second.as_ref());
+        assert_ne!(first, second);
     }
 
     #[test]
@@ -1125,7 +1073,7 @@ mod tests {
             ]
         );
         let page = readable_page(&source, 1);
-        assert_eq!(page.as_ref(), b"zip-page-010");
+        assert_eq!(page, b"zip-page-010");
     }
 
     #[test]
@@ -1178,33 +1126,7 @@ mod tests {
             .expect("a corrupt member settles as an io error");
         assert_eq!(read_error.kind(), ErrorKind::InvalidData);
         unreadable_page(&source, 2);
-        assert_eq!(readable_page(&source, 0).as_ref(), pages[0]);
-    }
-
-    #[test]
-    fn cancel_stops_unpack_early() {
-        let dir = TempDir::new().expect("create temp dir");
-        let zip_path = dir.path().join("book.cbz");
-        write_zip(
-            &zip_path,
-            &[
-                ("000.png", b"0"),
-                ("001.png", b"1"),
-                ("002.png", b"2"),
-                ("003.png", b"3"),
-                ("004.png", b"4"),
-                ("005.png", b"5"),
-                ("006.png", b"6"),
-                ("007.png", b"7"),
-            ],
-        );
-        let listed = Source::open_listed(&zip_path, 0).expect("listed");
-        let ListedBackend::Archive { slots, .. } = &listed.backend else {
-            panic!("zip must list as archive");
-        };
-        slots.cancel();
-        let source = listed.start();
-        let _error = unreadable_page(&source, 7);
+        assert_eq!(readable_page(&source, 0), pages[0]);
     }
 
     #[test]

@@ -146,20 +146,23 @@ fn lzma_growth_peak_bytes(
     unpacked_bytes: u64,
 ) -> u64 {
     const MIN_GROWTH_BYTES: u64 = 64 * 1024;
+    const GROWTH_FACTOR: u64 = 2;
 
     let target_bytes = unpacked_bytes.min(dictionary_bytes);
     if target_bytes == 0 {
         return 0;
     }
-    let mut previous_bytes = 0_u64;
-    let mut capacity_bytes = 0_u64;
-    while capacity_bytes < target_bytes {
-        previous_bytes = capacity_bytes;
-        capacity_bytes = capacity_bytes
-            .saturating_mul(2)
-            .max(MIN_GROWTH_BYTES)
-            .min(dictionary_bytes);
-    }
+    let previous_bytes = if target_bytes <= MIN_GROWTH_BYTES {
+        0
+    } else {
+        let highest_bit_index =
+            u64::BITS - 1 - (target_bytes - 1).leading_zeros();
+        1_u64 << highest_bit_index
+    };
+    let capacity_bytes = previous_bytes
+        .saturating_mul(GROWTH_FACTOR)
+        .max(MIN_GROWTH_BYTES)
+        .min(dictionary_bytes);
     previous_bytes.saturating_add(capacity_bytes)
 }
 

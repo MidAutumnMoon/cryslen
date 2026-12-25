@@ -188,25 +188,12 @@ impl ThumbHandle {
     }
 
     pub fn record(&self, page: usize, thumb: EncodedThumb) {
-        self.record_inner(page, thumb, false);
-    }
-
-    pub fn record_overwrite(&self, page: usize, thumb: EncodedThumb) {
-        self.record_inner(page, thumb, true);
-    }
-
-    fn record_inner(
-        &self,
-        page: usize,
-        thumb: EncodedThumb,
-        overwrite: bool,
-    ) {
         let should_flush = {
             let mut state = self.state.lock();
             let Some(is_available) = state.available.get_mut(page) else {
                 return;
             };
-            if !overwrite && *is_available {
+            if *is_available {
                 return;
             }
             *is_available = true;
@@ -589,6 +576,8 @@ fn book_key(
     use xxhash_rust::xxh3::Xxh3;
 
     const KEY_FIELD_SEPARATOR: &[u8] = b"\0";
+    const ENTRY_METADATA_PRESENT_TAG: &[u8] = &[1];
+    const ENTRY_METADATA_MISSING_TAG: &[u8] = &[0];
 
     let normalized = catalog::normalize_path(path);
     let metadata = fs::metadata(&normalized).ok()?;
@@ -616,6 +605,29 @@ fn book_key(
     for name in names {
         hasher.update(name.as_bytes());
         hasher.update(KEY_FIELD_SEPARATOR);
+        if !archive {
+            match fs::metadata(normalized.join(name)) {
+                Ok(entry_metadata) => {
+                    let entry_modified = entry_metadata
+                        .modified()
+                        .ok()
+                        .and_then(|time| {
+                            time.duration_since(SystemTime::UNIX_EPOCH)
+                                .ok()
+                        })
+                        .unwrap_or_default();
+                    hasher.update(ENTRY_METADATA_PRESENT_TAG);
+                    hasher.update(&entry_metadata.len().to_le_bytes());
+                    hasher.update(&entry_modified.as_secs().to_le_bytes());
+                    hasher.update(
+                        &entry_modified.subsec_nanos().to_le_bytes(),
+                    );
+                }
+                Err(_) => {
+                    hasher.update(ENTRY_METADATA_MISSING_TAG);
+                }
+            }
+        }
     }
     Some(hasher.digest128().to_le_bytes())
 }
@@ -672,7 +684,7 @@ mod tests {
         height: u32,
     ) -> (EncodedThumb, ThumbImage) {
         let encoded =
-            resample::derive_thumb(&testkit::rgba_page(width, height), 1)
+            resample::derive_thumb(&testkit::rgba_page(width, height))
                 .expect("thumb");
         let decoded = decode_thumb_image(
             encoded.page_dims,
@@ -860,5 +872,28 @@ mod tests {
         migrated.record(0, thumb_b);
         migrated.flush();
         assert!(migrated.load(0).is_some());
+    }
+
+    #[test]
+    fn dir_book_key_changes_when_member_file_changes() {
+        let (_dir, _root, store) = open_temp_store();
+        let book_dir = TempDir::new().expect("book dir");
+        let page_path = book_dir.path().join("000.png");
+        let names = vec![String::from("000.png")];
+        let (thumb, _) = sample_thumb(24, 10);
+
+        fs::write(&page_path, b"first-version").expect("write v1");
+        let first_handle = store
+            .open_book(book_dir.path(), false, &names)
+            .expect("first handle");
+        first_handle.record(0, thumb);
+        first_handle.flush();
+        assert!(first_handle.has(0));
+
+        fs::write(&page_path, b"second-version-longer").expect("write v2");
+        let second_handle = store
+            .open_book(book_dir.path(), false, &names)
+            .expect("second handle");
+        assert!(!second_handle.has(0));
     }
 }

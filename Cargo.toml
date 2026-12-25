@@ -19,16 +19,12 @@ glutin-winit = { version = "0.5", default-features = false, features = ["egl", "
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland"] }
 
 crossbeam-channel = "0.5"
-enum-map = "3.1"
 strum = { version = "0.28", features = ["derive"] }
 
 eros = { version = "0.8", default-features = false, features = ["backtrace", "location"] }
-fast_image_resize = "6"
-gif = "0.14"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "tiff"] }
 indoc = "2"
 parking_lot = "0.13"
-png = "0.18"
 redb = "5"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 sevenz-rust2 = { version = "0.30", default-features = false, features = ["bzip2"] }
@@ -42,6 +38,7 @@ rustfs-mimalloc = { version = "0.8.0", features = ["override", "no_profile"] }
 xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
 
 [dev-dependencies]
+png = "0.18"
 proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = "3"
 

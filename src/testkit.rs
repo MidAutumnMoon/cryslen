@@ -9,17 +9,11 @@ use image::codecs::gif::Repeat;
 
 use crate::image::pixels::Format;
 use crate::image::pixels::Image;
-use crate::image::pixels::ImageLimits;
 use crate::image::pixels::Pixels;
 use crate::image::pixels::RGBA_BYTES_PER_PIXEL;
 use crate::image::pixels::Transfer;
 
-pub const TEST_FIT_BOX: (u32, u32) = (2560, 1440);
-
-pub fn limits() -> ImageLimits {
-    const MAX_TEXTURE_EDGE: u32 = 16_384;
-    ImageLimits::new(TEST_FIT_BOX, MAX_TEXTURE_EDGE)
-}
+pub const TEST_MAX_TEXTURE_EDGE: u32 = 16_384;
 
 pub fn nz(value: usize) -> NonZeroUsize {
     NonZeroUsize::new(value).expect("non-zero test value")

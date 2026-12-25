@@ -10,19 +10,15 @@ use libavif_sys::avifImage;
 use libavif_sys::avifResult;
 
 use crate::image::pixels;
+use crate::image::pixels::Depth;
 use crate::image::pixels::Image;
-use crate::image::pixels::SamplePlanes;
+use crate::image::pixels::Plane;
+use crate::image::pixels::PlaneSet;
 use crate::image::pixels::Subsampling;
-use crate::image::pixels::WideDepth;
 
 /// dav1d parallelism saturates quickly on stills, so the thread count
 /// is capped.
 const MAX_DAV1D_THREADS: i32 = 4;
-
-enum AvifDepth {
-    U8,
-    U16(WideDepth),
-}
 
 pub fn decode(bytes: &[u8], max_threads: usize) -> eros::Result<Image> {
     use libavif_sys::AVIF_MATRIX_COEFFICIENTS_BT470BG;
@@ -48,11 +44,11 @@ pub fn decode(bytes: &[u8], max_threads: usize) -> eros::Result<Image> {
     let frame = decoder.image()?;
 
     let (width, height) = (frame.width, frame.height);
-    let avif_depth = match frame.depth {
-        8 => AvifDepth::U8,
-        10 => AvifDepth::U16(WideDepth::D10),
-        12 => AvifDepth::U16(WideDepth::D12),
-        16 => AvifDepth::U16(WideDepth::D16),
+    let depth = match frame.depth {
+        8 => Depth::D8,
+        10 => Depth::D10,
+        12 => Depth::D12,
+        16 => Depth::D16,
         _ => eros::bail!("avif: bad depth"),
     };
     pixels::admit_dims(width, height, "avif: bad dimensions")?;
@@ -68,26 +64,12 @@ pub fn decode(bytes: &[u8], max_threads: usize) -> eros::Result<Image> {
     };
     let orientation = orientation(frame);
     if frame.yuvFormat == AVIF_PIXEL_FORMAT_YUV400 {
-        let planes = match avif_depth {
-            AvifDepth::U8 => {
-                // SAFETY: the guard keeps `frame`'s planes live; `copy_plane` rejects null/short strides.
-                let (luma, alpha) =
-                    unsafe { copy_gray_planes::<u8>(frame) }?;
-                SamplePlanes::U8 {
-                    planes: [luma],
-                    alpha,
-                }
-            }
-            AvifDepth::U16(depth) => {
-                // SAFETY: the guard keeps `frame`'s planes live; `copy_plane` rejects null/short strides.
-                let (luma, alpha) =
-                    unsafe { copy_gray_planes::<u16>(frame) }?;
-                SamplePlanes::U16 {
-                    depth,
-                    planes: [luma],
-                    alpha,
-                }
-            }
+        // SAFETY: the guard keeps `frame`'s planes live; `copy_plane` rejects null/short strides.
+        let (luma, alpha) = unsafe { copy_gray_planes(frame, depth) }?;
+        let planes = PlaneSet {
+            depth,
+            planes: [luma],
+            alpha,
         };
         return Ok(Image::gray(
             width,
@@ -124,23 +106,13 @@ pub fn decode(bytes: &[u8], max_threads: usize) -> eros::Result<Image> {
         eros::bail!("avif: unsupported rotated 4:2:2");
     }
 
-    let planes = match avif_depth {
-        AvifDepth::U8 => {
-            // SAFETY: the guard keeps `frame`'s planes live; `copy_plane` rejects null/short strides.
-            let (yuv, alpha) =
-                unsafe { copy_yuv_planes::<u8>(frame, subsampling) }?;
-            SamplePlanes::U8 { planes: yuv, alpha }
-        }
-        AvifDepth::U16(depth) => {
-            // SAFETY: the guard keeps `frame`'s planes live; `copy_plane` rejects null/short strides.
-            let (yuv, alpha) =
-                unsafe { copy_yuv_planes::<u16>(frame, subsampling) }?;
-            SamplePlanes::U16 {
-                depth,
-                planes: yuv,
-                alpha,
-            }
-        }
+    // SAFETY: the guard keeps `frame`'s planes live; `copy_plane` rejects null/short strides.
+    let (yuv, alpha) =
+        unsafe { copy_yuv_planes(frame, depth, subsampling) }?;
+    let planes = PlaneSet {
+        depth,
+        planes: yuv,
+        alpha,
     };
 
     Ok(Image::yuv(
@@ -219,22 +191,18 @@ fn check(code: avifResult, what: &'static str) -> eros::Result<()> {
     eros::bail!("{what}: {detail}")
 }
 
-type GrayPlanes<Sample> = (Box<[Sample]>, Option<Box<[Sample]>>);
-type YuvPlanes<Sample> = ([Box<[Sample]>; 3], Option<Box<[Sample]>>);
-
 /// # Safety
 ///
 /// Live non-null planes in `frame` must hold `frame.height` rows at their
 /// declared row strides.
-unsafe fn copy_gray_planes<Sample>(
+unsafe fn copy_gray_planes(
     frame: &avifImage,
-) -> eros::Result<GrayPlanes<Sample>>
-where
-    Sample: Copy + Default + Pod,
-{
+    depth: Depth,
+) -> eros::Result<(Plane, Option<Plane>)> {
     // SAFETY: caller guarantees `frame`'s luma plane is live.
     let luma = unsafe {
-        copy_plane::<Sample>(
+        copy_plane_for_depth(
+            depth,
             frame.yuvPlanes[0],
             frame.yuvRowBytes[0],
             frame.width,
@@ -245,7 +213,8 @@ where
     let alpha = unsafe {
         (!frame.alphaPlane.is_null())
             .then(|| {
-                copy_plane::<Sample>(
+                copy_plane_for_depth(
+                    depth,
                     frame.alphaPlane,
                     frame.alphaRowBytes,
                     frame.width,
@@ -261,20 +230,19 @@ where
 ///
 /// Live non-null planes in `frame` must hold their subsampled dimensions at
 /// their declared row strides.
-unsafe fn copy_yuv_planes<Sample>(
+unsafe fn copy_yuv_planes(
     frame: &avifImage,
+    depth: Depth,
     subsampling: Subsampling,
-) -> eros::Result<YuvPlanes<Sample>>
-where
-    Sample: Copy + Default + Pod,
-{
+) -> eros::Result<([Plane; 3], Option<Plane>)> {
     // SAFETY: caller guarantees `frame`'s luma and alpha planes are live.
-    let (luma, alpha) = unsafe { copy_gray_planes::<Sample>(frame) }?;
+    let (luma, alpha) = unsafe { copy_gray_planes(frame, depth) }?;
     let (_, (chroma_width, chroma_height)) =
         pixels::plane_dims((frame.width, frame.height), subsampling);
     // SAFETY: caller guarantees `frame`'s Cb plane is live.
     let cb = unsafe {
-        copy_plane::<Sample>(
+        copy_plane_for_depth(
+            depth,
             frame.yuvPlanes[1],
             frame.yuvRowBytes[1],
             chroma_width,
@@ -283,7 +251,8 @@ where
     }?;
     // SAFETY: caller guarantees `frame`'s Cr plane is live.
     let cr = unsafe {
-        copy_plane::<Sample>(
+        copy_plane_for_depth(
+            depth,
             frame.yuvPlanes[2],
             frame.yuvRowBytes[2],
             chroma_width,
@@ -291,6 +260,32 @@ where
         )
     }?;
     Ok(([luma, cb, cr], alpha))
+}
+
+/// # Safety
+///
+/// When non-null, `plane_pointer` must hold `height` live rows spaced by
+/// `row_stride` bytes.
+unsafe fn copy_plane_for_depth(
+    depth: Depth,
+    plane_pointer: *const u8,
+    row_stride: u32,
+    width: u32,
+    height: u32,
+) -> eros::Result<Plane> {
+    if depth.is_wide() {
+        // SAFETY: caller guarantees the plane holds `height` live rows at `row_stride`.
+        unsafe {
+            copy_plane::<u16>(plane_pointer, row_stride, width, height)
+        }
+        .map(Plane::U16)
+    } else {
+        // SAFETY: caller guarantees the plane holds `height` live rows at `row_stride`.
+        unsafe {
+            copy_plane::<u8>(plane_pointer, row_stride, width, height)
+        }
+        .map(Plane::U8)
+    }
 }
 
 /// # Safety
@@ -539,8 +534,8 @@ mod tests {
         assert_eq!((page.width(), page.height()), (32, 16));
         let Pixels::Gray {
             planes:
-                SamplePlanes::U16 {
-                    planes: [luma],
+                PlaneSet {
+                    planes: [Plane::U16(luma)],
                     alpha,
                     ..
                 },

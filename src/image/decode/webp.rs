@@ -206,8 +206,10 @@ fn decode_yuv(
     use libwebp_sys::WebPDecode;
     use libwebp_sys::WebPYUVABuffer;
 
+    use crate::image::pixels::Depth;
     use crate::image::pixels::Matrix;
-    use crate::image::pixels::SamplePlanes;
+    use crate::image::pixels::Plane;
+    use crate::image::pixels::PlaneSet;
     use crate::image::pixels::Transfer;
     use crate::image::pixels::YuvSpec;
 
@@ -261,11 +263,12 @@ fn decode_yuv(
             full_range: false,
             matrix: Matrix::Bt601,
         },
-        SamplePlanes::U8 {
+        PlaneSet {
+            depth: Depth::D8,
             planes: [
-                luma.into_boxed_slice(),
-                cb.into_boxed_slice(),
-                cr.into_boxed_slice(),
+                Plane::U8(luma.into_boxed_slice()),
+                Plane::U8(cb.into_boxed_slice()),
+                Plane::U8(cr.into_boxed_slice()),
             ],
             alpha: None,
         },
@@ -335,30 +338,8 @@ pub(super) fn play(
     if features.has_animation == 0 {
         return Ok(());
     }
-    play_frames(bytes, exif_orientation(bytes), false, on_frame)
-}
-
-fn decode_animated_first_frame(
-    bytes: &[u8],
-    orientation: Orientation,
-    use_threads: bool,
-) -> eros::Result<Image> {
-    let mut decoder = AnimDecoderGuard::open(bytes, use_threads)?;
-    if !decoder.has_more_frames() {
-        eros::bail!("missing animation frame");
-    }
-    let (rgba, _timestamp_ms) = decoder.next_frame()?;
-    Ok(finish_rgba(rgba, decoder.dims, orientation)?
-        .with_animated(decoder.frame_count > 1))
-}
-
-fn play_frames(
-    bytes: &[u8],
-    orientation: Orientation,
-    use_threads: bool,
-    on_frame: &mut dyn FnMut(Image, Duration) -> bool,
-) -> eros::Result<()> {
-    let mut decoder = AnimDecoderGuard::open(bytes, use_threads)?;
+    let orientation = exif_orientation(bytes);
+    let mut decoder = AnimDecoderGuard::open(bytes, false)?;
 
     loop {
         let mut frame_count = 0_usize;
@@ -381,6 +362,20 @@ fn play_frames(
         }
         decoder.reset();
     }
+}
+
+fn decode_animated_first_frame(
+    bytes: &[u8],
+    orientation: Orientation,
+    use_threads: bool,
+) -> eros::Result<Image> {
+    let mut decoder = AnimDecoderGuard::open(bytes, use_threads)?;
+    if !decoder.has_more_frames() {
+        eros::bail!("missing animation frame");
+    }
+    let (rgba, _timestamp_ms) = decoder.next_frame()?;
+    Ok(finish_rgba(rgba, decoder.dims, orientation)?
+        .with_animated(decoder.frame_count > 1))
 }
 
 struct DecoderConfigGuard(WebPDecoderConfig);
@@ -839,9 +834,10 @@ mod tests {
 
     #[test]
     fn webp_decodes_yuv_rgba_and_animation() {
+        use crate::image::pixels::Depth;
         use crate::image::pixels::Matrix;
         use crate::image::pixels::Pixels;
-        use crate::image::pixels::SamplePlanes;
+        use crate::image::pixels::PlaneSet;
 
         let lossy =
             encode_rgba(5, 3, &[200_u8, 120, 60, 255].repeat(15), false);
@@ -859,7 +855,14 @@ mod tests {
         assert_eq!(spec.subsampling, Subsampling::Yuv420);
         assert_eq!(spec.matrix, Matrix::Bt601);
         assert!(!spec.full_range);
-        assert!(matches!(planes, SamplePlanes::U8 { alpha: None, .. }));
+        assert!(matches!(
+            planes,
+            PlaneSet {
+                depth: Depth::D8,
+                alpha: None,
+                ..
+            }
+        ));
 
         let lossless =
             encode_rgba(4, 2, &[10_u8, 20, 30, 255].repeat(8), true);

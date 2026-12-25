@@ -23,7 +23,6 @@ use winit::event_loop::ActiveEventLoop;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window as WinitWindow;
 
-use crate::image::pixels::ImageLimits;
 use crate::render::textures::DrawQuad;
 use crate::render::textures::PageRenderer;
 
@@ -162,7 +161,6 @@ pub struct Window {
     surface: Surface<WindowSurface>,
     winit: WinitWindow,
     _display: OwnedDisplayHandle,
-    limits: ImageLimits,
     /// Alpha config matched. The fallback may still carry alpha bits; the
     /// opaque hint and clear hide them.
     translucent: bool,
@@ -320,11 +318,6 @@ impl Window {
         }
         let gl = Arc::new(gl);
         let pages = PageRenderer::new(Arc::clone(&gl))?;
-        let limits = compute_image_limits(
-            &window,
-            event_loop,
-            pages.max_texture_edge(),
-        );
         let egui = Egui::new(Arc::clone(&gl))?;
         Ok(Self {
             egui,
@@ -334,15 +327,13 @@ impl Window {
             surface,
             winit: window,
             _display: display,
-            limits,
             translucent,
             resized_to: (width, height),
         })
     }
 
-    #[must_use]
-    pub const fn limits(&self) -> ImageLimits {
-        self.limits
+    pub const fn max_texture_edge(&self) -> u32 {
+        self.pages.max_texture_edge()
     }
 
     #[must_use]
@@ -408,41 +399,6 @@ impl Window {
         self.surface.resize(&self.context, width, height);
         self.resized_to = (size.width, size.height);
     }
-}
-
-fn compute_image_limits(
-    winit: &WinitWindow,
-    event_loop: &ActiveEventLoop,
-    max_texture_edge: u32,
-) -> ImageLimits {
-    let monitor_box = winit
-        .current_monitor()
-        .or_else(|| event_loop.primary_monitor())
-        .or_else(|| {
-            event_loop.available_monitors().max_by_key(|monitor| {
-                let size = monitor.size();
-                u64::from(size.width) * u64::from(size.height)
-            })
-        })
-        .map(|monitor| {
-            let size = monitor.size();
-            (size.width, size.height)
-        })
-        .filter(|&(width, height)| width > 0 && height > 0);
-    let window_size = winit.inner_size();
-    let window_box = (window_size.width, window_size.height);
-    let limits = ImageLimits::new(
-        monitor_box.unwrap_or(window_box),
-        max_texture_edge,
-    );
-    tracing::debug!(
-        ?monitor_box,
-        ?window_box,
-        fit_box = ?limits.fit_box(),
-        max_texture_edge = limits.max_texture_edge(),
-        "display limits"
-    );
-    limits
 }
 
 /// Framebuffer clear color, premultiplied because Wayland composites

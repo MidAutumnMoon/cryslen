@@ -1,4 +1,4 @@
-//! Self-paced animated frame playback feeding `Role::Fit` via a 1-frame mailbox.
+//! Self-paced animated frame playback feeding `Role::Page` via a 1-frame mailbox.
 
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -10,7 +10,6 @@ use parking_lot::Mutex;
 
 use crate::book::source::Source;
 use crate::image::pixels::Image;
-use crate::image::pixels::ImageLimits;
 
 /// Browser convention treats `<= 10ms` delays as 100ms while preserving 60fps (`16ms`).
 const SHORT_FRAME_DELAY_MAX: Duration = Duration::from_millis(10);
@@ -89,7 +88,7 @@ impl SeatPlayer {
     fn start(
         page: usize,
         source: Arc<Source>,
-        limits: ImageLimits,
+        max_texture_edge: u32,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         use std::thread::Builder;
@@ -99,7 +98,13 @@ impl SeatPlayer {
         let worker = Builder::new()
             .name(String::from("cy-anim"))
             .spawn(move || {
-                run_worker(page, &source, limits, &worker_mailbox, &*wake);
+                run_worker(
+                    page,
+                    &source,
+                    max_texture_edge,
+                    &worker_mailbox,
+                    &*wake,
+                );
             })
             .inspect_err(|error| {
                 tracing::warn!(page, %error, "could not spawn playback worker");
@@ -120,28 +125,33 @@ impl Drop for SeatPlayer {
 }
 
 pub struct Playback {
+    source: Arc<Source>,
+    max_texture_edge: u32,
+    wake: Arc<dyn Fn() + Send + Sync>,
     seats: [Option<SeatPlayer>; 2],
     ready_for_next_frame: bool,
 }
 
-impl Default for Playback {
-    fn default() -> Self {
+impl Playback {
+    pub fn new(
+        source: Arc<Source>,
+        max_texture_edge: u32,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
         Self {
+            source,
+            max_texture_edge,
+            wake,
             seats: [None, None],
             ready_for_next_frame: true,
         }
     }
-}
 
-impl Playback {
     /// Sync active workers to `targets` and upload at most one ready frame
     /// per seat when the previous frame has been presented.
     pub fn step(
         &mut self,
         targets: [Option<usize>; 2],
-        source: &Arc<Source>,
-        limits: ImageLimits,
-        wake: &Arc<dyn Fn() + Send + Sync>,
         mut upload: impl FnMut(usize, &Image),
     ) -> bool {
         let mut next_seats: [Option<SeatPlayer>; 2] = [None, None];
@@ -163,9 +173,9 @@ impl Playback {
             tracing::debug!(page, "playback start");
             *next_slot = Some(SeatPlayer::start(
                 page,
-                Arc::clone(source),
-                limits,
-                Arc::clone(wake),
+                Arc::clone(&self.source),
+                self.max_texture_edge,
+                Arc::clone(&self.wake),
             ));
             added_any = true;
         }
@@ -216,16 +226,13 @@ impl Playback {
 fn run_worker(
     page: usize,
     source: &Source,
-    limits: ImageLimits,
+    max_texture_edge: u32,
     mailbox: &Mailbox,
     wake: &dyn Fn(),
 ) {
     use crate::book::source;
     use crate::image::decode::codec;
-    use crate::image::pixels::TargetRole;
     use crate::image::resample;
-
-    const PLAYBACK_RESAMPLE_THREADS: usize = 1;
 
     let bytes = match source.bytes(page) {
         Ok(bytes) => bytes,
@@ -243,13 +250,11 @@ fn run_worker(
     let result = source::catch_panic("playback", || {
         codec::play(&bytes, page_name, &mut |raw_image, raw_delay| {
             let delay = frame_delay(raw_delay);
-            let fit_image = match resample::derive(
-                &raw_image,
-                TargetRole::Fit,
-                limits,
-                PLAYBACK_RESAMPLE_THREADS,
+            let frame_image = match resample::clamp_to_max_edge(
+                raw_image,
+                max_texture_edge,
             ) {
-                Ok(fit_image) => fit_image,
+                Ok(frame_image) => frame_image,
                 Err(fault) => {
                     tracing::warn!(
                         page,
@@ -259,7 +264,7 @@ fn run_worker(
                     return false;
                 }
             };
-            if !mailbox.publish_at(fit_image.into_owned(), due) {
+            if !mailbox.publish_at(frame_image, due) {
                 return false;
             }
             due = next_due(due, Instant::now(), delay);
@@ -344,21 +349,20 @@ mod tests {
         let source = Arc::new(Source::open(dir.path()).expect("source"));
         let wake = testkit::noop_wake();
 
-        let mut playback = Playback::default();
+        let mut playback = Playback::new(
+            Arc::clone(&source),
+            testkit::TEST_MAX_TEXTURE_EDGE,
+            wake,
+        );
         let mut seen_colors = Vec::new();
         let mut verified_gate = false;
         testkit::eventually("animated gif never looped", || {
-            let uploaded = playback.step(
-                [Some(0), Some(1)],
-                &source,
-                testkit::limits(),
-                &wake,
-                |page, image| {
+            let uploaded =
+                playback.step([Some(0), Some(1)], |page, image| {
                     assert_eq!(page, 0, "still png must emit no frames");
                     assert_eq!((image.width(), image.height()), (8, 8));
                     seen_colors.push(testkit::first_rgba_pixel(image));
-                },
-            );
+                });
             if uploaded {
                 if !verified_gate {
                     let has_queued_frame =
@@ -373,13 +377,9 @@ mod tests {
                     );
                     let mut uploaded_again = false;
                     assert!(
-                        !playback.step(
-                            [Some(0), Some(1)],
-                            &source,
-                            testkit::limits(),
-                            &wake,
-                            |_, _| uploaded_again = true,
-                        ),
+                        !playback.step([Some(0), Some(1)], |_, _| {
+                            uploaded_again = true;
+                        }),
                         "unpresented frame must gate next upload"
                     );
                     assert!(!uploaded_again);
@@ -405,13 +405,7 @@ mod tests {
             .expect("png worker spawned");
         png_worker.join().expect("png worker finished cleanly");
 
-        playback.step(
-            [None, None],
-            &source,
-            testkit::limits(),
-            &wake,
-            |_, _| {},
-        );
+        playback.step([None, None], |_, _| {});
         playback.stop_and_join();
     }
 }

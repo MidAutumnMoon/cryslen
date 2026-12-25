@@ -66,24 +66,6 @@ impl Depth {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WideDepth {
-    D10,
-    D12,
-    D16,
-}
-
-impl WideDepth {
-    #[must_use]
-    pub const fn depth(self) -> Depth {
-        match self {
-            Self::D10 => Depth::D10,
-            Self::D12 => Depth::D12,
-            Self::D16 => Depth::D16,
-        }
-    }
-}
-
 /// Sample encoding. SDR pages are sRGB-class gamma; PQ pages are
 /// absolute-luminance HDR, tone-mapped to SDR in the shader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,7 +117,7 @@ pub struct PageInfo {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ImageMeta {
+struct ImageMeta {
     /// Decoded dimensions of this representation; may be downsampled from `page_dims`.
     pub width: u32,
     pub height: u32,
@@ -174,45 +156,6 @@ impl ImageMeta {
     }
 }
 
-/// Resolution tier produced by the decode pool.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum TargetRole {
-    Fit,
-    Full,
-}
-
-/// Session-wide target box and GPU texture ceiling.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ImageLimits {
-    fit_box: (u32, u32),
-    max_texture_edge: u32,
-}
-
-impl ImageLimits {
-    /// Clamps `max_texture_edge >= THUMB_EDGE` and each `fit_box` axis
-    /// into `[THUMB_EDGE, max_texture_edge]`.
-    pub fn new(fit_box: (u32, u32), max_texture_edge: u32) -> Self {
-        let max_texture_edge = max_texture_edge.max(THUMB_EDGE);
-        Self {
-            fit_box: (
-                fit_box.0.clamp(THUMB_EDGE, max_texture_edge),
-                fit_box.1.clamp(THUMB_EDGE, max_texture_edge),
-            ),
-            max_texture_edge,
-        }
-    }
-
-    #[must_use]
-    pub const fn fit_box(self) -> (u32, u32) {
-        self.fit_box
-    }
-
-    #[must_use]
-    pub const fn max_texture_edge(self) -> u32 {
-        self.max_texture_edge
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextureFault {
     pub dims: (u32, u32),
@@ -247,122 +190,65 @@ impl Display for TextureFault {
 
 impl Error for TextureFault {}
 
-/// Homogeneous sample planes keeping native `u8`/`u16` alignment and a
-/// bit depth consistent across all color and alpha planes by type.
+/// Raw sample storage for a single image plane.
 #[derive(Clone, PartialEq, Eq)]
-pub enum SamplePlanes<const PLANES: usize> {
-    U8 {
-        planes: [Box<[u8]>; PLANES],
-        alpha: Option<Box<[u8]>>,
-    },
-    U16 {
-        depth: WideDepth,
-        planes: [Box<[u16]>; PLANES],
-        alpha: Option<Box<[u16]>>,
-    },
+pub enum Plane {
+    U8(Box<[u8]>),
+    U16(Box<[u16]>),
 }
 
-impl<const PLANES: usize> SamplePlanes<PLANES> {
-    #[must_use]
-    pub const fn depth(&self) -> Depth {
+impl Plane {
+    pub const fn is_wide(&self) -> bool {
+        matches!(self, Self::U16(_))
+    }
+
+    pub fn byte_len(&self) -> usize {
         match self {
-            Self::U8 { .. } => Depth::D8,
-            Self::U16 { depth, .. } => depth.depth(),
+            Self::U8(samples) => size_of_val(samples.as_ref()),
+            Self::U16(samples) => size_of_val(samples.as_ref()),
         }
     }
 
-    #[must_use]
-    pub fn resident_bytes(&self) -> usize {
+    pub fn as_bytes(&self) -> &[u8] {
         match self {
-            Self::U8 { planes, alpha } => {
-                planes_byte_len(planes, alpha.as_deref())
+            Self::U8(samples) => samples,
+            Self::U16(samples) => bytemuck::cast_slice(samples),
+        }
+    }
+
+    pub fn sample_f32(&self, index: usize) -> f32 {
+        match self {
+            Self::U8(samples) => {
+                samples.get(index).copied().map_or(0.0, f32::from)
             }
-            Self::U16 { planes, alpha, .. } => {
-                planes_byte_len(planes, alpha.as_deref())
+            Self::U16(samples) => {
+                samples.get(index).copied().map_or(0.0, f32::from)
             }
         }
     }
 
-    fn transform_uniform(
+    pub fn transform(
         &self,
         dims: (u32, u32),
         orientation: Orientation,
     ) -> Self {
         match self {
-            Self::U8 { planes, alpha } => Self::U8 {
-                planes: planes.each_ref().map(|plane| {
-                    transform_samples(plane, dims, orientation)
-                }),
-                alpha: alpha.as_ref().map(|plane| {
-                    transform_samples(plane, dims, orientation)
-                }),
-            },
-            Self::U16 {
-                depth,
-                planes,
-                alpha,
-            } => Self::U16 {
-                depth: *depth,
-                planes: planes.each_ref().map(|plane| {
-                    transform_samples(plane, dims, orientation)
-                }),
-                alpha: alpha.as_ref().map(|plane| {
-                    transform_samples(plane, dims, orientation)
-                }),
-            },
+            Self::U8(samples) => {
+                Self::U8(transform_samples(samples, dims, orientation))
+            }
+            Self::U16(samples) => {
+                Self::U16(transform_samples(samples, dims, orientation))
+            }
         }
     }
 }
 
-impl SamplePlanes<3> {
-    fn transform_yuv(
-        &self,
-        luma_dims: (u32, u32),
-        chroma_dims: (u32, u32),
-        orientation: Orientation,
-    ) -> Self {
-        match self {
-            Self::U8 {
-                planes: [luma, cb, cr],
-                alpha,
-            } => Self::U8 {
-                planes: [
-                    transform_samples(luma, luma_dims, orientation),
-                    transform_samples(cb, chroma_dims, orientation),
-                    transform_samples(cr, chroma_dims, orientation),
-                ],
-                alpha: alpha.as_ref().map(|plane| {
-                    transform_samples(plane, luma_dims, orientation)
-                }),
-            },
-            Self::U16 {
-                depth,
-                planes: [luma, cb, cr],
-                alpha,
-            } => Self::U16 {
-                depth: *depth,
-                planes: [
-                    transform_samples(luma, luma_dims, orientation),
-                    transform_samples(cb, chroma_dims, orientation),
-                    transform_samples(cr, chroma_dims, orientation),
-                ],
-                alpha: alpha.as_ref().map(|plane| {
-                    transform_samples(plane, luma_dims, orientation)
-                }),
-            },
-        }
-    }
-}
-
-fn planes_byte_len<Sample, const PLANES: usize>(
-    planes: &[Box<[Sample]>; PLANES],
-    alpha: Option<&[Sample]>,
-) -> usize {
-    planes
-        .iter()
-        .map(|plane| size_of_val(plane.as_ref()))
-        .sum::<usize>()
-        + alpha.map_or(0, size_of_val)
+/// Sample planes sharing one bit depth across color and optional alpha.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PlaneSet<const PLANES: usize> {
+    pub depth: Depth,
+    pub planes: [Plane; PLANES],
+    pub alpha: Option<Plane>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -372,13 +258,10 @@ pub enum Pixels {
     /// Planar grayscale, converted to RGB in the renderer's shader.
     Gray {
         full_range: bool,
-        planes: SamplePlanes<1>,
+        planes: PlaneSet<1>,
     },
     /// Planar YUV, converted to RGB in the renderer's shader.
-    Yuv {
-        spec: YuvSpec,
-        planes: SamplePlanes<3>,
-    },
+    Yuv { spec: YuvSpec, planes: PlaneSet<3> },
 }
 
 impl Pixels {
@@ -386,8 +269,8 @@ impl Pixels {
     pub const fn depth(&self) -> Depth {
         match self {
             Self::Rgba8(_) => Depth::D8,
-            Self::Gray { planes, .. } => planes.depth(),
-            Self::Yuv { planes, .. } => planes.depth(),
+            Self::Gray { planes, .. } => planes.depth,
+            Self::Yuv { planes, .. } => planes.depth,
         }
     }
 }
@@ -446,21 +329,22 @@ impl Image {
         self
     }
 
-    /// Build a resampled representation of `self` with validated `pixels`,
-    /// preserving source metadata (`page_dims`, `format`, `transfer`, `animated`).
-    pub fn with_resized_pixels(
+    /// Build an sRGB RGBA8 resized representation of `self`, preserving
+    /// `page_dims`, `format`, and `animated`.
+    pub fn with_resized_rgba(
         &self,
         width: u32,
         height: u32,
-        pixels: Pixels,
+        rgba: Box<[u8]>,
     ) -> Result<Self, MsgError> {
         Self::from_parts(
             ImageMeta {
                 width,
                 height,
+                transfer: Transfer::Srgb,
                 ..self.meta
             },
-            pixels,
+            Pixels::Rgba8(rgba),
         )
     }
 
@@ -468,6 +352,10 @@ impl Image {
         meta: ImageMeta,
         pixels: Pixels,
     ) -> Result<Self, MsgError> {
+        const GRAY_PLANE_EXTENT_ERROR: &str = "gray plane extent";
+        const YUV_PLANE_EXTENT_ERROR: &str = "yuv plane extent";
+
+        let dims = (meta.width, meta.height);
         match &pixels {
             Pixels::Rgba8(bytes) => {
                 validate_rgba_extent(
@@ -477,63 +365,61 @@ impl Image {
                 )?;
             }
             Pixels::Gray { planes, .. } => {
-                let (luma_bytes, alpha_bytes) = match planes {
-                    SamplePlanes::U8 {
-                        planes: [luma],
-                        alpha,
-                    } => (
-                        size_of_val(luma.as_ref()),
-                        alpha.as_deref().map(size_of_val),
-                    ),
-                    SamplePlanes::U16 {
-                        planes: [luma],
-                        alpha,
-                        ..
-                    } => (
-                        size_of_val(luma.as_ref()),
-                        alpha.as_deref().map(size_of_val),
-                    ),
-                };
-                validate_gray_extents(
-                    (meta.width, meta.height),
-                    planes.depth(),
-                    luma_bytes,
-                    alpha_bytes,
+                let expected = expected_plane_bytes(
+                    dims,
+                    planes.depth,
+                    GRAY_PLANE_EXTENT_ERROR,
                 )?;
+                validate_plane(
+                    &planes.planes[0],
+                    planes.depth,
+                    expected,
+                    GRAY_PLANE_EXTENT_ERROR,
+                )?;
+                if let Some(alpha) = &planes.alpha {
+                    validate_plane(
+                        alpha,
+                        planes.depth,
+                        expected,
+                        GRAY_PLANE_EXTENT_ERROR,
+                    )?;
+                }
             }
             Pixels::Yuv { spec, planes } => {
-                let (plane_bytes, alpha_bytes) = match planes {
-                    SamplePlanes::U8 {
-                        planes: [luma, cb, cr],
-                        alpha,
-                    } => (
-                        [
-                            size_of_val(luma.as_ref()),
-                            size_of_val(cb.as_ref()),
-                            size_of_val(cr.as_ref()),
-                        ],
-                        alpha.as_deref().map(size_of_val),
-                    ),
-                    SamplePlanes::U16 {
-                        planes: [luma, cb, cr],
-                        alpha,
-                        ..
-                    } => (
-                        [
-                            size_of_val(luma.as_ref()),
-                            size_of_val(cb.as_ref()),
-                            size_of_val(cr.as_ref()),
-                        ],
-                        alpha.as_deref().map(size_of_val),
-                    ),
-                };
-                validate_yuv_extents(
-                    (meta.width, meta.height),
-                    planes.depth(),
-                    spec.subsampling,
-                    plane_bytes,
-                    alpha_bytes,
+                let (_, chroma_dims) = plane_dims(dims, spec.subsampling);
+                let expected_luma = expected_plane_bytes(
+                    dims,
+                    planes.depth,
+                    YUV_PLANE_EXTENT_ERROR,
                 )?;
+                let expected_chroma = expected_plane_bytes(
+                    chroma_dims,
+                    planes.depth,
+                    YUV_PLANE_EXTENT_ERROR,
+                )?;
+                let [luma, cb, cr] = &planes.planes;
+                validate_plane(
+                    luma,
+                    planes.depth,
+                    expected_luma,
+                    YUV_PLANE_EXTENT_ERROR,
+                )?;
+                for chroma in [cb, cr] {
+                    validate_plane(
+                        chroma,
+                        planes.depth,
+                        expected_chroma,
+                        YUV_PLANE_EXTENT_ERROR,
+                    )?;
+                }
+                if let Some(alpha) = &planes.alpha {
+                    validate_plane(
+                        alpha,
+                        planes.depth,
+                        expected_luma,
+                        YUV_PLANE_EXTENT_ERROR,
+                    )?;
+                }
             }
         }
         Ok(Self { meta, pixels })
@@ -558,7 +444,7 @@ impl Image {
         format: Format,
         transfer: Transfer,
         full_range: bool,
-        planes: SamplePlanes<1>,
+        planes: PlaneSet<1>,
     ) -> Result<Self, MsgError> {
         Self::from_parts(
             ImageMeta::still(width, height, format, transfer),
@@ -572,7 +458,7 @@ impl Image {
         format: Format,
         transfer: Transfer,
         spec: YuvSpec,
-        planes: SamplePlanes<3>,
+        planes: PlaneSet<3>,
     ) -> Result<Self, MsgError> {
         Self::from_parts(
             ImageMeta::still(width, height, format, transfer),
@@ -593,8 +479,9 @@ impl Image {
             format,
             transfer,
             true,
-            SamplePlanes::U8 {
-                planes: [luma],
+            PlaneSet {
+                depth: Depth::D8,
+                planes: [Plane::U8(luma)],
                 alpha: None,
             },
         )
@@ -605,7 +492,7 @@ impl Image {
         height: u32,
         format: Format,
         transfer: Transfer,
-        depth: WideDepth,
+        depth: Depth,
         luma: Box<[u16]>,
     ) -> Result<Self, MsgError> {
         Self::gray(
@@ -614,9 +501,9 @@ impl Image {
             format,
             transfer,
             true,
-            SamplePlanes::U16 {
+            PlaneSet {
                 depth,
-                planes: [luma],
+                planes: [Plane::U16(luma)],
                 alpha: None,
             },
         )
@@ -643,18 +530,32 @@ impl Image {
             }
             Pixels::Gray { full_range, planes } => Pixels::Gray {
                 full_range: *full_range,
-                planes: planes.transform_uniform(dims, orientation),
+                planes: PlaneSet {
+                    depth: planes.depth,
+                    planes: [planes.planes[0].transform(dims, orientation)],
+                    alpha: planes
+                        .alpha
+                        .as_ref()
+                        .map(|plane| plane.transform(dims, orientation)),
+                },
             },
             Pixels::Yuv { spec, planes } => {
                 let (luma_dims, chroma_dims) =
                     plane_dims(dims, spec.subsampling);
+                let [luma, cb, cr] = &planes.planes;
                 Pixels::Yuv {
                     spec: *spec,
-                    planes: planes.transform_yuv(
-                        luma_dims,
-                        chroma_dims,
-                        orientation,
-                    ),
+                    planes: PlaneSet {
+                        depth: planes.depth,
+                        planes: [
+                            luma.transform(luma_dims, orientation),
+                            cb.transform(chroma_dims, orientation),
+                            cr.transform(chroma_dims, orientation),
+                        ],
+                        alpha: planes.alpha.as_ref().map(|plane| {
+                            plane.transform(luma_dims, orientation)
+                        }),
+                    },
                 }
             }
         };
@@ -663,15 +564,6 @@ impl Image {
         self.meta.height = target_dims.1;
         self.meta.page_dims = target_dims;
         self
-    }
-
-    #[must_use]
-    pub fn resident_bytes(&self) -> usize {
-        match &self.pixels {
-            Pixels::Rgba8(bytes) => bytes.len(),
-            Pixels::Gray { planes, .. } => planes.resident_bytes(),
-            Pixels::Yuv { planes, .. } => planes.resident_bytes(),
-        }
     }
 }
 
@@ -714,11 +606,6 @@ pub fn admit_dims(
         .ok_or_else(|| MsgError::from_static(bad_dims_reason))
 }
 
-struct YuvLayout {
-    luma_samples: usize,
-    chroma_samples: usize,
-}
-
 pub fn rgba_byte_len(width: u32, height: u32) -> Result<usize, MsgError> {
     let pixels = admit_dims(width, height, "bad dimensions")?;
     (pixels as usize)
@@ -737,64 +624,28 @@ fn validate_rgba_extent(
     Ok(())
 }
 
-fn validate_gray_extents(
+fn expected_plane_bytes(
     dims: (u32, u32),
     depth: Depth,
-    luma_bytes: usize,
-    alpha_bytes: Option<usize>,
-) -> Result<(), MsgError> {
-    let luma_samples =
-        admit_dims(dims.0, dims.1, "bad dimensions")? as usize;
-    let expected_bytes = luma_samples
+    extent_reason: &'static str,
+) -> Result<usize, MsgError> {
+    let samples = admit_dims(dims.0, dims.1, "bad dimensions")? as usize;
+    samples
         .checked_mul(depth.sample_bytes())
-        .ok_or_else(|| MsgError::from_static("gray plane extent"))?;
-    if luma_bytes != expected_bytes
-        || alpha_bytes.is_some_and(|len| len != expected_bytes)
-    {
-        return Err(MsgError::from_static("gray plane extent"));
-    }
-    Ok(())
+        .ok_or_else(|| MsgError::from_static(extent_reason))
 }
 
-fn yuv_layout(
-    dims: (u32, u32),
-    subsampling: Subsampling,
-) -> Result<YuvLayout, MsgError> {
-    let luma_samples =
-        admit_dims(dims.0, dims.1, "bad dimensions")? as usize;
-    let (_, (chroma_width, chroma_height)) = plane_dims(dims, subsampling);
-    let chroma_samples =
-        admit_dims(chroma_width, chroma_height, "bad dimensions")?
-            as usize;
-    Ok(YuvLayout {
-        luma_samples,
-        chroma_samples,
-    })
-}
-
-fn validate_yuv_extents(
-    dims: (u32, u32),
+fn validate_plane(
+    plane: &Plane,
     depth: Depth,
-    subsampling: Subsampling,
-    [luma_bytes, chroma_blue_bytes, chroma_red_bytes]: [usize; 3],
-    alpha_bytes: Option<usize>,
+    expected_bytes: usize,
+    extent_reason: &'static str,
 ) -> Result<(), MsgError> {
-    let layout = yuv_layout(dims, subsampling)?;
-    let sample_bytes = depth.sample_bytes();
-    let expected_luma_bytes = layout
-        .luma_samples
-        .checked_mul(sample_bytes)
-        .ok_or_else(|| MsgError::from_static("yuv plane extent"))?;
-    let expected_chroma_bytes = layout
-        .chroma_samples
-        .checked_mul(sample_bytes)
-        .ok_or_else(|| MsgError::from_static("yuv plane extent"))?;
-    if luma_bytes != expected_luma_bytes
-        || alpha_bytes.is_some_and(|len| len != expected_luma_bytes)
-        || chroma_blue_bytes != expected_chroma_bytes
-        || chroma_red_bytes != expected_chroma_bytes
-    {
-        return Err(MsgError::from_static("yuv plane extent"));
+    if plane.is_wide() != depth.is_wide() {
+        return Err(MsgError::from_static("plane depth mismatch"));
+    }
+    if plane.byte_len() != expected_bytes {
+        return Err(MsgError::from_static(extent_reason));
     }
     Ok(())
 }
@@ -961,20 +812,19 @@ mod tests {
             ((5, 3), (5, 3))
         );
 
-        let page = Image::gray(
+        let _page = Image::gray(
             32,
             16,
             Format::Avif,
             Transfer::Srgb,
             true,
-            SamplePlanes::U16 {
-                depth: WideDepth::D10,
-                planes: [vec![0; 32 * 16].into_boxed_slice()],
+            PlaneSet {
+                depth: Depth::D10,
+                planes: [Plane::U16(vec![0; 32 * 16].into_boxed_slice())],
                 alpha: None,
             },
         )
         .expect("gray page constructs");
-        assert_eq!(page.resident_bytes(), 32 * 16 * 2);
 
         assert_eq!(
             Image::gray(
@@ -983,9 +833,9 @@ mod tests {
                 Format::Avif,
                 Transfer::Srgb,
                 true,
-                SamplePlanes::U16 {
-                    depth: WideDepth::D10,
-                    planes: [Box::new([])],
+                PlaneSet {
+                    depth: Depth::D10,
+                    planes: [Plane::U16(Box::new([]))],
                     alpha: None,
                 },
             )
@@ -999,14 +849,32 @@ mod tests {
                 Format::Avif,
                 Transfer::Srgb,
                 true,
-                SamplePlanes::U16 {
-                    depth: WideDepth::D10,
-                    planes: [vec![0; 32 * 16].into_boxed_slice()],
-                    alpha: Some(vec![0; 5].into_boxed_slice()),
+                PlaneSet {
+                    depth: Depth::D10,
+                    planes: [Plane::U16(
+                        vec![0; 32 * 16].into_boxed_slice()
+                    )],
+                    alpha: Some(Plane::U16(vec![0; 5].into_boxed_slice())),
                 },
             )
             .err(),
             Some(MsgError::from_static("gray plane extent"))
+        );
+        assert_eq!(
+            Image::gray(
+                4,
+                2,
+                Format::Avif,
+                Transfer::Srgb,
+                true,
+                PlaneSet {
+                    depth: Depth::D10,
+                    planes: [Plane::U8(vec![0; 4 * 2].into_boxed_slice())],
+                    alpha: None,
+                },
+            )
+            .err(),
+            Some(MsgError::from_static("plane depth mismatch"))
         );
         assert_eq!(
             Image::yuv(
@@ -1019,11 +887,12 @@ mod tests {
                     full_range: true,
                     matrix: Matrix::Bt601,
                 },
-                SamplePlanes::U8 {
+                PlaneSet {
+                    depth: Depth::D8,
                     planes: [
-                        vec![0; 4 * 2].into_boxed_slice(),
-                        Box::new([]),
-                        Box::new([]),
+                        Plane::U8(vec![0; 4 * 2].into_boxed_slice()),
+                        Plane::U8(Box::new([])),
+                        Plane::U8(Box::new([])),
                     ],
                     alpha: None,
                 },
@@ -1093,7 +962,10 @@ mod tests {
                 assert!(matches!(
                     page.pixels(),
                     Pixels::Gray {
-                        planes: SamplePlanes::U8 { planes: [luma], .. },
+                        planes: PlaneSet {
+                            planes: [Plane::U8(luma)],
+                            ..
+                        },
                         ..
                     } if **luma == *expected_bytes
                 ));

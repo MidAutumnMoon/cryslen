@@ -11,7 +11,8 @@ use crate::image::pixels::Format;
 use crate::image::pixels::Image;
 
 /// Decode with a concrete decoder so EXIF orientation is readable, then
-/// apply it. Multi-frame APNGs decode their first animation frame.
+/// apply it. Multi-frame GIFs and 8-bit APNGs decode their first animation
+/// frame in one pass.
 pub fn decode(bytes: &[u8], format: Format) -> eros::Result<Image> {
     use std::io::Cursor;
 
@@ -21,12 +22,18 @@ pub fn decode(bytes: &[u8], format: Format) -> eros::Result<Image> {
     use image::ImageReader;
 
     use crate::image::pixels;
+    use crate::image::pixels::Depth;
     use crate::image::pixels::Transfer;
-    use crate::image::pixels::WideDepth;
 
-    if format == Format::Png && is_animated_png(bytes) {
-        return decode_apng_first_frame(bytes)
-            .map(|image| image.with_animated(true));
+    if let Some((mut frames, orientation)) =
+        try_open_animation_frames(bytes, format)?
+    {
+        let first = frames
+            .next()
+            .ok_or_else(|| eros::error!("missing animation frame"))??;
+        let animated = matches!(frames.next(), Some(Ok(_)));
+        return frame_to_image(first, format, orientation)
+            .map(|image| image.with_animated(animated));
     }
 
     let image_format = match format {
@@ -49,23 +56,25 @@ pub fn decode(bytes: &[u8], format: Format) -> eros::Result<Image> {
     let orientation = decoder.orientation()?;
     let mut oriented = DynamicImage::from_decoder(decoder)?;
     oriented.apply_orientation(orientation);
-    let image = if let DynamicImage::ImageLuma8(gray) = oriented {
+    if let DynamicImage::ImageLuma8(gray) = oriented {
         Image::gray_u8(
             gray.width(),
             gray.height(),
             format,
             Transfer::Srgb,
             gray.into_raw().into_boxed_slice(),
-        )?
+        )
+        .map_err(Into::into)
     } else if let DynamicImage::ImageLuma16(gray) = oriented {
         Image::gray_u16(
             gray.width(),
             gray.height(),
             format,
             Transfer::Srgb,
-            WideDepth::D16,
+            Depth::D16,
             gray.into_raw().into_boxed_slice(),
-        )?
+        )
+        .map_err(Into::into)
     } else {
         let rgba = oriented.into_rgba8();
         Image::rgba(
@@ -74,42 +83,9 @@ pub fn decode(bytes: &[u8], format: Format) -> eros::Result<Image> {
             format,
             Transfer::Srgb,
             rgba.into_raw().into_boxed_slice(),
-        )?
-    };
-    let animated = format == Format::Gif && is_animated_gif(bytes);
-    Ok(image.with_animated(animated))
-}
-
-/// Checks for a valid `acTL` chunk with `num_frames > 1` before `IDAT` and
-/// 8-bit-or-lower sample depth (`image`'s `ApngDecoder` cannot composite 16-bit).
-fn is_animated_png(bytes: &[u8]) -> bool {
-    use std::io::Cursor;
-
-    use png::BitDepth;
-
-    let mut decoder = png::Decoder::new(Cursor::new(bytes));
-    decoder.set_ignore_text_chunk(true);
-    decoder.set_ignore_iccp_chunk(true);
-    decoder.read_info().is_ok_and(|reader| {
-        let info = reader.info();
-        info.bit_depth != BitDepth::Sixteen
-            && info
-                .animation_control
-                .is_some_and(|animation| animation.num_frames > 1)
-    })
-}
-
-fn is_animated_gif(bytes: &[u8]) -> bool {
-    use std::io::Cursor;
-
-    let mut options = gif::DecodeOptions::new();
-    options.skip_frame_decoding(true);
-    options
-        .read_info(Cursor::new(bytes))
-        .is_ok_and(|mut decoder| {
-            matches!(decoder.next_frame_info(), Ok(Some(_)))
-                && matches!(decoder.next_frame_info(), Ok(Some(_)))
-        })
+        )
+        .map_err(Into::into)
+    }
 }
 
 fn animation_limits(dims: (u32, u32)) -> eros::Result<Limits> {
@@ -146,12 +122,13 @@ fn open_gif_frames(
     Ok((decoder.into_frames(), Orientation::NoTransforms))
 }
 
-fn open_apng_frames(
+fn try_open_apng_frames(
     bytes: &[u8],
-) -> eros::Result<(Frames<'_>, Orientation)> {
+) -> eros::Result<Option<(Frames<'_>, Orientation)>> {
     use std::io::Cursor;
 
     use image::AnimationDecoder as _;
+    use image::ColorType;
     use image::ImageDecoder as _;
     use image::codecs::png::PngDecoder;
 
@@ -167,10 +144,22 @@ fn open_apng_frames(
         Some(max_frame_bytes * INITIAL_FRAME_BUFFER_COUNT);
     let mut decoder =
         PngDecoder::with_limits(Cursor::new(bytes), initial_limits)?;
+    // `image`'s `ApngDecoder` cannot composite 16-bit PNGs, so keep them on the still path.
+    if !decoder.is_apng()?
+        || matches!(
+            decoder.color_type(),
+            ColorType::L16
+                | ColorType::La16
+                | ColorType::Rgb16
+                | ColorType::Rgba16
+        )
+    {
+        return Ok(None);
+    }
     let limits = animation_limits(decoder.dimensions())?;
     decoder.set_limits(limits)?;
     let orientation = decoder.orientation()?;
-    Ok((decoder.apng()?.into_frames(), orientation))
+    Ok(Some((decoder.apng()?.into_frames(), orientation)))
 }
 
 fn frame_to_image(
@@ -187,35 +176,19 @@ fn frame_to_image(
         .apply_orientation(orientation))
 }
 
-fn decode_apng_first_frame(bytes: &[u8]) -> eros::Result<Image> {
-    let (mut frames, orientation) = open_apng_frames(bytes)?;
-    let frame = frames
-        .next()
-        .ok_or_else(|| eros::error!("missing animation frame"))??;
-    frame_to_image(frame, Format::Png, orientation)
-}
-
-fn play_image_frames<'bytes>(
+fn try_open_animation_frames(
+    bytes: &[u8],
     format: Format,
-    on_frame: &mut dyn FnMut(Image, Duration) -> bool,
-    mut open_frames: impl FnMut()
-        -> eros::Result<(Frames<'bytes>, Orientation)>,
-) -> eros::Result<()> {
-    loop {
-        let (frames, orientation) = open_frames()?;
-        let mut frame_count = 0_usize;
-        for frame in frames {
-            let frame = frame?;
-            let delay = Duration::from(frame.delay());
-            let image = frame_to_image(frame, format, orientation)?;
-            frame_count += 1;
-            if !on_frame(image, delay) {
-                return Ok(());
-            }
-        }
-        if frame_count <= 1 {
-            return Ok(());
-        }
+) -> eros::Result<Option<(Frames<'_>, Orientation)>> {
+    match format {
+        Format::Gif => open_gif_frames(bytes).map(Some),
+        Format::Png => try_open_apng_frames(bytes),
+        Format::Jpeg
+        | Format::Bmp
+        | Format::Tiff
+        | Format::Avif
+        | Format::Jxl
+        | Format::Webp => Ok(None),
     }
 }
 
@@ -229,22 +202,25 @@ pub(super) fn play(
     format: Format,
     on_frame: &mut dyn FnMut(Image, Duration) -> bool,
 ) -> eros::Result<()> {
-    match format {
-        Format::Gif => {
-            play_image_frames(format, on_frame, || open_gif_frames(bytes))
-        }
-        Format::Png => {
-            if !is_animated_png(bytes) {
+    loop {
+        let Some((frames, orientation)) =
+            try_open_animation_frames(bytes, format)?
+        else {
+            return Ok(());
+        };
+        let mut frame_count = 0_usize;
+        for frame in frames {
+            let frame = frame?;
+            let delay = Duration::from(frame.delay());
+            let image = frame_to_image(frame, format, orientation)?;
+            frame_count += 1;
+            if !on_frame(image, delay) {
                 return Ok(());
             }
-            play_image_frames(format, on_frame, || open_apng_frames(bytes))
         }
-        Format::Jpeg
-        | Format::Bmp
-        | Format::Tiff
-        | Format::Avif
-        | Format::Jxl
-        | Format::Webp => Ok(()),
+        if frame_count <= 1 {
+            return Ok(());
+        }
     }
 }
 
@@ -309,7 +285,9 @@ mod tests {
         use image::ImageFormat;
         use image::Luma;
 
-        use crate::image::pixels::SamplePlanes;
+        use crate::image::pixels::Depth;
+        use crate::image::pixels::Plane;
+        use crate::image::pixels::PlaneSet;
 
         {
             let mut png = Vec::new();
@@ -324,8 +302,9 @@ mod tests {
             let Pixels::Gray {
                 full_range,
                 planes:
-                    SamplePlanes::U8 {
-                        planes: [luma],
+                    PlaneSet {
+                        depth,
+                        planes: [Plane::U8(luma)],
                         alpha,
                     },
             } = page.pixels()
@@ -333,13 +312,12 @@ mod tests {
                 panic!("opaque luma8 png must decode to U8 gray");
             };
             assert!(*full_range);
+            assert_eq!(*depth, Depth::D8);
             assert!(alpha.is_none());
             assert_eq!(&**luma, [0, 40, 80, 120, 160, 200]);
         }
 
         {
-            use crate::image::pixels::WideDepth;
-
             let mut png = Vec::new();
             let image = ImageBuffer::<Luma<u16>, Vec<u16>>::from_raw(
                 2,
@@ -356,9 +334,9 @@ mod tests {
             let Pixels::Gray {
                 full_range,
                 planes:
-                    SamplePlanes::U16 {
+                    PlaneSet {
                         depth,
-                        planes: [luma],
+                        planes: [Plane::U16(luma)],
                         alpha,
                     },
             } = page.pixels()
@@ -366,7 +344,7 @@ mod tests {
                 panic!("opaque luma16 png must decode to U16 gray");
             };
             assert!(*full_range);
-            assert_eq!(*depth, WideDepth::D16);
+            assert_eq!(*depth, Depth::D16);
             assert!(alpha.is_none());
             assert_eq!(&**luma, [0, 15000, 30000, 45000]);
         }

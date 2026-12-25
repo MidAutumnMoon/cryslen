@@ -275,8 +275,10 @@ mod tests {
     // 5_frames_numbered_jxli.jxl from jxl 0.8.0's tests/testdata.
     #[test]
     fn jxl_fixtures_decode() {
+        use crate::image::pixels::Depth;
         use crate::image::pixels::Pixels;
-        use crate::image::pixels::SamplePlanes;
+        use crate::image::pixels::Plane;
+        use crate::image::pixels::PlaneSet;
 
         let gray = codec::decode(
             include_bytes!("../../../tests/fixtures/gray.jxl"),
@@ -289,12 +291,14 @@ mod tests {
             Pixels::Gray {
                 full_range,
                 planes:
-                    SamplePlanes::U8 {
-                        planes: [luma],
+                    PlaneSet {
+                        depth,
+                        planes: [Plane::U8(luma)],
                         alpha,
                     },
             } => {
                 assert!(*full_range);
+                assert_eq!(*depth, Depth::D8);
                 assert!(alpha.is_none());
                 assert_eq!(luma.first().copied(), Some(0x20));
                 assert_eq!(luma.get(32).copied(), Some(0xE0));

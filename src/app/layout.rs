@@ -318,11 +318,10 @@ impl FitMode {
 pub struct PageRect {
     pub origin: (f64, f64),
     pub size: (f64, f64),
-    pub dims: (u32, u32),
 }
 
 /// Layout of a spread's visual seats. `rects` is always [left, right].
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct SpreadGeometry {
     pub rects: [Option<PageRect>; 2],
 }
@@ -372,7 +371,6 @@ impl SpreadGeometry {
                         page_rect.size.0 * placement.scale,
                         page_rect.size.1 * placement.scale,
                     ),
-                    page_dims: page_rect.dims,
                 })
             })
             .collect()
@@ -389,7 +387,6 @@ pub fn layout(seat_dims: [Option<(u32, u32)>; 2]) -> SpreadGeometry {
                 let page_rect = PageRect {
                     origin: (next_seat_x, 0.0),
                     size,
-                    dims: (width, height),
                 };
                 next_seat_x += size.0;
                 page_rect
@@ -499,28 +496,17 @@ fn clamp_axis(offset: f64, content_span: f64, viewport_span: f64) -> f64 {
     }
 }
 
-/// The current spread's fit: mode, live placement, and whether a commit
-/// refits (a user move during the hold pins it).
+/// The current spread's fit mode and optional manual zoom/pan placement.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Fit {
     mode: FitMode,
-    placement: Placement,
-    resolved_for: Option<((f64, f64), Viewport)>,
-    is_user_pinned: bool,
+    manual: Option<Placement>,
 }
 
 impl Fit {
     #[must_use]
     pub const fn new(mode: FitMode) -> Self {
-        Self {
-            mode,
-            placement: Placement {
-                scale: 1.0,
-                offset: (0.0, 0.0),
-            },
-            resolved_for: None,
-            is_user_pinned: false,
-        }
+        Self { mode, manual: None }
     }
 
     #[must_use]
@@ -530,7 +516,7 @@ impl Fit {
 
     #[must_use]
     pub const fn active_mode(&self) -> Option<FitMode> {
-        if self.is_user_pinned {
+        if self.manual.is_some() {
             None
         } else {
             Some(self.mode)
@@ -538,20 +524,14 @@ impl Fit {
     }
 
     pub fn resolve(
-        &mut self,
+        &self,
         spread_size: (f64, f64),
         viewport: Viewport,
     ) -> Placement {
-        if self.resolved_for == Some((spread_size, viewport)) {
-            return self.placement;
-        }
-        self.placement = if self.is_user_pinned {
-            clamp(self.placement, spread_size, viewport)
-        } else {
-            fit_as(self.mode, spread_size, viewport)
-        };
-        self.resolved_for = Some((spread_size, viewport));
-        self.placement
+        self.manual.map_or_else(
+            || fit_as(self.mode, spread_size, viewport),
+            |placement| clamp(placement, spread_size, viewport),
+        )
     }
 
     pub fn zoom(
@@ -561,12 +541,12 @@ impl Fit {
         spread_size: (f64, f64),
         viewport: Viewport,
     ) {
-        self.placement = clamp(
-            zoom_at(self.placement, cursor, factor),
+        let base = self.resolve(spread_size, viewport);
+        self.manual = Some(clamp(
+            zoom_at(base, cursor, factor),
             spread_size,
             viewport,
-        );
-        self.is_user_pinned = true;
+        ));
     }
 
     pub fn pan(
@@ -575,27 +555,17 @@ impl Fit {
         spread_size: (f64, f64),
         viewport: Viewport,
     ) {
-        self.placement =
-            clamp(pan(self.placement, delta), spread_size, viewport);
-        self.is_user_pinned = true;
+        let base = self.resolve(spread_size, viewport);
+        self.manual = Some(clamp(pan(base, delta), spread_size, viewport));
     }
 
     pub fn select(&mut self, fit_mode: FitMode) {
         self.mode = fit_mode;
-        self.refit();
+        self.manual = None;
     }
 
-    pub fn begin_turn(&mut self) {
-        self.is_user_pinned = false;
-    }
-
-    pub fn commit(&mut self) {
-        self.resolved_for = None;
-    }
-
-    pub fn refit(&mut self) {
-        self.resolved_for = None;
-        self.is_user_pinned = false;
+    pub fn clear_manual(&mut self) {
+        self.manual = None;
     }
 }
 
@@ -720,7 +690,6 @@ mod tests {
             Some(PageRect {
                 origin,
                 size: (f64::from(dims.0), f64::from(dims.1)),
-                dims,
             })
         };
         let cases = [
@@ -941,13 +910,9 @@ mod tests {
     }
 
     #[test]
-    fn fit_resolve_caches_and_recovers_from_empty_viewport() {
+    fn fit_zoom_and_pan_set_manual_until_select_or_clear() {
         let viewport = full_window((500, 500));
         let spread_size = (100.0, 200.0);
-        let fitted = Placement {
-            scale: 2.5,
-            offset: (125.0, 0.0),
-        };
 
         let mut fit = Fit::default();
         assert_eq!(fit.active_mode(), Some(FitMode::Page));
@@ -955,23 +920,33 @@ mod tests {
             fit.resolve(spread_size, Viewport::default()),
             Placement::default()
         );
-        assert_eq!(fit.resolve(spread_size, viewport), fitted);
-        assert_eq!(fit.resolve(spread_size, viewport), fitted);
-    }
-
-    #[test]
-    fn fit_zoom_and_pan_pin_until_select_or_refit() {
-        let viewport = full_window((500, 500));
-        let spread_size = (100.0, 200.0);
-
-        let mut fit = Fit::default();
         let fitted = fit.resolve(spread_size, viewport);
+        assert_eq!(
+            fitted,
+            Placement {
+                scale: 2.5,
+                offset: (125.0, 0.0),
+            }
+        );
+
         fit.zoom(2.0, (10.0, 10.0), spread_size, viewport);
         assert_eq!(fit.active_mode(), None);
-        let zoomed_scale = fit.placement.scale;
+        let zoomed_scale = fit.resolve(spread_size, viewport).scale;
         assert!(zoomed_scale > fitted.scale);
-        fit.resolve((120.0, 200.0), viewport);
-        assert_eq!(fit.placement.scale, zoomed_scale);
+        assert_eq!(
+            fit.resolve((120.0, 200.0), viewport).scale,
+            zoomed_scale
+        );
+
+        fit.clear_manual();
+        assert_eq!(fit.active_mode(), Some(FitMode::Page));
+        assert_eq!(
+            fit.resolve((200.0, 400.0), viewport),
+            Placement {
+                scale: 1.25,
+                offset: (125.0, 0.0),
+            }
+        );
 
         fit.select(FitMode::Width);
         assert_eq!(fit.active_mode(), Some(FitMode::Width));
@@ -987,45 +962,13 @@ mod tests {
         let mut panned = Fit::default();
         let wide_fitted = panned.resolve(wide_spread, viewport);
         panned.zoom(4.0, (250.0, 250.0), wide_spread, viewport);
-        let before = panned.placement;
+        let before = panned.resolve(wide_spread, viewport);
         panned.pan((-100.0, 0.0), wide_spread, viewport);
         assert_eq!(panned.active_mode(), None);
-        assert_eq!(panned.placement.scale, before.scale);
-        assert!(panned.placement.offset.0 < before.offset.0);
+        let after = panned.resolve(wide_spread, viewport);
+        assert_eq!(after.scale, before.scale);
+        assert!(after.offset.0 < before.offset.0);
         assert!(wide_fitted.scale < before.scale);
-    }
-
-    #[test]
-    fn fit_begin_turn_and_commit_preserve_hold_until_refit() {
-        let viewport = full_window((500, 500));
-        let spread_size = (100.0, 200.0);
-
-        let mut turn_view = Fit::default();
-        turn_view.resolve(spread_size, viewport);
-        turn_view.zoom(2.0, (0.0, 0.0), spread_size, viewport);
-        let pinned_placement = turn_view.placement;
-        turn_view.begin_turn();
-        assert_eq!(turn_view.active_mode(), Some(FitMode::Page));
-        assert_eq!(
-            turn_view.resolve(spread_size, viewport),
-            pinned_placement
-        );
-
-        turn_view.zoom(2.0, (0.0, 0.0), spread_size, viewport);
-        let pinned_scale = turn_view.placement.scale;
-        turn_view.commit();
-        turn_view.resolve((200.0, 400.0), viewport);
-        assert_eq!(turn_view.placement.scale, pinned_scale);
-
-        turn_view.refit();
-        assert_eq!(turn_view.active_mode(), Some(FitMode::Page));
-        assert_eq!(
-            turn_view.resolve((200.0, 400.0), viewport),
-            Placement {
-                scale: 1.25,
-                offset: (125.0, 0.0),
-            }
-        );
     }
 
     proptest::proptest! {

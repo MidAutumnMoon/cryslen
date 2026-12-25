@@ -10,31 +10,26 @@ pub const CHROMA_NEUTRAL_8BIT: u8 = 128;
 /// Fold storage samples to gamma RGB: `matrix * samples - offset`.
 /// Samples are `0..1` storage units; `R16` sampling divides by `65535`.
 #[derive(Debug, Clone, Copy)]
-pub struct YuvMatrix {
+pub struct Transform {
     /// Column-major 3x3.
     pub matrix: [f32; 9],
     pub offset: [f32; 3],
 }
 
-impl YuvMatrix {
-    #[must_use]
-    pub const fn gray(gain: f32, offset: f32) -> Self {
-        Self {
-            matrix: [gain, gain, gain, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-            offset: [offset; 3],
+fn multiply_matrix3(matrix: &[f32; 9], vector: [f32; 3]) -> [f32; 3] {
+    let mut product = [0.0_f32; 3];
+    for (column, sample) in matrix.as_chunks::<3>().0.iter().zip(vector) {
+        for (&cell, slot) in column.iter().zip(&mut product) {
+            *slot = cell.mul_add(sample, *slot);
         }
     }
+    product
+}
 
+impl Transform {
     #[must_use]
     pub fn apply(&self, samples: [f32; 3]) -> [f32; 3] {
-        let mut rgb = [0.0_f32; 3];
-        for (column, sample) in
-            self.matrix.as_chunks::<3>().0.iter().zip(samples)
-        {
-            for (&cell, slot) in column.iter().zip(&mut rgb) {
-                *slot = cell.mul_add(sample, *slot);
-            }
-        }
+        let mut rgb = multiply_matrix3(&self.matrix, samples);
         for (slot, offset) in rgb.iter_mut().zip(self.offset) {
             *slot -= offset;
         }
@@ -98,12 +93,14 @@ fn range_quantization(
     }
 }
 
-#[must_use]
-pub fn gray_gain_offset(depth: Depth, full_range: bool) -> (f32, f32) {
+pub fn gray_color_conversion(depth: Depth, full_range: bool) -> Transform {
     let range = range_quantization(depth, full_range);
     let gain = range.luma_scale * depth_normalization(depth);
     let offset = gain * (range.luma_black / max_storage_code(depth));
-    (gain, offset)
+    Transform {
+        matrix: [gain, gain, gain, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        offset: [offset; 3],
+    }
 }
 
 /// Fold storage samples to gamma RGB: depth normalization, quantization,
@@ -114,7 +111,7 @@ pub fn yuv_color_conversion(
     depth: Depth,
     full_range: bool,
     color_matrix: Matrix,
-) -> YuvMatrix {
+) -> Transform {
     const GBR_TO_RGB_MATRIX: [f32; 9] =
         [0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0];
 
@@ -159,15 +156,8 @@ pub fn yuv_color_conversion(
         chroma_neutral / storage_max,
         chroma_neutral / storage_max,
     ];
-    let mut offset = [0.0_f32; 3];
-    for (matrix_column, anchor) in
-        matrix.as_chunks::<3>().0.iter().zip(anchors)
-    {
-        for (&cell, slot) in matrix_column.iter().zip(&mut offset) {
-            *slot = cell.mul_add(anchor, *slot);
-        }
-    }
-    YuvMatrix { matrix, offset }
+    let offset = multiply_matrix3(&matrix, anchors);
+    Transform { matrix, offset }
 }
 
 /// Full-range YUV->RGB from the exact KR/KB of each standard.
@@ -205,7 +195,7 @@ fn yuv_to_rgb_matrix(matrix: Matrix) -> [f32; 9] {
 }
 
 /// Map a normalized `[0, 1]` PQ channel value to sRGB `[0, 1]` using the
-/// same 203-nit diffuse-white clip as `GLSL_TRANSFER_HEADER`.
+/// same 203-nit diffuse-white clip as `GLSL_SOURCE_HEADER`.
 #[must_use]
 pub fn pq_to_srgb_channel(value: f32) -> f32 {
     const PQ_M1: f32 = 2610.0 / 16384.0;
@@ -277,7 +267,6 @@ mod tests {
     fn color_conversion_anchors_black_and_white_at_every_depth() {
         for depth in [Depth::D8, Depth::D10, Depth::D12, Depth::D16] {
             for full_range in [true, false] {
-                let (gain, offset) = gray_gain_offset(depth, full_range);
                 let (black, white, neutral, storage_max) =
                     code_quantization_codes(depth, full_range);
                 for (code, expected) in [(black, 0.0), (white, 1.0)] {
@@ -314,7 +303,10 @@ mod tests {
                             ),
                             code,
                         ),
-                        (YuvMatrix::gray(gain, offset), neutral),
+                        (
+                            gray_color_conversion(depth, full_range),
+                            neutral,
+                        ),
                     ] {
                         let rgb = conversion.apply([
                             code / storage_max,

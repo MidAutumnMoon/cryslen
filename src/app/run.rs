@@ -2,12 +2,9 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
-use crossbeam_channel::Receiver;
-use crossbeam_channel::TryRecvError;
 use winit::application::ApplicationHandler;
 use winit::event::ElementState;
 use winit::event::KeyEvent;
@@ -33,13 +30,11 @@ use crate::book::catalog;
 use crate::book::loader::DecodePool;
 use crate::book::loader::PageEvent;
 use crate::book::playback::Playback;
-use crate::book::source::ListedBook;
+use crate::book::source::PreparedBook;
 use crate::book::source::Source;
 use crate::book::thumbs::ThumbHandle;
 use crate::book::thumbs::ThumbStore;
-use crate::image::pixels::ImageLimits;
-use crate::image::resample;
-use crate::render::cache::InsertOutcome;
+use crate::render::cache::Role;
 use crate::render::cache::Slot;
 use crate::render::cache::SlotTable;
 use crate::render::textures::DrawQuad;
@@ -49,17 +44,8 @@ use crate::render::window::Window;
 #[derive(Debug, Clone, Copy)]
 struct Wake;
 
-type OpenResult = eros::Result<(ListedBook, Option<ThumbHandle>)>;
-
-struct PendingOpen {
-    path: PathBuf,
-    land_on: Option<String>,
-    result_receiver: Receiver<OpenResult>,
-}
-
 struct BookStep {
     needs_redraw: bool,
-    is_waiting: bool,
     next_deadline: Option<Instant>,
 }
 
@@ -67,7 +53,6 @@ fn reading_status_line<'text, Item>(
     reading: &'text Reading,
     jump_digits: Option<&'text str>,
     zoom_scale: f64,
-    wait_shown: bool,
     open_fault: Option<&'text str>,
     cache: &SlotTable<Item>,
 ) -> StatusLine<'text>
@@ -82,10 +67,7 @@ where
         None
     } else {
         on_screen.pages().find_map(|page| {
-            cache
-                .has_any(page)
-                .then(|| cache.page_info(page).map(|info| (page, info)))
-                .flatten()
+            cache.page_info(page).map(|info| (page, info))
         })
     };
     let named_page = page_fault.map_or_else(
@@ -116,9 +98,7 @@ where
         }),
         book: reading.book_name(),
         entry,
-        show_loading: fault.is_none()
-            && reading.is_waiting()
-            && wait_shown,
+        show_loading: fault.is_none() && reading.show_loading(),
         fault,
     }
 }
@@ -136,14 +116,14 @@ impl LoadedBook {
     fn open(
         path: PathBuf,
         land_on: Option<&str>,
-        listed: ListedBook,
+        prepared: PreparedBook,
         book_thumbs: Option<ThumbHandle>,
-        limits: ImageLimits,
-        view: Option<(ReadingMode, FitMode)>,
+        max_texture_edge: u32,
+        previous_view: Option<(ReadingMode, FitMode)>,
         wake: &Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
-        let is_archive = listed.is_archive();
-        let (mode, fit_mode) = view.unwrap_or_else(|| {
+        let is_archive = prepared.is_archive();
+        let (mode, fit_mode) = previous_view.unwrap_or_else(|| {
             let mode = if is_archive {
                 ReadingMode::Manga
             } else {
@@ -151,8 +131,8 @@ impl LoadedBook {
             };
             (mode, FitMode::default())
         });
-        let names = listed.names().clone();
-        let source = Arc::new(listed.start());
+        let names = prepared.names().clone();
+        let source = Arc::new(prepared.start());
         let thumb_handle = book_thumbs.map(Arc::new);
         let (reading, initial_plan) = Reading::open(
             path,
@@ -166,7 +146,7 @@ impl LoadedBook {
         let loader = DecodePool::start(
             Arc::clone(&source),
             thumb_handle.clone(),
-            limits,
+            max_texture_edge,
             initial_plan,
             Arc::clone(wake),
         );
@@ -175,12 +155,17 @@ impl LoadedBook {
             count = reading.page_count().get(),
             "book adopted"
         );
+        let playback = Playback::new(
+            Arc::clone(&source),
+            max_texture_edge,
+            Arc::clone(wake),
+        );
         Self {
             source,
             thumb_handle,
             reading,
             loader,
-            playback: Playback::default(),
+            playback,
             jump_digits: None,
         }
     }
@@ -188,62 +173,26 @@ impl LoadedBook {
     fn reconcile(
         &mut self,
         pages: &mut PageRenderer,
-        viewport: Viewport,
-        limits: ImageLimits,
         is_skimming: bool,
-        wake: &Arc<dyn Fn() + Send + Sync>,
         now: Instant,
     ) -> BookStep {
         let mut needs_redraw = false;
         let mut updated_pages = Vec::new();
         for event in self.loader.drain() {
             match event {
-                PageEvent::Ready { page, role, image } => {
-                    const STALE_THUMB_THREADS: usize = 1;
-
-                    self.reading.set_animated(page, image.animated());
-                    match pages.insert_image(page, role, &image) {
-                        Ok(InsertOutcome::Skipped) => {}
-                        Ok(InsertOutcome::Inserted) => {
+                PageEvent::Ready { page, image } => {
+                    match pages.insert_image(page, &image) {
+                        Ok(false) => {}
+                        Ok(true) => {
                             updated_pages.push(page);
-                        }
-                        Ok(InsertOutcome::EvictedStaleThumb) => {
-                            updated_pages.push(page);
-                            tracing::debug!(
-                                page,
-                                ?role,
-                                "evicted stale cached thumb"
-                            );
-                            if let Some(thumb_handle) = &self.thumb_handle
-                            {
-                                match resample::derive_thumb(
-                                    &image,
-                                    STALE_THUMB_THREADS,
-                                ) {
-                                    Ok(encoded_thumb) => {
-                                        thumb_handle.record_overwrite(
-                                            page,
-                                            encoded_thumb,
-                                        );
-                                    }
-                                    Err(error) => {
-                                        tracing::debug!(
-                                            page,
-                                            %error,
-                                            "stale thumb derive failed"
-                                        );
-                                    }
-                                }
-                            }
                         }
                         Err(fault) => {
                             tracing::warn!(
                                 page,
-                                ?role,
                                 %fault,
                                 "texture upload refused"
                             );
-                            if !pages.cache().has_settled_image(page) {
+                            if !pages.cache().has(page, Role::Page) {
                                 self.reading
                                     .record_fault(page, fault.to_string());
                                 needs_redraw = true;
@@ -271,8 +220,6 @@ impl LoadedBook {
 
         let view_step = self.reading.reconcile_view(
             pages.cache_mut(),
-            viewport,
-            limits,
             is_skimming,
             self.thumb_handle.is_some(),
             now,
@@ -288,34 +235,26 @@ impl LoadedBook {
             self.loader.set_work(plan);
         }
 
-        if self.playback.step(
-            view_step.playback_pages,
-            &self.source,
-            limits,
-            wake,
-            |page, image| {
-                if let Err(error) = pages.update_fit_frame(page, image) {
-                    tracing::warn!(
-                        page,
-                        %error,
-                        "playback frame upload failed"
-                    );
-                }
-            },
-        ) {
+        if self.playback.step(view_step.playback_pages, |page, image| {
+            if let Err(error) = pages.update_page_frame(page, image) {
+                tracing::warn!(
+                    page,
+                    %error,
+                    "playback frame upload failed"
+                );
+            }
+        }) {
             needs_redraw = true;
         }
         BookStep {
             needs_redraw,
-            is_waiting: view_step.is_waiting,
-            next_deadline: view_step.grace_deadline,
+            next_deadline: view_step.next_deadline,
         }
     }
 
     fn resolve_frame<'text, Item>(
-        &'text mut self,
+        &'text self,
         viewport: Viewport,
-        wait_shown: bool,
         open_fault: Option<&'text str>,
         cache: &SlotTable<Item>,
     ) -> (Vec<DrawQuad>, StatusLine<'text>)
@@ -328,60 +267,16 @@ impl LoadedBook {
             &self.reading,
             self.jump_digits.as_deref(),
             zoom_scale,
-            wait_shown,
             open_fault,
             cache,
         );
         (quads, status)
     }
 
-    fn stop(self) {
-        self.loader.stop();
-        self.source.cancel();
-    }
-
     fn stop_and_join(mut self) {
+        self.loader.stop();
         self.playback.stop_and_join();
-        self.source.cancel();
         self.loader.stop_and_join();
-    }
-}
-
-const WAIT_INDICATOR_GRACE: Duration = Duration::from_millis(150);
-
-#[derive(Clone, Copy, Default)]
-enum WaitIndicator {
-    #[default]
-    Hidden,
-    Grace(Instant),
-    Shown,
-}
-
-impl WaitIndicator {
-    const fn is_shown(self) -> bool {
-        matches!(self, Self::Shown)
-    }
-
-    /// `true` when the shown state flipped.
-    fn tick(&mut self, now: Instant, waiting: bool) -> bool {
-        let was_shown = self.is_shown();
-        *self = if waiting {
-            match *self {
-                Self::Hidden => Self::Grace(now + WAIT_INDICATOR_GRACE),
-                Self::Grace(deadline) if now >= deadline => Self::Shown,
-                state @ (Self::Grace(_) | Self::Shown) => state,
-            }
-        } else {
-            Self::Hidden
-        };
-        self.is_shown() != was_shown
-    }
-
-    const fn next_deadline(&self) -> Option<Instant> {
-        match self {
-            Self::Grace(deadline) => Some(*deadline),
-            Self::Hidden | Self::Shown => None,
-        }
     }
 }
 
@@ -407,14 +302,13 @@ impl OpeningLabel {
 
     fn status_line<'text>(
         &'text self,
-        wait_shown: bool,
         open_fault: Option<&'text str>,
     ) -> StatusLine<'text> {
         StatusLine {
             reading: None,
             book: self.book.as_deref(),
             entry: &self.entry,
-            show_loading: open_fault.is_none() && wait_shown,
+            show_loading: false,
             fault: open_fault,
         }
     }
@@ -427,10 +321,8 @@ pub struct App {
     window: Option<Window>,
     thumb_store: Option<ThumbStore>,
     book: Option<Box<LoadedBook>>,
-    pending_open: Option<PendingOpen>,
     open_fault: Option<String>,
     viewport: Viewport,
-    wait_indicator: WaitIndicator,
     modifiers: ModifiersState,
     pointer: PointerState,
     skimming_turn_keys: HashSet<KeyCode>,
@@ -458,10 +350,8 @@ impl App {
             window: None,
             thumb_store: None,
             book: None,
-            pending_open: None,
             open_fault: None,
             viewport: Viewport::default(),
-            wait_indicator: WaitIndicator::default(),
             modifiers: ModifiersState::empty(),
             pointer: PointerState::default(),
             skimming_turn_keys: HashSet::new(),
@@ -481,100 +371,30 @@ impl App {
         event_loop.exit();
     }
 
-    fn start_open(&mut self, path: PathBuf, land_on: Option<String>) {
-        self.open_fault = None;
-        let path_for_thread = path.clone();
-        let thumb_store = self.thumb_store.clone();
-        let wake = Arc::clone(&self.wake);
+    fn open_book(&mut self, path: PathBuf, land_on: Option<&str>) {
+        let Some(max_texture_edge) =
+            self.window.as_ref().map(Window::max_texture_edge)
+        else {
+            return;
+        };
         let reclaimable_bytes = self
             .book
             .as_deref()
             .map_or(0, |book| book.source.archive_resident_bytes());
-        let (result_sender, result_receiver) =
-            crossbeam_channel::bounded(1);
-        let spawned = thread::Builder::new()
-            .name(String::from("cy-open"))
-            .spawn(move || {
-                let result = Source::open_listed(
-                    &path_for_thread,
-                    reclaimable_bytes,
-                )
-                .map(|listed| {
-                    let book_thumbs = thumb_store.and_then(|store| {
-                        store.open_book(
-                            &path_for_thread,
-                            listed.is_archive(),
-                            listed.names(),
-                        )
-                    });
-                    (listed, book_thumbs)
-                });
-                if result_sender.send(result).is_err() {
-                    tracing::debug!("book opener receiver dropped");
-                }
-                wake();
-            });
-        if let Err(error) = spawned {
-            self.open_fault =
-                Some(format!("could not spawn book opener: {error}"));
-            self.needs_redraw = true;
-            return;
-        }
-        self.pending_open = Some(PendingOpen {
-            path,
-            land_on,
-            result_receiver,
-        });
-    }
-
-    fn poll_open(&mut self) {
-        let Some(pending) = &self.pending_open else {
-            return;
-        };
-        let result = match pending.result_receiver.try_recv() {
-            Ok(result) => result,
-            Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => {
-                Err(eros::error!("book opener terminated unexpectedly"))
-            }
-        };
-        let Some(opened) = self.pending_open.take() else {
-            return;
-        };
-        let Some(limits) = self.window.as_ref().map(Window::limits) else {
-            return;
-        };
-        match result {
-            Ok((listed, book_thumbs)) => {
-                self.adopt_book(
-                    opened.path,
-                    opened.land_on.as_deref(),
-                    listed,
-                    book_thumbs,
-                    limits,
-                );
-            }
+        let prepared = match Source::prepare(&path, reclaimable_bytes) {
+            Ok(prepared) => prepared,
             Err(fault) => {
-                tracing::warn!(%fault, "book open failed");
+                tracing::warn!(%fault, path = %path.display(), "book open failed");
                 self.open_fault = Some(fault.to_string());
                 self.needs_redraw = true;
+                return;
             }
-        }
-    }
-
-    fn adopt_book(
-        &mut self,
-        path: PathBuf,
-        land_on: Option<&str>,
-        listed: ListedBook,
-        book_thumbs: Option<ThumbHandle>,
-        limits: ImageLimits,
-    ) {
+        };
+        let book_thumbs = self.thumb_store.as_ref().and_then(|store| {
+            store.open_book(&path, prepared.is_archive(), prepared.names())
+        });
         let previous_view = self.book.take().map(|previous| {
-            let view =
-                (previous.reading.mode(), previous.reading.fit_mode());
-            previous.stop();
-            view
+            (previous.reading.mode(), previous.reading.fit_mode())
         });
         if let Some(window) = &mut self.window {
             window.pages_mut().cache_mut().clear();
@@ -583,9 +403,9 @@ impl App {
         let loaded = LoadedBook::open(
             path,
             land_on,
-            listed,
+            prepared,
             book_thumbs,
-            limits,
+            max_texture_edge,
             previous_view,
             &self.wake,
         );
@@ -710,54 +530,31 @@ impl App {
         if self.window.is_none() {
             return;
         }
-        self.poll_open();
         self.sync_viewport();
         let now = Instant::now();
         let Self {
             book,
             window,
-            viewport,
-            wait_indicator,
             skimming_turn_keys,
             needs_redraw,
-            open_fault,
-            pending_open,
-            wake,
             ..
         } = self;
         let Some(window) = window.as_mut() else {
             return;
         };
-        let limits = window.limits();
         let is_skimming = !skimming_turn_keys.is_empty();
 
-        let (waiting, reconcile_deadline) = book.as_mut().map_or_else(
-            || (pending_open.is_some() && open_fault.is_none(), None),
-            |loaded_book| {
-                let step = loaded_book.reconcile(
-                    window.pages_mut(),
-                    *viewport,
-                    limits,
-                    is_skimming,
-                    wake,
-                    now,
-                );
-                if step.needs_redraw {
-                    *needs_redraw = true;
-                }
-                (step.is_waiting, step.next_deadline)
-            },
-        );
-
-        let wait_changed = wait_indicator.tick(now, waiting);
-        if wait_changed {
-            *needs_redraw = true;
-        }
-        let deadline =
-            [reconcile_deadline, wait_indicator.next_deadline()]
-                .into_iter()
-                .flatten()
-                .min();
+        let deadline = book.as_mut().and_then(|loaded_book| {
+            let step = loaded_book.reconcile(
+                window.pages_mut(),
+                is_skimming,
+                now,
+            );
+            if step.needs_redraw {
+                *needs_redraw = true;
+            }
+            step.next_deadline
+        });
 
         if *needs_redraw {
             window.winit().request_redraw();
@@ -782,7 +579,6 @@ impl App {
             opening_label,
             window,
             viewport,
-            wait_indicator,
             open_fault,
             ..
         } = self;
@@ -790,20 +586,16 @@ impl App {
             return Ok(());
         };
         let cache = window.pages().cache();
-        let (quads, status) = book.as_deref_mut().map_or_else(
+        let (quads, status) = book.as_deref().map_or_else(
             || {
                 (
                     Vec::new(),
-                    opening_label.status_line(
-                        wait_indicator.is_shown(),
-                        open_fault.as_deref(),
-                    ),
+                    opening_label.status_line(open_fault.as_deref()),
                 )
             },
             |loaded_book| {
                 loaded_book.resolve_frame(
                     *viewport,
-                    wait_indicator.is_shown(),
                     open_fault.as_deref(),
                     cache,
                 )
@@ -932,6 +724,7 @@ impl App {
             }
             Action::SelectFit(fit_mode) => {
                 if let Some(book) = self.book.as_deref_mut() {
+                    self.open_fault = None;
                     book.reading.select_fit(fit_mode);
                     self.needs_redraw = true;
                 }
@@ -958,9 +751,6 @@ impl App {
                 }
             }
             Action::SwitchBook(direction) => {
-                if self.pending_open.is_some() {
-                    return;
-                }
                 let Some(path) = self
                     .book
                     .as_deref()
@@ -969,7 +759,7 @@ impl App {
                     return;
                 };
                 tracing::debug!(path = %path.display(), "book switch");
-                self.start_open(path, None);
+                self.open_book(path, None);
             }
             Action::Turn(turn) => {
                 let Some(book) = self.book.as_deref_mut() else {
@@ -1002,7 +792,7 @@ impl ApplicationHandler<Wake> for App {
         self.window = Some(window);
         self.needs_redraw = true;
         if let Some((path, land_on)) = self.initial_open.take() {
-            self.start_open(path, land_on);
+            self.open_book(path, land_on.as_deref());
         }
     }
 
@@ -1014,7 +804,6 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        self.pending_open = None;
         if let Some(book) = self.book.take() {
             book.stop_and_join();
         }
@@ -1218,25 +1007,6 @@ mod tests {
     }
 
     #[test]
-    fn wait_indicator_lifecycle() {
-        let start = Instant::now();
-        let mut indicator = WaitIndicator::default();
-
-        assert!(!indicator.tick(start, true));
-        assert_eq!(
-            indicator.next_deadline(),
-            Some(start + WAIT_INDICATOR_GRACE)
-        );
-        assert!(!indicator.is_shown());
-        assert!(indicator.tick(start + WAIT_INDICATOR_GRACE, true));
-        assert_eq!(indicator.next_deadline(), None);
-        assert!(indicator.is_shown());
-        assert!(indicator.tick(start + WAIT_INDICATOR_GRACE * 2, false));
-        assert_eq!(indicator.next_deadline(), None);
-        assert!(!indicator.is_shown());
-    }
-
-    #[test]
     fn opening_label_handles_archive_and_image_targets() {
         assert_eq!(
             OpeningLabel::from_path(Path::new("/shelf/vol.cbz")),
@@ -1261,19 +1031,18 @@ mod tests {
         use crate::book::catalog::PageNames;
         use crate::image::pixels::Format;
         use crate::image::pixels::PageInfo;
-        use crate::render::cache::Role;
         use crate::testkit;
 
         let opening = OpeningLabel::from_path(Path::new("/shelf/vol.cbz"));
 
-        let waiting_open = opening.status_line(true, None);
-        assert!(waiting_open.reading.is_none());
-        assert_eq!(waiting_open.book, Some("shelf"));
-        assert_eq!(waiting_open.entry, "vol.cbz");
-        assert!(waiting_open.show_loading);
-        assert_eq!(waiting_open.fault, None);
+        let idle_open = opening.status_line(None);
+        assert!(idle_open.reading.is_none());
+        assert_eq!(idle_open.book, Some("shelf"));
+        assert_eq!(idle_open.entry, "vol.cbz");
+        assert!(!idle_open.show_loading);
+        assert_eq!(idle_open.fault, None);
 
-        let failed_open = opening.status_line(true, Some("cannot open"));
+        let failed_open = opening.status_line(Some("cannot open"));
         assert!(!failed_open.show_loading);
         assert_eq!(failed_open.fault, Some("cannot open"));
 
@@ -1293,26 +1062,25 @@ mod tests {
         let mut cache = SlotTable::default();
         cache.insert(
             0,
-            Role::Fit,
+            Role::Page,
             PageInfo {
                 dims: (800, 600),
                 format: Format::Jxl,
             },
         );
-        let limits = ImageLimits::new((1920, 1080), 4096);
         let now = Instant::now();
-        let _step = reading.reconcile_view(
-            &mut cache,
-            Viewport::above_bottom_bar((1000, 800), 800.0),
-            limits,
-            false,
-            false,
-            now,
-        );
+        let _initial_step =
+            reading.reconcile_view(&mut cache, false, false, now);
         assert!(reading.turn(Direction::Forward, false, now));
+        let _wait_step = reading.reconcile_view(
+            &mut cache,
+            false,
+            false,
+            now + Duration::from_millis(200),
+        );
 
         let slow_turn =
-            reading_status_line(&reading, None, 0.75, true, None, &cache);
+            reading_status_line(&reading, None, 0.75, None, &cache);
         let slow_reading =
             slow_turn.reading.expect("loaded reading status");
         assert_eq!(slow_reading.mode, ReadingMode::Manga);
@@ -1326,14 +1094,8 @@ mod tests {
 
         reading.jump_to_first(now);
         reading.record_fault(0, String::from("bad page"));
-        let faulted = reading_status_line(
-            &reading,
-            Some("3"),
-            0.75,
-            true,
-            None,
-            &cache,
-        );
+        let faulted =
+            reading_status_line(&reading, Some("3"), 0.75, None, &cache);
         assert!(!faulted.show_loading);
         assert_eq!(faulted.fault, Some("bad page"));
         let fault_reading =

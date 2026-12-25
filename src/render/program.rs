@@ -17,7 +17,7 @@ use egui_glow::glow::UniformLocation;
 use egui_glow::glow::VertexArray;
 use indoc::indoc;
 
-use crate::image::color::YuvMatrix;
+use crate::image::color::Transform;
 use crate::image::pixels::Transfer;
 
 pub const QUAD_VERTEX_COUNT: i32 = 4;
@@ -25,14 +25,15 @@ pub const FIRST_VERTEX_INDEX: i32 = 0;
 pub const BASE_MIP_LEVEL: i32 = 0;
 pub const NO_BORDER: i32 = 0;
 
-pub const RGBA_OR_LUMA_SAMPLER_UNIT: i32 = 0;
-pub const CB_SAMPLER_UNIT: i32 = 1;
-pub const CR_SAMPLER_UNIT: i32 = 2;
-pub const ALPHA_SAMPLER_UNIT: i32 = 3;
+pub const SOURCE_SAMPLERS: [(i32, &str); 4] = [
+    (0, "u_rgba_or_luma"),
+    (1, "u_cb"),
+    (2, "u_cr"),
+    (3, "u_alpha"),
+];
 
 pub const PIXEL_LAYOUT_RGBA: i32 = 0;
-pub const PIXEL_LAYOUT_YUV: i32 = 1;
-pub const PIXEL_LAYOUT_MONO: i32 = 2;
+pub const PIXEL_LAYOUT_PLANAR: i32 = 1;
 
 pub const TRANSFER_SRGB: i32 = 0;
 pub const TRANSFER_PQ: i32 = 1;
@@ -69,11 +70,19 @@ pub const FULLSCREEN_VERTEX_SHADER_SOURCE: &str = indoc! {"
     }
 "};
 
-pub const GLSL_TRANSFER_HEADER: &str = indoc! {"
-    uniform int u_transfer_code;  // TRANSFER_SRGB or TRANSFER_PQ
+pub const GLSL_SOURCE_HEADER: &str = indoc! {"
+    uniform int u_transfer_code;             // TRANSFER_SRGB or TRANSFER_PQ
+    uniform int u_pixel_layout;              // PIXEL_LAYOUT_RGBA or PIXEL_LAYOUT_PLANAR
+    uniform vec2 u_chroma_uv_per_step;       // step -> chroma texture UV
+    uniform mat3 u_color_matrix;             // storage samples -> gamma RGB
+    uniform vec3 u_color_offset;             // u_color_matrix times the quantization anchors
+    uniform float u_alpha_normalization;     // depth normalize of the alpha sample; 1.0 for 8-bit storage
+    uniform sampler2D u_rgba_or_luma;
+    uniform sampler2D u_cb;
+    uniform sampler2D u_cr;
+    uniform sampler2D u_alpha;
     const int PIXEL_LAYOUT_RGBA = 0;
-    const int PIXEL_LAYOUT_YUV = 1;
-    const int PIXEL_LAYOUT_MONO = 2;
+    const int PIXEL_LAYOUT_PLANAR = 1;
     const int TRANSFER_SRGB = 0;
     const int TRANSFER_PQ = 1;
     // ST 2084 constants.
@@ -124,7 +133,7 @@ pub const GLSL_BAYER4: &str = indoc! {"
     }
 "};
 
-pub fn transfer_code(transfer: Transfer) -> i32 {
+fn transfer_code(transfer: Transfer) -> i32 {
     match transfer {
         Transfer::Srgb => TRANSFER_SRGB,
         Transfer::Pq => TRANSFER_PQ,
@@ -428,61 +437,27 @@ impl QuadUniforms {
     }
 }
 
-pub fn bind_mono_luma(
-    gl: &Context,
-    luma_gain_offset: UniformLocation,
-    luma: Texture,
-    (gain, offset): (f32, f32),
-) {
-    // SAFETY: Context is current; active program owns location and `luma` is live.
-    unsafe {
-        gl.uniform_2_f32(Some(&luma_gain_offset), gain, offset);
-        gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, Some(luma));
-    }
-}
-
-pub fn bind_rgba_source(
-    gl: &Context,
-    pixel_layout: UniformLocation,
-    texture: Texture,
-) {
-    // SAFETY: Context is current; active program owns location and `texture` is live.
-    unsafe {
-        gl.uniform_1_i32(Some(&pixel_layout), PIXEL_LAYOUT_RGBA);
-        gl.active_texture(glow::TEXTURE0);
-        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-    }
-}
-
 #[derive(Clone, Copy)]
 pub struct StubTextures {
     pub opaque_alpha: Texture,
     pub neutral_chroma: Texture,
 }
 
-pub struct YuvTexture {
+pub struct PlanarTexture {
     pub luma: Texture,
     pub cb: Option<Texture>,
     pub cr: Option<Texture>,
     pub alpha: Option<Texture>,
     /// Luma texel -> chroma UV, subsample-folded for this texture's dims.
     pub chroma_uv_per_luma_texel: (f64, f64),
-    pub color_conversion: YuvMatrix,
+    pub color_conversion: Transform,
     /// Storage-sample normalization for the alpha plane.
     pub alpha_normalization: f32,
 }
 
 pub enum PixelLayout {
-    Rgba {
-        texture: Texture,
-    },
-    Mono {
-        luma: Texture,
-        gain: f32,
-        offset: f32,
-    },
-    Yuv(YuvTexture),
+    Rgba { texture: Texture },
+    Planar(PlanarTexture),
 }
 
 #[derive(Clone, Copy)]
@@ -493,22 +468,22 @@ pub struct DrawSource<'source> {
     pub layout: &'source PixelLayout,
 }
 
-pub struct YuvUniforms {
+pub struct SourceUniforms {
+    transfer_code: UniformLocation,
+    pixel_layout: UniformLocation,
     chroma_uv_per_step: UniformLocation,
     color_matrix: UniformLocation,
     color_offset: UniformLocation,
     alpha_normalization: UniformLocation,
 }
 
-impl YuvUniforms {
-    pub fn lookup(
-        gl: &Context,
-        program: Program,
-        step_uniform_name: &str,
-    ) -> Self {
+impl SourceUniforms {
+    pub fn lookup(gl: &Context, program: Program) -> Self {
         let location = |name: &str| uniform_location(gl, program, name);
         Self {
-            chroma_uv_per_step: location(step_uniform_name),
+            transfer_code: location("u_transfer_code"),
+            pixel_layout: location("u_pixel_layout"),
+            chroma_uv_per_step: location("u_chroma_uv_per_step"),
             color_matrix: location("u_color_matrix"),
             color_offset: location("u_color_offset"),
             alpha_normalization: location("u_alpha_normalization"),
@@ -518,48 +493,75 @@ impl YuvUniforms {
     pub fn bind(
         &self,
         gl: &Context,
-        pixel_layout: UniformLocation,
-        yuv: &YuvTexture,
+        source: DrawSource<'_>,
         stubs: StubTextures,
         luma_texels_per_step: (f64, f64),
     ) {
         // SAFETY: Context is current; `self` belongs to the active program and textures are live.
         unsafe {
-            gl.uniform_1_i32(Some(&pixel_layout), PIXEL_LAYOUT_YUV);
-            gl.uniform_2_f32(
-                Some(&self.chroma_uv_per_step),
-                gl_f32(
-                    yuv.chroma_uv_per_luma_texel.0
-                        * luma_texels_per_step.0,
-                ),
-                gl_f32(
-                    yuv.chroma_uv_per_luma_texel.1
-                        * luma_texels_per_step.1,
-                ),
+            gl.uniform_1_i32(
+                Some(&self.transfer_code),
+                transfer_code(source.transfer),
             );
-            gl.uniform_1_f32(
-                Some(&self.alpha_normalization),
-                yuv.alpha_normalization,
-            );
-            gl.uniform_matrix_3_f32_slice(
-                Some(&self.color_matrix),
-                false,
-                &yuv.color_conversion.matrix,
-            );
-            gl.uniform_3_f32(
-                Some(&self.color_offset),
-                yuv.color_conversion.offset[0],
-                yuv.color_conversion.offset[1],
-                yuv.color_conversion.offset[2],
-            );
-            for (unit, texture) in [
-                (glow::TEXTURE0, yuv.luma),
-                (glow::TEXTURE1, yuv.cb.unwrap_or(stubs.neutral_chroma)),
-                (glow::TEXTURE2, yuv.cr.unwrap_or(stubs.neutral_chroma)),
-                (glow::TEXTURE3, yuv.alpha.unwrap_or(stubs.opaque_alpha)),
-            ] {
-                gl.active_texture(unit);
-                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+            match source.layout {
+                PixelLayout::Rgba { texture } => {
+                    gl.uniform_1_i32(
+                        Some(&self.pixel_layout),
+                        PIXEL_LAYOUT_RGBA,
+                    );
+                    gl.active_texture(glow::TEXTURE0);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(*texture));
+                }
+                PixelLayout::Planar(planar) => {
+                    gl.uniform_1_i32(
+                        Some(&self.pixel_layout),
+                        PIXEL_LAYOUT_PLANAR,
+                    );
+                    gl.uniform_2_f32(
+                        Some(&self.chroma_uv_per_step),
+                        gl_f32(
+                            planar.chroma_uv_per_luma_texel.0
+                                * luma_texels_per_step.0,
+                        ),
+                        gl_f32(
+                            planar.chroma_uv_per_luma_texel.1
+                                * luma_texels_per_step.1,
+                        ),
+                    );
+                    gl.uniform_1_f32(
+                        Some(&self.alpha_normalization),
+                        planar.alpha_normalization,
+                    );
+                    gl.uniform_matrix_3_f32_slice(
+                        Some(&self.color_matrix),
+                        false,
+                        &planar.color_conversion.matrix,
+                    );
+                    gl.uniform_3_f32(
+                        Some(&self.color_offset),
+                        planar.color_conversion.offset[0],
+                        planar.color_conversion.offset[1],
+                        planar.color_conversion.offset[2],
+                    );
+                    for (unit, texture) in [
+                        (glow::TEXTURE0, planar.luma),
+                        (
+                            glow::TEXTURE1,
+                            planar.cb.unwrap_or(stubs.neutral_chroma),
+                        ),
+                        (
+                            glow::TEXTURE2,
+                            planar.cr.unwrap_or(stubs.neutral_chroma),
+                        ),
+                        (
+                            glow::TEXTURE3,
+                            planar.alpha.unwrap_or(stubs.opaque_alpha),
+                        ),
+                    ] {
+                        gl.active_texture(unit);
+                        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                    }
+                }
             }
         }
     }

@@ -2,98 +2,83 @@
 
 use std::collections::HashMap;
 
-use enum_map::Enum;
-use enum_map::EnumMap;
 use strum::IntoStaticStr;
 
 use crate::image::pixels::PageInfo;
 
-const ROLE_COVER_MARGIN_PX: f64 = 1.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Enum, IntoStaticStr)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoStaticStr)]
 pub enum Role {
     #[strum(serialize = "thumb")]
     Thumb,
-    #[strum(serialize = "view")]
-    Fit,
-    #[strum(serialize = "native")]
-    Full,
-}
-
-impl Role {
-    /// A fit or full image can fill a settled seat.
-    #[must_use]
-    pub const fn is_settled(self) -> bool {
-        !matches!(self, Self::Thumb)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InsertOutcome {
-    Inserted,
-    EvictedStaleThumb,
-    Skipped,
+    #[strum(serialize = "page")]
+    Page,
 }
 
 pub trait Slot {
-    fn dims(&self) -> (u32, u32);
     fn page_info(&self) -> PageInfo;
+    fn is_animated(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
 impl Slot for PageInfo {
-    fn dims(&self) -> (u32, u32) {
-        self.dims
-    }
-
     fn page_info(&self) -> PageInfo {
         *self
     }
 }
 
 struct PageSlots<Item> {
-    roles: EnumMap<Role, Option<Item>>,
+    thumb: Option<Item>,
+    page: Option<Item>,
 }
 
 impl<Item> Default for PageSlots<Item> {
     fn default() -> Self {
         Self {
-            roles: EnumMap::default(),
+            thumb: None,
+            page: None,
+        }
+    }
+}
+
+impl<Item> PageSlots<Item> {
+    const fn slot(&self, role: Role) -> Option<&Item> {
+        match role {
+            Role::Thumb => self.thumb.as_ref(),
+            Role::Page => self.page.as_ref(),
+        }
+    }
+
+    const fn slot_mut(&mut self, role: Role) -> &mut Option<Item> {
+        match role {
+            Role::Thumb => &mut self.thumb,
+            Role::Page => &mut self.page,
         }
     }
 }
 
 impl<Item: Slot> PageSlots<Item> {
-    fn best_role(&self) -> Option<Role> {
-        self.roles
-            .iter()
-            .rev()
-            .find_map(|(role, slot)| slot.as_ref().map(|_| role))
+    const fn best_role(&self) -> Option<Role> {
+        if self.page.is_some() {
+            Some(Role::Page)
+        } else if self.thumb.is_some() {
+            Some(Role::Thumb)
+        } else {
+            None
+        }
     }
 
-    fn has_any(&self) -> bool {
-        self.roles.values().any(Option::is_some)
+    const fn has_any(&self) -> bool {
+        self.page.is_some() || self.thumb.is_some()
     }
 
     fn page_info(&self) -> Option<PageInfo> {
-        self.best_role()
-            .and_then(|role| self.roles[role].as_ref())
-            .map(Slot::page_info)
+        self.best_slot().map(Slot::page_info)
     }
 
-    /// Keep `Fit` whenever it covers `quad_size_px` so zooming back out
-    /// avoids re-filtering `Full`.
-    fn best_slot(&self, quad_size_px: (f64, f64)) -> Option<&Item> {
-        if let Some(fit) = self.roles[Role::Fit].as_ref() {
-            let dims = fit.dims();
-            if f64::from(dims.0) + ROLE_COVER_MARGIN_PX >= quad_size_px.0
-                && f64::from(dims.1) + ROLE_COVER_MARGIN_PX
-                    >= quad_size_px.1
-            {
-                return Some(fit);
-            }
-        }
-        self.roles[self.best_role()?].as_ref()
+    fn best_slot(&self) -> Option<&Item> {
+        self.page.as_ref().or(self.thumb.as_ref())
     }
 }
 
@@ -117,16 +102,18 @@ impl<Item: Slot> SlotTable<Item> {
         self.pages.get(&page)?.best_role()
     }
 
-    #[must_use]
-    pub fn has_settled_image(&self, page: usize) -> bool {
-        self.best_role(page).is_some_and(Role::is_settled)
+    pub fn is_animated(&self, page: usize) -> bool {
+        self.pages
+            .get(&page)
+            .and_then(|slots| slots.page.as_ref())
+            .is_some_and(Slot::is_animated)
     }
 
     #[must_use]
     pub fn has(&self, page: usize, role: Role) -> bool {
         self.pages
             .get(&page)
-            .is_some_and(|slots| slots.roles[role].is_some())
+            .is_some_and(|slots| slots.slot(role).is_some())
     }
 
     #[must_use]
@@ -140,64 +127,35 @@ impl<Item: Slot> SlotTable<Item> {
     }
 
     #[must_use]
-    pub fn best_slot(
-        &self,
-        page: usize,
-        quad_size_px: (f64, f64),
-    ) -> Option<&Item> {
-        self.pages.get(&page)?.best_slot(quad_size_px)
+    pub fn best_slot(&self, page: usize) -> Option<&Item> {
+        self.pages.get(&page)?.best_slot()
     }
 
-    /// Updates `Fit` in place when `try_reuse` succeeds; otherwise inserts
+    /// Updates `Page` in place when `try_reuse` succeeds; otherwise inserts
     /// `create_slot()`.
-    pub fn update_fit_frame(
+    pub fn update_page_frame(
         &mut self,
         page: usize,
         try_reuse: impl FnOnce(&mut Item) -> bool,
         create_slot: impl FnOnce() -> Item,
     ) {
         let entry = self.pages.entry(page).or_default();
-        debug_assert!(
-            entry.roles[Role::Full].is_none(),
-            "animated page must not hold Role::Full"
-        );
-        if let Some(fit) = entry.roles[Role::Fit].as_mut()
-            && try_reuse(fit)
+        if let Some(slot) = entry.page.as_mut()
+            && try_reuse(slot)
         {
             return;
         }
-        entry.roles[Role::Fit] = Some(create_slot());
+        entry.page = Some(create_slot());
     }
 
-    /// Insert `slot` at `(page, role)` when vacant; returns `Skipped` if
-    /// already occupied. When a fresh `Fit`/`Full` disagrees with a cached
-    /// `Thumb`, the stale `Thumb` is evicted so layout and status adopt the
-    /// real dimensions.
-    pub fn insert(
-        &mut self,
-        page: usize,
-        role: Role,
-        slot: Item,
-    ) -> InsertOutcome {
-        let incoming_info = slot.page_info();
-        let entry = self.pages.entry(page).or_default();
-        if entry.roles[role].is_some() {
-            return InsertOutcome::Skipped;
+    /// Insert `slot` at `(page, role)` when vacant; returns `false` if occupied.
+    pub fn insert(&mut self, page: usize, role: Role, slot: Item) -> bool {
+        let target = self.pages.entry(page).or_default().slot_mut(role);
+        if target.is_some() {
+            return false;
         }
-        entry.roles[role] = Some(slot);
-
-        if role != Role::Thumb
-            && let Some(thumb) = &entry.roles[Role::Thumb]
-        {
-            let thumb_info = thumb.page_info();
-            if thumb_info.dims != incoming_info.dims
-                || thumb_info.format != incoming_info.format
-            {
-                entry.roles[Role::Thumb] = None;
-                return InsertOutcome::EvictedStaleThumb;
-            }
-        }
-        InsertOutcome::Inserted
+        *target = Some(slot);
+        true
     }
 
     pub fn clear(&mut self) {
@@ -206,9 +164,10 @@ impl<Item: Slot> SlotTable<Item> {
 
     pub fn retain(&mut self, mut keep: impl FnMut(usize, Role) -> bool) {
         self.pages.retain(|&page, slots| {
-            for (role, slot) in &mut slots.roles {
-                if slot.is_some() && !keep(page, role) {
-                    *slot = None;
+            for role in [Role::Thumb, Role::Page] {
+                let target = slots.slot_mut(role);
+                if target.is_some() && !keep(page, role) {
+                    *target = None;
                 }
             }
             slots.has_any()
@@ -227,28 +186,18 @@ mod tests {
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct TestSlot {
-        dims: (u32, u32),
         info: PageInfo,
         tag: &'static str,
     }
 
     impl Slot for TestSlot {
-        fn dims(&self) -> (u32, u32) {
-            self.dims
-        }
-
         fn page_info(&self) -> PageInfo {
             self.info
         }
     }
 
-    fn slot(
-        dims: (u32, u32),
-        page_dims: (u32, u32),
-        tag: &'static str,
-    ) -> TestSlot {
+    fn slot(page_dims: (u32, u32), tag: &'static str) -> TestSlot {
         TestSlot {
-            dims,
             info: PageInfo {
                 dims: page_dims,
                 format: Format::Png,
@@ -258,96 +207,30 @@ mod tests {
     }
 
     #[test]
-    fn best_slot_prefers_covering_fit_then_best_role() {
+    fn best_slot_prefers_page_over_thumb() {
         let mut cache = SlotTable::default();
-        cache.insert(0, Role::Thumb, slot((100, 100), (1000, 1000), "t0"));
-        cache.insert(0, Role::Fit, slot((500, 500), (1000, 1000), "f0"));
-        cache.insert(
-            0,
-            Role::Full,
-            slot((1000, 1000), (1000, 1000), "u0"),
-        );
-
-        assert_eq!(
-            cache.best_slot(0, (400.0, 400.0)).expect("slot").tag,
-            "f0",
-            "Fit is preferred while covering screen_size"
-        );
-        assert_eq!(
-            cache.best_slot(0, (700.0, 700.0)).expect("slot").tag,
-            "u0",
-            "Full takes over once screen_size exceeds Fit"
-        );
+        cache.insert(0, Role::Thumb, slot((1000, 1000), "t0"));
+        assert_eq!(cache.best_slot(0).expect("thumb").tag, "t0");
+        cache.insert(0, Role::Page, slot((1000, 1000), "p0"));
+        assert_eq!(cache.best_slot(0).expect("page").tag, "p0");
     }
 
     #[test]
-    fn stale_thumb_evicts_on_dims_or_format_mismatch_and_keeps_match() {
+    fn insert_keeps_existing_slot() {
         let mut cache = SlotTable::default();
-        cache.insert(1, Role::Thumb, slot((100, 100), (500, 500), "t1"));
-        assert_eq!(
-            cache.insert(1, Role::Fit, slot((600, 600), (800, 800), "f1")),
-            InsertOutcome::EvictedStaleThumb
-        );
-        assert!(!cache.has(1, Role::Thumb));
-        assert_eq!(cache.page_info(1).expect("info").dims, (800, 800));
-
-        cache.insert(2, Role::Thumb, slot((100, 100), (500, 500), "t2"));
-        let mut webp = slot((500, 500), (500, 500), "u2");
-        webp.info.format = Format::Webp;
-        assert_eq!(
-            cache.insert(2, Role::Full, webp),
-            InsertOutcome::EvictedStaleThumb
-        );
-        assert!(!cache.has(2, Role::Thumb));
-
-        cache.insert(3, Role::Thumb, slot((100, 100), (500, 500), "t3"));
-        assert_eq!(
-            cache.insert(3, Role::Fit, slot((500, 500), (500, 500), "f3")),
-            InsertOutcome::Inserted
-        );
-        assert!(cache.has(3, Role::Thumb));
-        assert_eq!(
-            cache.insert(
-                3,
-                Role::Fit,
-                slot((500, 500), (500, 500), "duplicate")
-            ),
-            InsertOutcome::Skipped
-        );
-        assert_eq!(
-            cache.best_slot(3, (400.0, 400.0)).expect("slot").tag,
-            "f3"
-        );
+        assert!(cache.insert(3, Role::Thumb, slot((500, 500), "t3")));
+        assert!(cache.insert(3, Role::Page, slot((500, 500), "p3")));
+        assert!(!cache.insert(3, Role::Page, slot((500, 500), "dup")));
+        assert_eq!(cache.best_slot(3).expect("slot").tag, "p3");
     }
 
     #[test]
     fn retain_drops_unretained_roles_and_empty_pages() {
         let mut cache = SlotTable::default();
-        cache.insert(0, Role::Fit, slot((500, 500), (1000, 1000), "f0"));
-        cache.insert(
-            0,
-            Role::Full,
-            slot((1000, 1000), (1000, 1000), "u0"),
-        );
-
-        cache.insert(1, Role::Thumb, slot((100, 100), (500, 500), "t1"));
-        cache.retain(|page, role| {
-            !matches!((page, role), (0, Role::Full) | (1, _))
-        });
-        assert!(!cache.has(0, Role::Full));
-        assert!(cache.has(0, Role::Fit));
+        cache.insert(0, Role::Page, slot((1000, 1000), "p0"));
+        cache.insert(1, Role::Thumb, slot((500, 500), "t1"));
+        cache.retain(|page, role| !matches!((page, role), (1, _)));
+        assert!(cache.has(0, Role::Page));
         assert!(!cache.has_any(1), "empty page entry removed");
-    }
-
-    #[test]
-    fn has_settled_image_requires_fit_or_full() {
-        let mut cache = SlotTable::default();
-        assert!(!cache.has_settled_image(0));
-        cache.insert(0, Role::Thumb, slot((100, 100), (500, 500), "t0"));
-        assert!(!cache.has_settled_image(0));
-        cache.insert(2, Role::Fit, slot((500, 500), (500, 500), "f2"));
-        assert!(cache.has_settled_image(2));
-        cache.insert(3, Role::Full, slot((500, 500), (500, 500), "u3"));
-        assert!(cache.has_settled_image(3));
     }
 }
