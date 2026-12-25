@@ -7,4 +7,4 @@ Exec=cy %f
 Icon=cryslen
 Terminal=false
 Categories=Graphics;Viewer;
-MimeType=image/png;image/jpeg;image/gif;image/webp;image/bmp;image/tiff;image/avif;image/jxl;application/zip;application/x-7z-compressed;
+MimeType=image/png;image/jpeg;image/gif;image/webp;image/bmp;image/tiff;image/avif;image/jxl;application/zip;application/vnd.comicbook+zip;application/x-7z-compressed;application/x-cb7;application/vnd.rar;application/vnd.comicbook-rar;
