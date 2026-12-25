@@ -11,13 +11,12 @@ I built it from scratch because I want:
 - Config-less, stateless <sub>*except a throwaway cache*</sub>, feature-less viewer. Knobs and shortcuts are all baked in. They fit my habit but maybe not yours.
 - Support enough file formats. I use JXL and AVIF heavily, so support for these two is very good.
 - Manga mode: right to left, double page. Of course it also has left to right mode like a normal image viewer.
-- Read manga directly from archives: 7z, cb7, zip, cbz.
+- Read manga directly from archives: 7z, cb7, rar, cbr, zip, cbz.
 - The UX *feels snappy*. Hold arrow keys can skim through pages extremely fast. Although the bottleneck is always the image dimension and your CPU.
 
 What's not working right now:
 
 - HDR. ← <sub>I don't care about HDR for now. Don't submit PR for HDR.</sub>
-- RAR archive format.
 - Very large pictures.
 - Animated AVIF.
 - Edge cases.
@@ -31,7 +30,7 @@ What *will not* be added (don't submit feature request or PR for that):
 
 ## Usage
 
-    cy <dir/ | archive.{7z,cb7,cbz,zip} | image-file.{png,jpg,gif,avif,jxl,...}>
+    cy <dir/ | archive.{7z,cb7,rar,cbr,zip,cbz} | image-file.{png,jpg,gif,avif,jxl,...}>
 
 Proper CLI handling later.
 

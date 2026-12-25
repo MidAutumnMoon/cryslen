@@ -4,8 +4,8 @@
 
 ## Lifecycle
 
-- Open (`src/app/run.rs`, `src/book/source.rs`): synchronous `Source::prepare(path, reclaimable_bytes)` scans entries and checks `/proc/meminfo` against 7z LZMA memory estimates (`src/book/sevenz.rs`) before opening `ThumbHandle` (`src/book/thumbs.rs`). If prepare fails on a sibling switch, the previous book stays on screen.
-- Archive (`src/book/source.rs`): directories read on demand (`Cow::Owned`); ZIP and 7z unpack asynchronously on `cy-unpack` into zero-copy `Box<[u8]>` `ArchiveSlots` borrowed as `Cow::Borrowed` once `PreparedBook::start()` runs, with cooperative read cancellation on switch/drop and mimalloc purging after unpack.
+- Open (`src/app/run.rs`, `src/book/source.rs`): synchronous `Source::prepare(path, reclaimable_bytes)` scans entries and checks `/proc/meminfo` against memory estimates for 7z LZMA (`src/book/sevenz.rs`) and RAR decoding (`src/book/source.rs`) before opening `ThumbHandle` (`src/book/thumbs.rs`). If prepare fails on a sibling switch, the previous book stays on screen.
+- Archive (`src/book/source.rs`): directories read on demand (`Cow::Owned`); ZIP, 7z and RAR unpack asynchronously on `cy-unpack` into zero-copy `Box<[u8]>` `ArchiveSlots` borrowed as `Cow::Borrowed` once `PreparedBook::start()` runs, with cooperative read cancellation on switch/drop and mimalloc purging after unpack.
 - Switch (`src/app/run.rs`): credit the previous book's `archive_resident_bytes` as `reclaimable_bytes` during `prepare`, then drop the old book (`DecodePool::stop` + `Source::cancel`) and clear VRAM before calling `prepared.start()`.
 - Decode (`src/book/loader.rs`): `DecodePool` shares `Arc<Source>` across worker threads and wakes the event loop on completion.
 

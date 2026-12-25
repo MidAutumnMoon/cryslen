@@ -15,6 +15,7 @@ use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
+use std::mem;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -119,6 +120,28 @@ impl<Reader: Read + ?Sized> Read for CancellableRead<'_, Reader> {
     }
 }
 
+/// Buffers one page and commits it to its slot when `rars` flushes the
+/// writer after the member's checksum passes.
+struct SlotWriter {
+    slots: Arc<ArchiveSlots>,
+    page_index: usize,
+    bytes: Vec<u8>,
+}
+
+impl io::Write for SlotWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let bytes = mem::take(&mut self.bytes);
+        self.slots
+            .fill(self.page_index, Ok(bytes.into_boxed_slice()));
+        Ok(())
+    }
+}
+
 pub fn panic_message(payload: &(dyn Any + Send)) -> &str {
     payload
         .downcast_ref::<&str>()
@@ -150,7 +173,7 @@ pub type ReadyHook = Arc<dyn Fn() + Send + Sync>;
 struct ArchiveSlots {
     slots: Box<[OnceLock<SlotValue>]>,
     on_ready: Mutex<Option<ReadyHook>>,
-    cancel: AtomicBool,
+    cancel: Arc<AtomicBool>,
     resident_bytes: AtomicU64,
 }
 
@@ -170,7 +193,7 @@ impl ArchiveSlots {
         Self {
             slots,
             on_ready: Mutex::new(None),
-            cancel: AtomicBool::new(false),
+            cancel: Arc::new(AtomicBool::new(false)),
             resident_bytes: AtomicU64::new(0),
         }
     }
@@ -317,6 +340,9 @@ impl Source {
             Some(ArchiveKind::SevenZip) => {
                 Self::prepare_sevenzip(path, reclaimable_bytes)
             }
+            Some(ArchiveKind::Rar) => {
+                Self::prepare_rar(path, reclaimable_bytes)
+            }
             None => eros::bail!("unsupported source: {}", path.display()),
         }
     }
@@ -361,17 +387,20 @@ impl Source {
                 entries.push(ListedEntry {
                     name,
                     unpacked_bytes: entry.size(),
-                    archive_index: entry_index,
+                    key: entry_index,
                 });
             }
         }
-        let listing = validated_listing(entries)?;
-        check_memory_budget(listing.unpacked_bytes, reclaimable_bytes)?;
-        let indices = listing.archive_indices;
-        let slots = Arc::new(ArchiveSlots::new(listing.names.len()));
+        let ArchiveListing {
+            names,
+            keys: indices,
+            unpacked_bytes,
+        } = validated_listing(entries)?;
+        check_memory_budget(unpacked_bytes, reclaimable_bytes)?;
+        let slots = Arc::new(ArchiveSlots::new(names.len()));
         let start_slots = Arc::clone(&slots);
         Ok(PreparedBook {
-            names: listing.names,
+            names,
             is_archive: true,
             start: Box::new(move || {
                 spawn_materialize(&start_slots, move |archive_slots| {
@@ -421,7 +450,7 @@ impl Source {
         );
         let password = Password::empty();
         let archive = Archive::read(&mut reader, &password)?;
-        let entries: Vec<ListedEntry> = archive
+        let entries: Vec<ListedEntry<usize>> = archive
             .files
             .iter()
             .enumerate()
@@ -432,25 +461,27 @@ impl Source {
             .map(|(file_index, entry)| ListedEntry {
                 name: entry.name.clone(),
                 unpacked_bytes: entry.size(),
-                archive_index: file_index,
+                key: file_index,
             })
             .collect();
-        let listing = validated_listing(entries)?;
-        let plan = SevenZipPlan::build(&archive, &listing.archive_indices);
-        let needed_bytes = listing
-            .unpacked_bytes
-            .saturating_add(plan.decoder_peak_bytes);
+        let ArchiveListing {
+            names,
+            keys: file_indices,
+            unpacked_bytes,
+        } = validated_listing(entries)?;
+        let plan = SevenZipPlan::build(&archive, &file_indices);
+        let needed_bytes =
+            unpacked_bytes.saturating_add(plan.decoder_peak_bytes);
         check_memory_budget(needed_bytes, reclaimable_bytes)?;
-        let page_by_name: HashMap<String, usize> = listing
-            .names
+        let page_by_name: HashMap<String, usize> = names
             .iter()
             .enumerate()
             .map(|(index, name)| (name.clone(), index))
             .collect();
-        let slots = Arc::new(ArchiveSlots::new(listing.names.len()));
+        let slots = Arc::new(ArchiveSlots::new(names.len()));
         let start_slots = Arc::clone(&slots);
         Ok(PreparedBook {
-            names: listing.names,
+            names,
             is_archive: true,
             start: Box::new(move || {
                 spawn_materialize(&start_slots, move |archive_slots| {
@@ -497,6 +528,178 @@ impl Source {
                         })?;
                     }
                     Ok(())
+                });
+                Backend::Archive(slots)
+            }),
+        })
+    }
+
+    /// Listing reads only headers; the decoder runs on the unpack thread in
+    /// archive order so solid chains decode once. No password: encrypted
+    /// headers fail to open and encrypted members fail when decoded.
+    fn prepare_rar(
+        path: &Path,
+        reclaimable_bytes: u64,
+    ) -> eros::Result<PreparedBook> {
+        use std::collections::HashMap;
+
+        /// Packed read-ahead, filter scratch and block staging held beside a
+        /// RAR5/7 history window during a sequential read.
+        const RAR5_STAGING_PEAK_BYTES: u64 = 40 * 1024 * 1024;
+        /// RAR 1.5-4.x window (up to four megabytes in 2.9-4.x) plus
+        /// streaming slack.
+        const RAR15_TO_40_WINDOW_PEAK_BYTES: u64 = 8 * 1024 * 1024;
+        /// RAR 1.3/1.4 rolling window.
+        const RAR13_WINDOW_PEAK_BYTES: u64 = 64 * 1024;
+
+        let archive = rars::ArchiveReader::read_path(path)?;
+        let mut entries = Vec::new();
+        let mut max_page_bytes = 0_u64;
+        // Solid chains still decode non-page members to carry history;
+        // their declared sizes bound that work.
+        let mut skipped_member_bytes = 0_u64;
+        for member in archive.members() {
+            if !member.meta.has_payload() {
+                continue;
+            }
+            let name =
+                String::from_utf8_lossy(&member.meta.name).into_owned();
+            if codec::format_from_name(&name).is_none() {
+                skipped_member_bytes = skipped_member_bytes
+                    .saturating_add(member.meta.unpacked_size);
+                continue;
+            }
+            max_page_bytes = max_page_bytes.max(member.meta.unpacked_size);
+            entries.push(ListedEntry {
+                name,
+                unpacked_bytes: member.meta.unpacked_size,
+                key: member.meta.name,
+            });
+        }
+        let ArchiveListing {
+            names,
+            keys: raw_names,
+            unpacked_bytes,
+        } = validated_listing(entries)?;
+        let page_by_raw_name: HashMap<Vec<u8>, usize> = raw_names
+            .into_iter()
+            .enumerate()
+            .map(|(page_index, raw_name)| (raw_name, page_index))
+            .collect();
+
+        let mut max_dictionary_bytes = 0_u64;
+        let mut decoder_peak_bytes = 0_u64;
+        for member in archive.member_refs() {
+            if let rars::ArchiveMemberRef::Rar50Plus(file) = member
+                && !file.is_directory()
+                && !file.is_stored()
+            {
+                let compression_info = file.decoded_compression_info()?;
+                max_dictionary_bytes = max_dictionary_bytes
+                    .max(compression_info.dictionary_size);
+                // A growing window holds its old and new allocation at
+                // once, up to twice the declared dictionary.
+                let window_peak =
+                    compression_info.dictionary_size.saturating_mul(2);
+                decoder_peak_bytes = decoder_peak_bytes.max(
+                    window_peak.saturating_add(RAR5_STAGING_PEAK_BYTES),
+                );
+                continue;
+            }
+            if let rars::ArchiveMemberRef::Rar15To40(file) = member
+                && !file.is_directory()
+                && !file.is_stored()
+            {
+                decoder_peak_bytes =
+                    decoder_peak_bytes.max(RAR15_TO_40_WINDOW_PEAK_BYTES);
+                continue;
+            }
+            if matches!(member, rars::ArchiveMemberRef::Rar13(_)) {
+                decoder_peak_bytes =
+                    decoder_peak_bytes.max(RAR13_WINDOW_PEAK_BYTES);
+            }
+        }
+        let needed_bytes =
+            unpacked_bytes.saturating_add(decoder_peak_bytes);
+        check_memory_budget(needed_bytes, reclaimable_bytes)?;
+        // Resident pages consume budget outside the decoder workspace.
+        let workspace_limit_bytes =
+            memory_budget(reclaimable_bytes).map(|(_, budget_bytes)| {
+                budget_bytes.saturating_sub(unpacked_bytes)
+            });
+
+        let page_count = names.len();
+        let slots = Arc::new(ArchiveSlots::new(page_count));
+        let start_slots = Arc::clone(&slots);
+        Ok(PreparedBook {
+            names,
+            is_archive: true,
+            start: Box::new(move || {
+                let cancel = Arc::clone(&start_slots.cancel);
+                spawn_materialize(&start_slots, move |archive_slots| {
+                    let cancellation =
+                        rars::ReadCancellation::from(cancel);
+                    let mut options = rars::ArchiveReadOptions::new()
+                        .with_cancellation(&cancellation)
+                        .with_max_rar50_dictionary_bytes(
+                            max_dictionary_bytes,
+                        )
+                        .with_max_member_output_bytes(max_page_bytes)
+                        .with_max_total_output_bytes(unpacked_bytes)
+                        .with_solid_skip_budget(skipped_member_bytes);
+                    if let Some(limit) = workspace_limit_bytes {
+                        options =
+                            options.with_max_reader_workspace_bytes(limit);
+                    }
+                    let mut remaining_pages = page_count;
+                    let result = archive.extract_with_control_and_errors(
+                        options,
+                        |member| {
+                            if remaining_pages == 0 {
+                                return Ok(rars::ExtractionDecision::Stop);
+                            }
+                            let Some(&page_index) = page_by_raw_name
+                                .get(member.meta.name_bytes())
+                            else {
+                                return Ok(rars::ExtractionDecision::Skip);
+                            };
+                            remaining_pages -= 1;
+                            let capacity = preallocated_capacity(
+                                member.meta.unpacked_size,
+                            );
+                            Ok(rars::ExtractionDecision::Extract(
+                                Box::new(SlotWriter {
+                                    slots: Arc::clone(archive_slots),
+                                    page_index,
+                                    bytes: Vec::with_capacity(capacity),
+                                }),
+                            ))
+                        },
+                        |member, error| {
+                            if let Some(&page_index) = page_by_raw_name
+                                .get(member.meta.name_bytes())
+                            {
+                                let error: ErrorUnion =
+                                    error.clone().into();
+                                archive_slots.fill(
+                                    page_index,
+                                    Err(Arc::new(error)),
+                                );
+                            }
+                            Ok(rars::ExtractionErrorAction::Continue)
+                        },
+                    );
+                    match result {
+                        Ok(_) => Ok(()),
+                        Err(error)
+                            if archive_slots.is_canceled()
+                                && error.kind()
+                                    == rars::ErrorKind::Cancelled =>
+                        {
+                            Ok(())
+                        }
+                        Err(error) => Err(error.into()),
+                    }
                 });
                 Backend::Archive(slots)
             }),
@@ -575,19 +778,27 @@ impl Source {
     }
 }
 
+/// `(MemAvailable, budget)` in bytes, or `None` if memory is unavailable.
+fn memory_budget(reclaimable_bytes: u64) -> Option<(u64, u64)> {
+    available_memory_bytes().map(|available_bytes| {
+        let budget_bytes = available_bytes
+            .saturating_add(reclaimable_bytes)
+            .saturating_sub(MEMORY_RESERVE_BYTES);
+        (available_bytes, budget_bytes)
+    })
+}
+
 fn check_memory_budget(
     needed_bytes: u64,
     reclaimable_bytes: u64,
 ) -> eros::Result<()> {
-    if let Some(available_bytes) = available_memory_bytes() {
-        let budget_bytes = available_bytes
-            .saturating_add(reclaimable_bytes)
-            .saturating_sub(MEMORY_RESERVE_BYTES);
-        if needed_bytes > budget_bytes {
-            eros::bail!(
-                "archive too big: {needed_bytes} bytes needed, {available_bytes} bytes available"
-            );
-        }
+    if let Some((available_bytes, budget_bytes)) =
+        memory_budget(reclaimable_bytes)
+        && needed_bytes > budget_bytes
+    {
+        eros::bail!(
+            "archive too big: {needed_bytes} bytes needed, {available_bytes} bytes available"
+        );
     }
     Ok(())
 }
@@ -625,22 +836,23 @@ fn duplicate_name(sorted: &[String]) -> Option<String> {
         .map(|(name, _)| name.clone())
 }
 
-struct ListedEntry {
+struct ListedEntry<Key> {
     name: String,
     unpacked_bytes: u64,
-    archive_index: usize,
+    /// Format-specific member handle preserved through the name sort.
+    key: Key,
 }
 
 #[derive(Debug)]
-struct ArchiveListing {
+struct ArchiveListing<Key> {
     names: PageNames,
-    archive_indices: Vec<usize>,
+    keys: Vec<Key>,
     unpacked_bytes: u64,
 }
 
-fn validated_listing(
-    mut entries: Vec<ListedEntry>,
-) -> eros::Result<ArchiveListing> {
+fn validated_listing<Key>(
+    mut entries: Vec<ListedEntry<Key>>,
+) -> eros::Result<ArchiveListing<Key>> {
     // Header sizes are claims; saturating addition keeps the sum within
     // the guard even for a liar archive.
     let unpacked_bytes: u64 = entries
@@ -650,18 +862,26 @@ fn validated_listing(
     entries.sort_by(|left, right| {
         order::compare_archive_entry(&left.name, &right.name)
     });
-    let (names, archive_indices): (Vec<_>, Vec<_>) = entries
+    let (names, keys): (Vec<_>, Vec<_>) = entries
         .into_iter()
-        .map(|entry| (entry.name, entry.archive_index))
+        .map(|entry| (entry.name, entry.key))
         .unzip();
     if let Some(name) = duplicate_name(&names) {
         eros::bail!("duplicate entry name: {name}");
     }
     Ok(ArchiveListing {
         names: non_empty_names(names)?,
-        archive_indices,
+        keys,
         unpacked_bytes,
     })
+}
+
+/// Preallocation for a member whose header claims `expected_bytes`; capped
+/// so a lying header cannot commit memory up front.
+fn preallocated_capacity(expected_bytes: u64) -> usize {
+    usize::try_from(expected_bytes)
+        .unwrap_or(MAX_PREALLOCATED_BYTES)
+        .min(MAX_PREALLOCATED_BYTES)
 }
 
 fn read_member(
@@ -676,9 +896,7 @@ fn read_member(
         Duration::from_millis(200);
 
     let started = Instant::now();
-    let capacity = usize::try_from(expected_bytes)
-        .unwrap_or(MAX_PREALLOCATED_BYTES)
-        .min(MAX_PREALLOCATED_BYTES)
+    let capacity = preallocated_capacity(expected_bytes)
         .saturating_add(READ_TO_END_PROBE_BYTES);
     let mut bytes = Vec::with_capacity(capacity);
     let mut reader = CancellableRead {
@@ -701,7 +919,7 @@ fn read_member(
 /// immediately; a failed spawn answers every page with the spawn error.
 fn spawn_materialize(
     slots: &Arc<ArchiveSlots>,
-    body: impl FnOnce(&ArchiveSlots) -> eros::Result<()> + Send + 'static,
+    body: impl FnOnce(&Arc<ArchiveSlots>) -> eros::Result<()> + Send + 'static,
 ) {
     use std::thread::Builder;
     use std::time::Instant;
@@ -753,6 +971,22 @@ mod tests {
     const MIXED_SEVENZ_FIXTURE: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/mixed_pages.7z"
+    );
+    const TWO_SEVENZ_FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/two_pages.7z"
+    );
+    const MIXED_RAR_FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/mixed_pages.rar"
+    );
+    const TWO_PAGES_CBR_FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/two_pages.cbr"
+    );
+    const STORED_RAR_FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/stored_pages.rar"
     );
 
     fn readable_page(source: &Source, index: usize) -> Vec<u8> {
@@ -858,17 +1092,17 @@ mod tests {
             ListedEntry {
                 name: "b.png".to_owned(),
                 unpacked_bytes: 8,
-                archive_index: 0,
+                key: 0,
             },
             ListedEntry {
                 name: "a.png".to_owned(),
                 unpacked_bytes: 8,
-                archive_index: 1,
+                key: 1,
             },
             ListedEntry {
                 name: "a.png".to_owned(),
                 unpacked_bytes: 8,
-                archive_index: 2,
+                key: 2,
             },
         ];
         let error = validated_listing(entries)
@@ -1124,6 +1358,51 @@ mod tests {
     }
 
     #[test]
+    fn rar_versions_materialize_solid_pages() {
+        let expected =
+            Source::open(Path::new(TWO_SEVENZ_FIXTURE)).expect("7z opens");
+        for (fixture, expected_names) in [
+            (MIXED_RAR_FIXTURE, ["p1.png", "p2.png"]),
+            (TWO_PAGES_CBR_FIXTURE, ["p1.png", "p2.png"]),
+        ] {
+            let source =
+                Source::open(Path::new(fixture)).unwrap_or_else(|error| {
+                    panic!("{fixture} opens: {error}")
+                });
+            assert_eq!(source.names, expected_names, "{fixture}");
+            for index in 0..expected_names.len() {
+                assert_eq!(
+                    readable_page(&source, index),
+                    readable_page(&expected, index),
+                    "{fixture} page {index}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rar_corruption_stays_page_local() {
+        let dir = TempDir::new().expect("create temp dir");
+        let rar_path = dir.path().join("book.rar");
+        let mut book =
+            fs::read(STORED_RAR_FIXTURE).expect("fixture reads");
+        let needle = b"cryslen-stored-page-1";
+        let payload = book
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .expect("stored payload lies verbatim in the file");
+        *book.get_mut(payload).expect("offset points into the file") ^=
+            0xff;
+        fs::write(&rar_path, &book).expect("corrupt rar writes");
+
+        let source =
+            Source::open(&rar_path).expect("headers still open the book");
+        assert_eq!(readable_page(&source, 0), b"cryslen-stored-page-0");
+        unreadable_page(&source, 1);
+        assert_eq!(readable_page(&source, 2), b"cryslen-stored-page-2");
+    }
+
+    #[test]
     fn open_errors() {
         use std::io::Error as IoError;
 
@@ -1135,9 +1414,9 @@ mod tests {
             .expect_err("an empty directory must refuse");
         assert!(empty.to_string().contains("no image pages found"));
         let dir = TempDir::new().expect("create temp dir");
-        fs::write(dir.path().join("book.rar"), b"not really a rar")
-            .expect("write book.rar");
-        let unsupported = Source::open(&dir.path().join("book.rar"))
+        fs::write(dir.path().join("book.tar"), b"not really a tar")
+            .expect("write book.tar");
+        let unsupported = Source::open(&dir.path().join("book.tar"))
             .expect_err("an unsupported extension must refuse");
         assert!(unsupported.to_string().contains("unsupported source"));
         fs::write(dir.path().join("plain.txt"), b"not a directory")

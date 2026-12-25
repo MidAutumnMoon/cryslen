@@ -86,6 +86,7 @@ impl<const N: usize> PartialEq<[&str; N]> for PageNames {
 pub enum ArchiveKind {
     Zip,
     SevenZip,
+    Rar,
 }
 
 pub fn archive_kind(path: &Path) -> Option<ArchiveKind> {
@@ -97,6 +98,7 @@ pub fn archive_kind(path: &Path) -> Option<ArchiveKind> {
     match extension.as_str() {
         "zip" | "cbz" => Some(ArchiveKind::Zip),
         "7z" | "cb7" => Some(ArchiveKind::SevenZip),
+        "rar" | "cbr" => Some(ArchiveKind::Rar),
         _ => None,
     }
 }
