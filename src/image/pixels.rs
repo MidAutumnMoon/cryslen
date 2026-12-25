@@ -12,7 +12,7 @@ use strum::IntoStaticStr;
 
 pub const RGBA_BYTES_PER_PIXEL: usize = 4;
 pub const THUMB_EDGE: u32 = 192;
-pub const MAX_THUMB_BYTES: usize = 256 * 1024;
+const MAX_THUMB_BYTES: usize = 256 * 1024;
 
 /// The image crate's 512 MiB allocation ceiling, as RGBA pixels.
 pub const MAX_PIXELS: u32 =
@@ -30,6 +30,30 @@ pub enum Format {
     Tiff = 5,
     Avif = 6,
     Jxl = 7,
+}
+
+impl Format {
+    /// Format for a page filename's extension. The same table decides what can
+    /// decode and what gets listed as a page.
+    pub fn from_name(name: &str) -> Option<Self> {
+        use std::path::Path;
+
+        let extension = Path::new(name)
+            .extension()
+            .and_then(|extension| extension.to_str())?
+            .to_ascii_lowercase();
+        Some(match extension.as_str() {
+            "jpg" | "jpeg" => Self::Jpeg,
+            "png" => Self::Png,
+            "gif" => Self::Gif,
+            "webp" => Self::Webp,
+            "bmp" => Self::Bmp,
+            "tif" | "tiff" => Self::Tiff,
+            "avif" | "avifs" => Self::Avif,
+            "jxl" => Self::Jxl,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -576,7 +600,7 @@ impl EncodedThumb {
 }
 
 /// Pixel count of `(width, height)` when non-empty and within [`MAX_PIXELS`].
-pub fn pixel_count(width: u32, height: u32) -> Option<u32> {
+fn pixel_count(width: u32, height: u32) -> Option<u32> {
     width
         .checked_mul(height)
         .filter(|&count| (1..=MAX_PIXELS).contains(&count))
@@ -742,6 +766,16 @@ where
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn format_from_name_matches_supported_extensions() {
+        assert_eq!(Format::from_name("a.JPG"), Some(Format::Jpeg));
+        assert_eq!(Format::from_name("a.tiff"), Some(Format::Tiff));
+        assert_eq!(Format::from_name("a.avif"), Some(Format::Avif));
+        assert_eq!(Format::from_name("a.jxl"), Some(Format::Jxl));
+        assert_eq!(Format::from_name("cover.cbz"), None);
+        assert_eq!(Format::from_name("noext"), None);
+    }
 
     #[test]
     fn constructor_caps() {

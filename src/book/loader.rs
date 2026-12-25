@@ -537,9 +537,9 @@ impl Shared {
 }
 
 fn decode_page_source(shared: &Shared, job: &PageJob) -> Option<Image> {
-    use crate::book::source;
+    use super::unwind;
     use crate::image::decode::codec;
-    use crate::image::decode::codec::DecodeOutcome;
+    use crate::image::decode::codec::Outcome;
 
     let page = job.page;
     let bytes = match shared.source.bytes(page) {
@@ -554,11 +554,11 @@ fn decode_page_source(shared: &Shared, job: &PageJob) -> Option<Image> {
         return None;
     };
     let decode_started = Instant::now();
-    let decoded = match source::catch_panic("decoder", || {
-        codec::decode_cancellable(&bytes, name, job.threads, &job.cancel)
+    let decoded = match unwind::catch_panic("decoder", || {
+        codec::page(&bytes, name, job.threads, &job.cancel)
     }) {
-        Ok(DecodeOutcome::Ready(decoded)) => decoded,
-        Ok(DecodeOutcome::Canceled) => {
+        Ok(Outcome::Ready(decoded)) => decoded,
+        Ok(Outcome::Canceled) => {
             tracing::debug!(
                 page,
                 tier = ?job.tier,

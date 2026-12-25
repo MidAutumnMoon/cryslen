@@ -2,7 +2,7 @@
 
 ## Roles and layout
 
-- Two VRAM roles (`Thumb`, `Page`), `WorkPlan` construction, and sliding-window retention (`Page` ±8, `Thumb` ±64) live in `src/app/reading.rs`; slot storage and `retain` live in `src/render/cache.rs` (`SlotTable<Item>`), GPU upload in `src/render/textures.rs`, and box downsampling in `src/image/resample.rs`.
+- Two VRAM roles (`Thumb`, `Page`), `WorkPlan` construction, and sliding-window retention (`Page` ±8, `Thumb` ±64) live in `src/app/reading.rs`; slot storage and `retain` live in `src/render/cache.rs` (`SlotTable<Item>`), GPU upload in `src/render/textures.rs`, rendering in `src/render/frame.rs`, and box downsampling in `src/image/resample.rs`.
 - Layout and status use `PageInfo` (`dims`, `format`), so promoting `Thumb` to `Page` keeps spread pairing unchanged.
 - Only thumbnails persist to disk (frame 0 for animated pages).
 

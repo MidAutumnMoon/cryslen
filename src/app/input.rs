@@ -1,4 +1,4 @@
-//! Keyboard bindings, page-jump input stepping, pointer tracking, and wheel zoom.
+//! Keyboard bindings, page-jump prompt state, pointer tracking, and wheel zoom.
 
 use std::num::NonZeroUsize;
 
@@ -17,7 +17,24 @@ pub struct PointerState {
     pub dragging: bool,
 }
 
-pub fn parse_page_number(
+const fn reading_mode_key(mode: ReadingMode) -> KeyCode {
+    match mode {
+        ReadingMode::Normal => KeyCode::KeyN,
+        ReadingMode::Manga => KeyCode::KeyM,
+        ReadingMode::Comic => KeyCode::KeyC,
+    }
+}
+
+const fn fit_mode_key(fit_mode: FitMode) -> KeyCode {
+    match fit_mode {
+        FitMode::Page => KeyCode::KeyR,
+        FitMode::Width => KeyCode::KeyW,
+        FitMode::Height => KeyCode::KeyH,
+        FitMode::Actual => KeyCode::Digit1,
+    }
+}
+
+fn parse_page_number(
     digits: &str,
     page_count: NonZeroUsize,
 ) -> Option<NonZeroUsize> {
@@ -81,14 +98,6 @@ fn has_desktop_modifier(modifiers: ModifiersState) -> bool {
     modifiers.control_key() || modifiers.alt_key() || modifiers.super_key()
 }
 
-pub fn is_jump_trigger(
-    text: Option<&str>,
-    is_repeat: bool,
-    modifiers: ModifiersState,
-) -> bool {
-    !is_repeat && !has_desktop_modifier(modifiers) && text == Some(":")
-}
-
 impl Action {
     /// Bindings answer only to bare keys, `Shift+Space` and `Shift+B`
     /// excepted; every other modifier combo (anything the desktop owns)
@@ -119,13 +128,13 @@ impl Action {
         }
         if let Some(&mode) = ReadingMode::VARIANTS
             .iter()
-            .find(|mode| mode.key_code() == key_code)
+            .find(|&&mode| reading_mode_key(mode) == key_code)
         {
             return Some(Self::SelectMode(mode));
         }
         if let Some(&fit_mode) = FitMode::VARIANTS
             .iter()
-            .find(|fit_mode| fit_mode.key_code() == key_code)
+            .find(|&&fit_mode| fit_mode_key(fit_mode) == key_code)
         {
             return Some(Self::SelectFit(fit_mode));
         }
@@ -149,19 +158,6 @@ impl Action {
     }
 }
 
-pub fn max_jump_digits(page_count: NonZeroUsize) -> usize {
-    const MIN_JUMP_DIGITS: usize = 3;
-    // One digit wider than the page count, so a number too large to be a
-    // page is typed in full and rejected, not cut into a valid page.
-    const SPARE_JUMP_DIGITS: usize = 1;
-
-    let page_count_digits =
-        usize::try_from(page_count.ilog10()).unwrap_or(0) + 1;
-    page_count_digits
-        .saturating_add(SPARE_JUMP_DIGITS)
-        .max(MIN_JUMP_DIGITS)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JumpOutcome {
     Ignored,
@@ -170,56 +166,103 @@ pub enum JumpOutcome {
     Committed(NonZeroUsize),
 }
 
-pub fn step_jump(
-    digits: &mut String,
-    text: Option<&str>,
-    physical_key: PhysicalKey,
-    is_repeat: bool,
-    modifiers: ModifiersState,
-    page_count: NonZeroUsize,
-) -> JumpOutcome {
-    if has_desktop_modifier(modifiers) {
-        return JumpOutcome::Ignored;
+pub struct JumpPrompt {
+    digits: String,
+}
+
+impl JumpPrompt {
+    #[cfg(test)]
+    pub fn from_digits(digits: &str) -> Self {
+        Self {
+            digits: digits.to_owned(),
+        }
     }
 
-    // Digits and Backspace repeat at the compositor's rate.
-    let digit = text.and_then(|value| {
-        let [byte] = value.as_bytes() else {
-            return None;
-        };
-        byte.is_ascii_digit().then(|| char::from(*byte))
-    });
-    if let Some(digit) = digit {
-        if digits.len() >= max_jump_digits(page_count) {
+    pub fn try_open(
+        text: Option<&str>,
+        is_repeat: bool,
+        modifiers: ModifiersState,
+    ) -> Option<Self> {
+        (!is_repeat && !has_desktop_modifier(modifiers) && text == Some(":"))
+            .then(|| Self {
+                digits: String::new(),
+            })
+    }
+
+    pub fn digits(&self) -> &str {
+        &self.digits
+    }
+
+    pub fn target(
+        &self,
+        page_count: NonZeroUsize,
+    ) -> Option<NonZeroUsize> {
+        parse_page_number(&self.digits, page_count)
+    }
+
+    pub fn max_digits(page_count: NonZeroUsize) -> usize {
+        const MIN_JUMP_DIGITS: usize = 3;
+        // One digit wider than the page count, so a number too large to be a
+        // page is typed in full and rejected, not cut into a valid page.
+        const SPARE_JUMP_DIGITS: usize = 1;
+
+        let page_count_digits =
+            usize::try_from(page_count.ilog10()).unwrap_or(0) + 1;
+        page_count_digits
+            .saturating_add(SPARE_JUMP_DIGITS)
+            .max(MIN_JUMP_DIGITS)
+    }
+
+    pub fn step(
+        &mut self,
+        text: Option<&str>,
+        physical_key: PhysicalKey,
+        is_repeat: bool,
+        modifiers: ModifiersState,
+        page_count: NonZeroUsize,
+    ) -> JumpOutcome {
+        if has_desktop_modifier(modifiers) {
             return JumpOutcome::Ignored;
         }
-        digits.push(digit);
-        return JumpOutcome::Edited;
-    }
 
-    let PhysicalKey::Code(key_code) = physical_key else {
-        return JumpOutcome::Ignored;
-    };
-    if key_code == KeyCode::Backspace {
-        digits.pop();
-        return JumpOutcome::Edited;
-    }
-    if is_repeat {
-        return JumpOutcome::Ignored;
-    }
-    if matches!(key_code, KeyCode::Enter | KeyCode::NumpadEnter) {
-        if digits.is_empty() {
+        // Digits and Backspace repeat at the compositor's rate.
+        let digit = text.and_then(|value| {
+            let [byte] = value.as_bytes() else {
+                return None;
+            };
+            byte.is_ascii_digit().then(|| char::from(*byte))
+        });
+        if let Some(digit) = digit {
+            if self.digits.len() >= Self::max_digits(page_count) {
+                return JumpOutcome::Ignored;
+            }
+            self.digits.push(digit);
+            return JumpOutcome::Edited;
+        }
+
+        let PhysicalKey::Code(key_code) = physical_key else {
+            return JumpOutcome::Ignored;
+        };
+        if key_code == KeyCode::Backspace {
+            self.digits.pop();
+            return JumpOutcome::Edited;
+        }
+        if is_repeat {
+            return JumpOutcome::Ignored;
+        }
+        if matches!(key_code, KeyCode::Enter | KeyCode::NumpadEnter) {
+            if self.digits.is_empty() {
+                JumpOutcome::Canceled
+            } else if let Some(target) = self.target(page_count) {
+                JumpOutcome::Committed(target)
+            } else {
+                JumpOutcome::Ignored
+            }
+        } else if key_code == KeyCode::Escape {
             JumpOutcome::Canceled
-        } else if let Some(target) = parse_page_number(digits, page_count)
-        {
-            JumpOutcome::Committed(target)
         } else {
             JumpOutcome::Ignored
         }
-    } else if key_code == KeyCode::Escape {
-        JumpOutcome::Canceled
-    } else {
-        JumpOutcome::Ignored
     }
 }
 
@@ -313,31 +356,39 @@ mod tests {
             (1200, 5),
         ] {
             assert_eq!(
-                max_jump_digits(testkit::nz(page_count)),
+                JumpPrompt::max_digits(testkit::nz(page_count)),
                 expected_digits,
                 "page_count {page_count}"
             );
         }
         assert!(
-            max_jump_digits(NonZeroUsize::MAX) > max_text.len(),
+            JumpPrompt::max_digits(NonZeroUsize::MAX) > max_text.len(),
             "digit cap stays wider than usize::MAX"
         );
     }
 
     #[test]
     fn jump_trigger_rejects_repeats_and_desktop_modifiers() {
-        assert!(is_jump_trigger(Some(":"), false, ModifiersState::SHIFT));
-        assert!(!is_jump_trigger(Some(":"), true, ModifiersState::SHIFT));
-        assert!(!is_jump_trigger(
-            Some(":"),
-            false,
-            ModifiersState::CONTROL
-        ));
-        assert!(!is_jump_trigger(
-            Some("1"),
-            false,
-            ModifiersState::empty()
-        ));
+        assert!(
+            JumpPrompt::try_open(Some(":"), false, ModifiersState::SHIFT)
+                .is_some()
+        );
+        assert!(
+            JumpPrompt::try_open(Some(":"), true, ModifiersState::SHIFT)
+                .is_none()
+        );
+        assert!(
+            JumpPrompt::try_open(
+                Some(":"),
+                false,
+                ModifiersState::CONTROL
+            )
+            .is_none()
+        );
+        assert!(
+            JumpPrompt::try_open(Some("1"), false, ModifiersState::empty())
+                .is_none()
+        );
     }
 
     #[test]
@@ -386,14 +437,13 @@ mod tests {
 
     #[test]
     fn jump_digits_respect_cap_and_editing() {
-        let mut digits = String::new();
+        let mut prompt = JumpPrompt::from_digits("");
         let page_count = testkit::nz(176);
-        let step = |buf: &mut String,
+        let step = |buf: &mut JumpPrompt,
                     text: Option<&str>,
                     code: KeyCode,
                     is_repeat: bool| {
-            step_jump(
-                buf,
+            buf.step(
                 text,
                 PhysicalKey::Code(code),
                 is_repeat,
@@ -408,31 +458,31 @@ mod tests {
             ("4", KeyCode::Digit4),
         ] {
             assert_eq!(
-                step(&mut digits, Some(text), code, false),
+                step(&mut prompt, Some(text), code, false),
                 JumpOutcome::Edited
             );
         }
-        assert_eq!(digits, "1234");
+        assert_eq!(prompt.digits(), "1234");
         assert_eq!(
-            step(&mut digits, Some("5"), KeyCode::Digit5, false),
+            step(&mut prompt, Some("5"), KeyCode::Digit5, false),
             JumpOutcome::Ignored
         );
-        assert_eq!(digits, "1234");
+        assert_eq!(prompt.digits(), "1234");
         assert_eq!(
-            step(&mut digits, None, KeyCode::Enter, false),
+            step(&mut prompt, None, KeyCode::Enter, false),
             JumpOutcome::Ignored
         );
         assert_eq!(
-            step(&mut digits, None, KeyCode::Backspace, true),
+            step(&mut prompt, None, KeyCode::Backspace, true),
             JumpOutcome::Edited
         );
-        assert_eq!(digits, "123");
+        assert_eq!(prompt.digits(), "123");
         assert_eq!(
-            step(&mut digits, None, KeyCode::Enter, false),
+            step(&mut prompt, None, KeyCode::Enter, false),
             JumpOutcome::Committed(testkit::nz(123))
         );
         assert_eq!(
-            step(&mut digits, None, KeyCode::Escape, false),
+            step(&mut prompt, None, KeyCode::Escape, false),
             JumpOutcome::Canceled
         );
     }

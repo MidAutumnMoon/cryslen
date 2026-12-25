@@ -1,22 +1,119 @@
-//! 7z block scheduling and LZMA dictionary peak estimation.
+//! 7z archive listing, block scheduling, LZMA peak estimation, and extraction.
 
+use std::collections::HashMap;
+use std::fs::File;
 use std::num::NonZeroUsize;
+use std::path::Path;
+use std::sync::Arc;
 
 use sevenz_rust2::Archive;
+use sevenz_rust2::BlockDecoder;
+use sevenz_rust2::Password;
 
-pub struct PlannedBlock {
-    pub index: usize,
-    pub page_count: NonZeroUsize,
+use super::unpack;
+use super::unpack::ARCHIVE_READ_BUFFER_BYTES;
+use super::unpack::ArchiveListing;
+use super::unpack::ListedEntry;
+use super::unpack::PreparedArchive;
+use super::unpack::SeekBufReader;
+use crate::image::pixels::Format;
+
+/// No password: a 7z with encrypted headers fails to open, and the
+/// first encrypted block ends the pass.
+pub fn prepare(
+    path: &Path,
+    reclaimable_bytes: u64,
+) -> eros::Result<PreparedArchive> {
+    const BLOCK_DECODER_THREADS: u32 = 1;
+
+    let mut reader =
+        SeekBufReader::new(File::open(path)?, ARCHIVE_READ_BUFFER_BYTES);
+    let password = Password::empty();
+    let archive = Archive::read(&mut reader, &password)?;
+    let entries: Vec<ListedEntry<usize>> = archive
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            !entry.is_directory()
+                && Format::from_name(&entry.name).is_some()
+        })
+        .map(|(file_index, entry)| ListedEntry {
+            name: entry.name.clone(),
+            unpacked_bytes: entry.size(),
+            key: file_index,
+        })
+        .collect();
+    let ArchiveListing {
+        names,
+        keys: file_indices,
+        unpacked_bytes,
+    } = unpack::validated_listing(entries)?;
+    let plan = SevenZipPlan::build(&archive, &file_indices);
+    let needed_bytes =
+        unpacked_bytes.saturating_add(plan.decoder_peak_bytes);
+    unpack::check_memory_budget(needed_bytes, reclaimable_bytes)?;
+    let page_by_name: HashMap<String, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| (name.clone(), index))
+        .collect();
+    Ok(PreparedArchive::new(names, move |archive_slots| {
+        for page_index in plan.empty_pages {
+            archive_slots.fill(page_index, Ok(Box::new([])));
+        }
+        let unpack_password = Password::empty();
+        for planned in plan.blocks {
+            if archive_slots.is_canceled() {
+                break;
+            }
+            let mut remaining_pages = planned.page_count.get();
+            let decoder = BlockDecoder::new(
+                BLOCK_DECODER_THREADS,
+                planned.index,
+                &archive,
+                &unpack_password,
+                &mut reader,
+            );
+            decoder.for_each_entries(&mut |entry, data| {
+                if archive_slots.is_canceled() {
+                    return Ok(false);
+                }
+                let page_index = (!entry.is_directory())
+                    .then(|| page_by_name.get(&entry.name).copied())
+                    .flatten();
+                if let Some(index) = page_index {
+                    archive_slots.fill(
+                        index,
+                        unpack::read_member(
+                            data,
+                            entry.size(),
+                            archive_slots.cancel_flag(),
+                        )
+                        .map_err(Arc::new),
+                    );
+                    remaining_pages = remaining_pages.saturating_sub(1);
+                }
+                Ok(remaining_pages > 0 && !archive_slots.is_canceled())
+            })?;
+        }
+        Ok(())
+    }))
 }
 
-pub struct SevenZipPlan {
-    pub blocks: Vec<PlannedBlock>,
-    pub empty_pages: Vec<usize>,
-    pub decoder_peak_bytes: u64,
+struct PlannedBlock {
+    index: usize,
+    page_count: NonZeroUsize,
+}
+
+struct SevenZipPlan {
+    blocks: Vec<PlannedBlock>,
+    empty_pages: Vec<usize>,
+    decoder_peak_bytes: u64,
 }
 
 impl SevenZipPlan {
-    pub fn build(archive: &Archive, page_file_indices: &[usize]) -> Self {
+    fn build(archive: &Archive, page_file_indices: &[usize]) -> Self {
         let (blocks, empty_pages) = schedule_blocks(
             &archive.stream_map.file_block_index,
             archive.blocks.len(),
@@ -167,8 +264,42 @@ fn lzma_growth_peak_bytes(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a panic in test code is inconsequential"
+)]
 mod tests {
     use super::*;
+    use crate::book::source::Source;
+
+    const MIXED_SEVENZ_FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/mixed_pages.7z"
+    );
+
+    #[test]
+    fn sevenz_materializes_once_and_drains_non_page_members() {
+        use crate::image::decode::codec;
+
+        let source = Source::open(Path::new(MIXED_SEVENZ_FIXTURE))
+            .expect("7z opens");
+        let page_count = source.names().count().get();
+        assert_eq!(page_count, 2);
+        let mut pages = Vec::new();
+        for index in 0..page_count {
+            let name = source.name(index).expect("page listed");
+            let bytes = source.bytes(index).expect("page materialized");
+            let page =
+                codec::still(&bytes, name).expect("fixture page decodes");
+            assert_eq!(page.format(), Format::Png);
+            pages.push(bytes.into_owned());
+        }
+        let [first, second] = pages.as_slice() else {
+            panic!("two pages listed");
+        };
+        assert_ne!(first, second);
+    }
 
     #[test]
     fn sevenzip_plan_orders_blocks_and_skips_unused() {

@@ -4,7 +4,7 @@ use crate::image::pixels::Depth;
 use crate::image::pixels::Matrix;
 
 pub const R8_STORAGE_MAX: f32 = 255.0;
-pub const R16_STORAGE_MAX: f32 = 65535.0;
+const R16_STORAGE_MAX: f32 = 65535.0;
 pub const CHROMA_NEUTRAL_8BIT: u8 = 128;
 
 /// Fold storage samples to gamma RGB: `matrix * samples - offset`.

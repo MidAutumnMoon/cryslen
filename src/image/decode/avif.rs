@@ -20,7 +20,10 @@ use crate::image::pixels::Subsampling;
 /// is capped.
 const MAX_DAV1D_THREADS: i32 = 4;
 
-pub fn decode(bytes: &[u8], max_threads: usize) -> eros::Result<Image> {
+pub fn decode(
+    bytes: &[u8],
+    max_threads: usize,
+) -> eros::Result<Image> {
     use libavif_sys::AVIF_MATRIX_COEFFICIENTS_BT470BG;
     use libavif_sys::AVIF_MATRIX_COEFFICIENTS_BT601;
     use libavif_sys::AVIF_MATRIX_COEFFICIENTS_BT709;
@@ -525,7 +528,7 @@ mod tests {
     // 32x16 10-bit 4:0:0 fixture, a black-to-white grayscale gradient.
     #[test]
     fn avif_fixture_decodes() {
-        let page = codec::decode(
+        let page = codec::still(
             include_bytes!("../../../tests/fixtures/mono.avif"),
             "a.avif",
         )

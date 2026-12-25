@@ -1,4 +1,4 @@
-//! Shared GLSL snippets, shader/program compilation, uniform helpers, and frame setup.
+//! Generic GL plumbing: shader compilation, empty VAO, frame state, and base GLSL.
 
 #![expect(
     clippy::multiple_unsafe_ops_per_block,
@@ -17,26 +17,11 @@ use egui_glow::glow::UniformLocation;
 use egui_glow::glow::VertexArray;
 use indoc::indoc;
 
-use crate::image::color::Transform;
-use crate::image::pixels::Transfer;
+const QUAD_VERTEX_COUNT: i32 = 4;
+const FIRST_VERTEX_INDEX: i32 = 0;
 
-pub const QUAD_VERTEX_COUNT: i32 = 4;
-pub const FIRST_VERTEX_INDEX: i32 = 0;
 pub const BASE_MIP_LEVEL: i32 = 0;
 pub const NO_BORDER: i32 = 0;
-
-pub const SOURCE_SAMPLERS: [(i32, &str); 4] = [
-    (0, "u_rgba_or_luma"),
-    (1, "u_cb"),
-    (2, "u_cr"),
-    (3, "u_alpha"),
-];
-
-pub const PIXEL_LAYOUT_RGBA: i32 = 0;
-pub const PIXEL_LAYOUT_PLANAR: i32 = 1;
-
-pub const TRANSFER_SRGB: i32 = 0;
-pub const TRANSFER_PQ: i32 = 1;
 
 pub const GLSL_VERSION: &str = "#version 330 core\n";
 
@@ -70,50 +55,6 @@ pub const FULLSCREEN_VERTEX_SHADER_SOURCE: &str = indoc! {"
     }
 "};
 
-pub const GLSL_SOURCE_HEADER: &str = indoc! {"
-    uniform int u_transfer_code;             // TRANSFER_SRGB or TRANSFER_PQ
-    uniform int u_pixel_layout;              // PIXEL_LAYOUT_RGBA or PIXEL_LAYOUT_PLANAR
-    uniform vec2 u_chroma_uv_per_step;       // step -> chroma texture UV
-    uniform mat3 u_color_matrix;             // storage samples -> gamma RGB
-    uniform vec3 u_color_offset;             // u_color_matrix times the quantization anchors
-    uniform float u_alpha_normalization;     // depth normalize of the alpha sample; 1.0 for 8-bit storage
-    uniform sampler2D u_rgba_or_luma;
-    uniform sampler2D u_cb;
-    uniform sampler2D u_cr;
-    uniform sampler2D u_alpha;
-    const int PIXEL_LAYOUT_RGBA = 0;
-    const int PIXEL_LAYOUT_PLANAR = 1;
-    const int TRANSFER_SRGB = 0;
-    const int TRANSFER_PQ = 1;
-    // ST 2084 constants.
-    const float PQ_M1 = 2610.0 / 16384.0;
-    const float PQ_M2 = 2523.0 / 4096.0 * 128.0;
-    const float PQ_C1 = 3424.0 / 4096.0;
-    const float PQ_C2 = 2413.0 / 4096.0 * 32.0;
-    const float PQ_C3 = 2392.0 / 4096.0 * 32.0;
-    // PQ is absolute: diffuse white (203 nit) maps to display white and
-    // brighter highlights clip, the fixed HDR->SDR compromise.
-    const float PQ_DIFFUSE_WHITE_NITS = 203.0;
-    const float PQ_PEAK_NITS = 10000.0;
-    const float SRGB_LINEAR_THRESHOLD = 0.0031308;
-    const float SRGB_LINEAR_SLOPE = 12.92;
-    const float SRGB_GAMMA_SCALE = 1.055;
-    const float SRGB_GAMMA_OFFSET = 0.055;
-    const float SRGB_GAMMA_EXPONENT = 2.4;
-    vec3 to_srgb(vec3 encoded_rgb) {
-        if (u_transfer_code == TRANSFER_SRGB) {
-            return encoded_rgb;
-        }
-        vec3 pq_scaled = pow(clamp(encoded_rgb, 0.0, 1.0), vec3(1.0 / PQ_M2));
-        vec3 luminance_nits = PQ_PEAK_NITS * pow(max(pq_scaled - PQ_C1, 0.0) / (PQ_C2 - PQ_C3 * pq_scaled), vec3(1.0 / PQ_M1));
-        vec3 sdr_linear = clamp(luminance_nits / PQ_DIFFUSE_WHITE_NITS, 0.0, 1.0);
-        return mix(
-            sdr_linear * SRGB_LINEAR_SLOPE,
-            SRGB_GAMMA_SCALE * pow(sdr_linear, vec3(1.0 / SRGB_GAMMA_EXPONENT)) - SRGB_GAMMA_OFFSET,
-            step(vec3(SRGB_LINEAR_THRESHOLD), sdr_linear));
-    }
-"};
-
 pub const GLSL_BAYER4: &str = indoc! {"
     const int BAYER_SIDE = 4;
     const int BAYER_MASK = BAYER_SIDE - 1;
@@ -133,14 +74,7 @@ pub const GLSL_BAYER4: &str = indoc! {"
     }
 "};
 
-fn transfer_code(transfer: Transfer) -> i32 {
-    match transfer {
-        Transfer::Srgb => TRANSFER_SRGB,
-        Transfer::Pq => TRANSFER_PQ,
-    }
-}
-
-pub fn gl_size(value: u32) -> i32 {
+pub fn size(value: u32) -> i32 {
     i32::try_from(value).unwrap_or(i32::MAX)
 }
 
@@ -148,7 +82,7 @@ pub fn gl_size(value: u32) -> i32 {
     clippy::cast_possible_truncation,
     reason = "GL uniforms and textures take f32; narrowing happens at this boundary"
 )]
-pub fn gl_f32(value: f64) -> f32 {
+pub fn coord(value: f64) -> f32 {
     value as f32
 }
 
@@ -181,7 +115,10 @@ impl EmptyVao {
         self.handle
     }
 
-    pub fn new(gl: Arc<Context>, debug_name: &str) -> eros::Result<Self> {
+    pub fn new(
+        gl: Arc<Context>,
+        debug_name: &str,
+    ) -> eros::Result<Self> {
         // SAFETY: Context is current (`Window` invariant).
         let vertex_array =
             unsafe { gl.create_vertex_array() }.map_err(|error| {
@@ -346,20 +283,17 @@ pub struct DrawTarget {
 }
 
 impl DrawTarget {
-    pub fn new(window: (u32, u32), clip_size: (u32, u32)) -> Option<Self> {
-        let window = (gl_size(window.0), gl_size(window.1));
+    pub fn new(
+        window: (u32, u32),
+        clip_size: (u32, u32),
+    ) -> Option<Self> {
+        let window = (size(window.0), size(window.1));
         let clip = (
-            gl_size(clip_size.0).min(window.0),
-            gl_size(clip_size.1).min(window.1),
+            size(clip_size.0).min(window.0),
+            size(clip_size.1).min(window.1),
         );
         (clip.0 > 0 && clip.1 > 0).then_some(Self { window, clip })
     }
-}
-
-#[derive(Clone, Copy)]
-pub struct SeatGeometry {
-    pub origin: (f64, f64),
-    pub size: (f64, f64),
 }
 
 pub fn restore_screen_state(gl: &Context, target: DrawTarget) {
@@ -385,11 +319,26 @@ pub fn restore_screen_state(gl: &Context, target: DrawTarget) {
     }
 }
 
-pub fn begin_frame(gl: &Context, vao: VertexArray, target: DrawTarget) {
+pub fn begin_frame(
+    gl: &Context,
+    vao: VertexArray,
+    target: DrawTarget,
+) {
     restore_screen_state(gl, target);
     // SAFETY: Context is current and `vao` is owned by `PageRenderer`.
     unsafe {
         gl.bind_vertex_array(Some(vao));
+    }
+}
+
+pub fn draw_quad(gl: &Context) {
+    // SAFETY: Context is current, the active program and empty VAO are bound.
+    unsafe {
+        gl.draw_arrays(
+            glow::TRIANGLE_STRIP,
+            FIRST_VERTEX_INDEX,
+            QUAD_VERTEX_COUNT,
+        );
     }
 }
 
@@ -413,155 +362,26 @@ impl QuadUniforms {
         &self,
         gl: &Context,
         window: (i32, i32),
-        seat: SeatGeometry,
+        origin: (f64, f64),
+        quad_size: (f64, f64),
     ) {
         // SAFETY: Context is current; `self` belongs to the active program.
         unsafe {
             gl.uniform_2_f32(
                 Some(&self.window_size),
-                gl_f32(f64::from(window.0)),
-                gl_f32(f64::from(window.1)),
+                coord(f64::from(window.0)),
+                coord(f64::from(window.1)),
             );
             gl.uniform_2_f32(
                 Some(&self.seat_origin),
-                gl_f32(seat.origin.0),
-                gl_f32(seat.origin.1),
+                coord(origin.0),
+                coord(origin.1),
             );
             gl.uniform_2_f32(
                 Some(&self.seat_size),
-                gl_f32(seat.size.0),
-                gl_f32(seat.size.1),
+                coord(quad_size.0),
+                coord(quad_size.1),
             );
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct StubTextures {
-    pub opaque_alpha: Texture,
-    pub neutral_chroma: Texture,
-}
-
-pub struct PlanarTexture {
-    pub luma: Texture,
-    pub cb: Option<Texture>,
-    pub cr: Option<Texture>,
-    pub alpha: Option<Texture>,
-    /// Luma texel -> chroma UV, subsample-folded for this texture's dims.
-    pub chroma_uv_per_luma_texel: (f64, f64),
-    pub color_conversion: Transform,
-    /// Storage-sample normalization for the alpha plane.
-    pub alpha_normalization: f32,
-}
-
-pub enum PixelLayout {
-    Rgba { texture: Texture },
-    Planar(PlanarTexture),
-}
-
-#[derive(Clone, Copy)]
-pub struct DrawSource<'source> {
-    pub dims: (u32, u32),
-    pub transfer: Transfer,
-    pub needs_dither: bool,
-    pub layout: &'source PixelLayout,
-}
-
-pub struct SourceUniforms {
-    transfer_code: UniformLocation,
-    pixel_layout: UniformLocation,
-    chroma_uv_per_step: UniformLocation,
-    color_matrix: UniformLocation,
-    color_offset: UniformLocation,
-    alpha_normalization: UniformLocation,
-}
-
-impl SourceUniforms {
-    pub fn lookup(gl: &Context, program: Program) -> Self {
-        let location = |name: &str| uniform_location(gl, program, name);
-        Self {
-            transfer_code: location("u_transfer_code"),
-            pixel_layout: location("u_pixel_layout"),
-            chroma_uv_per_step: location("u_chroma_uv_per_step"),
-            color_matrix: location("u_color_matrix"),
-            color_offset: location("u_color_offset"),
-            alpha_normalization: location("u_alpha_normalization"),
-        }
-    }
-
-    pub fn bind(
-        &self,
-        gl: &Context,
-        source: DrawSource<'_>,
-        stubs: StubTextures,
-        luma_texels_per_step: (f64, f64),
-    ) {
-        // SAFETY: Context is current; `self` belongs to the active program and textures are live.
-        unsafe {
-            gl.uniform_1_i32(
-                Some(&self.transfer_code),
-                transfer_code(source.transfer),
-            );
-            match source.layout {
-                PixelLayout::Rgba { texture } => {
-                    gl.uniform_1_i32(
-                        Some(&self.pixel_layout),
-                        PIXEL_LAYOUT_RGBA,
-                    );
-                    gl.active_texture(glow::TEXTURE0);
-                    gl.bind_texture(glow::TEXTURE_2D, Some(*texture));
-                }
-                PixelLayout::Planar(planar) => {
-                    gl.uniform_1_i32(
-                        Some(&self.pixel_layout),
-                        PIXEL_LAYOUT_PLANAR,
-                    );
-                    gl.uniform_2_f32(
-                        Some(&self.chroma_uv_per_step),
-                        gl_f32(
-                            planar.chroma_uv_per_luma_texel.0
-                                * luma_texels_per_step.0,
-                        ),
-                        gl_f32(
-                            planar.chroma_uv_per_luma_texel.1
-                                * luma_texels_per_step.1,
-                        ),
-                    );
-                    gl.uniform_1_f32(
-                        Some(&self.alpha_normalization),
-                        planar.alpha_normalization,
-                    );
-                    gl.uniform_matrix_3_f32_slice(
-                        Some(&self.color_matrix),
-                        false,
-                        &planar.color_conversion.matrix,
-                    );
-                    gl.uniform_3_f32(
-                        Some(&self.color_offset),
-                        planar.color_conversion.offset[0],
-                        planar.color_conversion.offset[1],
-                        planar.color_conversion.offset[2],
-                    );
-                    for (unit, texture) in [
-                        (glow::TEXTURE0, planar.luma),
-                        (
-                            glow::TEXTURE1,
-                            planar.cb.unwrap_or(stubs.neutral_chroma),
-                        ),
-                        (
-                            glow::TEXTURE2,
-                            planar.cr.unwrap_or(stubs.neutral_chroma),
-                        ),
-                        (
-                            glow::TEXTURE3,
-                            planar.alpha.unwrap_or(stubs.opaque_alpha),
-                        ),
-                    ] {
-                        gl.active_texture(unit);
-                        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                    }
-                }
-            }
         }
     }
 }

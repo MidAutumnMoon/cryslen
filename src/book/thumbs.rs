@@ -25,6 +25,7 @@ use redb::TableDefinition;
 use crate::image::pixels::EncodedThumb;
 use crate::image::pixels::Format;
 use crate::image::pixels::ThumbImage;
+use crate::image::resample;
 
 const THUMB_PACK_CAP_BYTES: u64 = 512 * 1024 * 1024;
 const THUMB_PACK_PRUNE_NUMERATOR: u64 = 4;
@@ -151,8 +152,6 @@ impl ThumbHandle {
 
     #[must_use = "decodes a fresh thumbnail without caching it"]
     pub fn load(&self, page: usize) -> Option<ThumbImage> {
-        use crate::image::pixels;
-
         let pending = {
             let state = self.state.lock();
             if let Some(pending) = state.pending.get(&page) {
@@ -164,11 +163,15 @@ impl ThumbHandle {
             }
         };
         if let Some(pending) = pending {
-            return decode_thumb_image(
+            return resample::decode_thumb(
                 pending.page_dims,
                 pending.format,
                 &pending.webp,
-            );
+            )
+            .inspect_err(|error| {
+                tracing::debug!(%error, "thumb webp decode failed");
+            })
+            .ok();
         }
         let page_u32 = u32::try_from(page).ok()?;
         let read_transaction = self.database.begin_read().ok()?;
@@ -176,14 +179,11 @@ impl ThumbHandle {
         let entry = table.get((self.book_key, page_u32)).ok()??;
         let (page_width, page_height, format_tag, webp) = entry.value();
         let format = Format::from_repr(format_tag)?;
-        let page_dims = (page_width, page_height);
-        pixels::admit_dims(
-            page_dims.0,
-            page_dims.1,
-            "thumb page dimensions",
-        )
-        .ok()?;
-        decode_thumb_image(page_dims, format, webp)
+        resample::decode_thumb((page_width, page_height), format, webp)
+            .inspect_err(|error| {
+                tracing::debug!(%error, "thumb webp decode failed");
+            })
+            .ok()
     }
 
     pub fn record(&self, page: usize, thumb: EncodedThumb) {
@@ -306,30 +306,6 @@ impl Drop for ThumbHandle {
     fn drop(&mut self) {
         self.flush();
     }
-}
-
-fn decode_thumb_image(
-    page_dims: (u32, u32),
-    format: Format,
-    webp_bytes: &[u8],
-) -> Option<ThumbImage> {
-    use crate::image::decode::webp;
-    use crate::image::pixels::PageInfo;
-    use crate::image::pixels::THUMB_EDGE;
-
-    let (dims, rgba) = webp::decode_rgba_bounded(webp_bytes, THUMB_EDGE)
-        .inspect_err(|error| {
-            tracing::debug!(%error, "thumb webp decode failed");
-        })
-        .ok()?;
-    Some(ThumbImage {
-        dims,
-        info: PageInfo {
-            dims: page_dims,
-            format,
-        },
-        rgba,
-    })
 }
 
 fn open_or_recreate(path: &Path) -> Option<Database> {
@@ -668,7 +644,6 @@ mod tests {
 
     use super::*;
     use crate::image::pixels::EncodedThumb;
-    use crate::image::resample;
     use crate::testkit;
 
     fn open_temp_store() -> (TempDir, PathBuf, ThumbStore) {
@@ -685,7 +660,7 @@ mod tests {
         let encoded =
             resample::derive_thumb(&testkit::rgba_page(width, height))
                 .expect("thumb");
-        let decoded = decode_thumb_image(
+        let decoded = resample::decode_thumb(
             encoded.page_dims,
             encoded.format,
             &encoded.webp,

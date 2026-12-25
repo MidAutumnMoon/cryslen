@@ -32,6 +32,27 @@ pub fn entry_dir(entry: &str) -> &str {
     split_entry_path(entry).0
 }
 
+pub fn split_entry_display(
+    entry: &str,
+) -> (Option<&str>, &str, &str) {
+    let Some((parent_path, file_name)) =
+        entry.rsplit_once(ARCHIVE_PATH_SEPARATORS)
+    else {
+        let (stem, extension) = split_file_extension(entry);
+        return (None, stem, extension);
+    };
+    if file_name.is_empty() {
+        let (stem, extension) = split_file_extension(entry);
+        return (None, stem, extension);
+    }
+    let inner_dir = parent_path
+        .rsplit(ARCHIVE_PATH_SEPARATORS)
+        .next()
+        .filter(|segment| !segment.is_empty());
+    let (stem, extension) = split_file_extension(file_name);
+    (inner_dir, stem, extension)
+}
+
 pub fn compare_segment(left: &str, right: &str) -> Ordering {
     tokens(left.as_bytes())
         .cmp(tokens(right.as_bytes()))
@@ -97,7 +118,7 @@ fn dir_components(dir: &str) -> impl Iterator<Item = Segment<'_>> {
         .flatten()
 }
 
-pub fn split_file_extension(file_name: &str) -> (&str, &str) {
+fn split_file_extension(file_name: &str) -> (&str, &str) {
     let Some((stem, extension)) = file_name.rsplit_once('.') else {
         return (file_name, "");
     };
@@ -154,6 +175,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn split_entry_display_handles_paths_and_separators() {
+        assert_eq!(split_entry_display("p1.png"), (None, "p1", ".png"));
+        assert_eq!(
+            split_entry_display("b/010.png"),
+            (Some("b"), "010", ".png")
+        );
+        assert_eq!(
+            split_entry_display("b/deep/005.png"),
+            (Some("deep"), "005", ".png")
+        );
+        assert_eq!(
+            split_entry_display("b\\010.png"),
+            (Some("b"), "010", ".png")
+        );
+        assert_eq!(split_entry_display("/"), (None, "/", ""));
     }
 
     #[test]

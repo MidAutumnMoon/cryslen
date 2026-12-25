@@ -4,11 +4,10 @@ use std::num::NonZeroUsize;
 
 use strum::IntoStaticStr;
 use strum::VariantArray;
-use winit::keyboard::KeyCode;
 
 use crate::book::catalog::Direction;
 use crate::book::catalog::PageNames;
-use crate::render::textures::DrawQuad;
+use crate::render::frame::DrawQuad;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, IntoStaticStr, VariantArray)]
 pub enum ReadingMode {
@@ -24,14 +23,6 @@ impl ReadingMode {
 
     pub const fn rtl(self) -> bool {
         matches!(self, Self::Manga)
-    }
-
-    pub const fn key_code(self) -> KeyCode {
-        match self {
-            Self::Normal => KeyCode::KeyN,
-            Self::Manga => KeyCode::KeyM,
-            Self::Comic => KeyCode::KeyC,
-        }
     }
 }
 
@@ -104,6 +95,10 @@ impl Spreads {
             page_count: names.count(),
             paired,
         }
+    }
+
+    pub const fn page_count(&self) -> NonZeroUsize {
+        self.page_count
     }
 
     fn count(&self, mode: ReadingMode) -> usize {
@@ -283,15 +278,6 @@ pub enum FitMode {
 }
 
 impl FitMode {
-    pub const fn key_code(self) -> KeyCode {
-        match self {
-            Self::Page => KeyCode::KeyR,
-            Self::Width => KeyCode::KeyW,
-            Self::Height => KeyCode::KeyH,
-            Self::Actual => KeyCode::Digit1,
-        }
-    }
-
     pub const fn label(self) -> &'static str {
         match self {
             Self::Page => "Fit",
@@ -304,15 +290,15 @@ impl FitMode {
 
 /// A page's rect inside the composed spread, in image-pixel space.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PageRect {
-    pub origin: (f64, f64),
-    pub size: (f64, f64),
+struct PageRect {
+    origin: (f64, f64),
+    size: (f64, f64),
 }
 
 /// Layout of a spread's visual seats. `rects` is always [left, right].
 #[derive(Debug, Clone, Copy)]
 pub struct SpreadGeometry {
-    pub rects: [Option<PageRect>; 2],
+    rects: [Option<PageRect>; 2],
 }
 
 impl SpreadGeometry {

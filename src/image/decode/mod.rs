@@ -4,4 +4,4 @@ mod avif;
 pub mod codec;
 mod jxl;
 mod raster;
-pub mod webp;
+pub(super) mod webp;

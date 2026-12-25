@@ -23,8 +23,8 @@ use winit::event_loop::ActiveEventLoop;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window as WinitWindow;
 
-use crate::render::textures::DrawQuad;
-use crate::render::textures::PageRenderer;
+use crate::render::frame::DrawQuad;
+use crate::render::frame::PageRenderer;
 
 /// Initial window size, logical px.
 const INITIAL_WINDOW_WIDTH: f64 = 1000.0;

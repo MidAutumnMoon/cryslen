@@ -1,64 +1,57 @@
-//! Format sniffing, extension matching, and decoder dispatch.
+//! Format detection and decoder dispatch.
 
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+use super::avif;
+use super::jxl;
+use super::raster;
+use super::webp;
 use crate::image::pixels::Format;
 use crate::image::pixels::Image;
 
-pub enum DecodeOutcome {
+pub enum Outcome {
     Ready(Image),
     Canceled,
 }
 
 #[cfg(test)]
-pub fn decode(bytes: &[u8], name: &str) -> eros::Result<Image> {
+pub fn still(bytes: &[u8], name: &str) -> eros::Result<Image> {
     const TEST_MAX_THREADS: usize = 2;
     let cancel = AtomicBool::new(false);
-    match decode_cancellable(bytes, name, TEST_MAX_THREADS, &cancel)? {
-        DecodeOutcome::Ready(decoded) => Ok(decoded),
-        DecodeOutcome::Canceled => eros::bail!("decode canceled"),
+    match page(bytes, name, TEST_MAX_THREADS, &cancel)? {
+        Outcome::Ready(decoded) => Ok(decoded),
+        Outcome::Canceled => eros::bail!("decode canceled"),
     }
 }
 
 /// Decode one page's first raster, aborting cooperatively when `cancel`
 /// flips during JXL decoding.
-pub fn decode_cancellable(
+pub fn page(
     bytes: &[u8],
     name: &str,
     max_threads: usize,
     cancel: &AtomicBool,
-) -> eros::Result<DecodeOutcome> {
+) -> eros::Result<Outcome> {
     use std::sync::atomic::Ordering;
 
-    use super::avif;
-    use super::jxl;
-    use super::raster;
-    use super::webp;
-
     if cancel.load(Ordering::Relaxed) {
-        return Ok(DecodeOutcome::Canceled);
+        return Ok(Outcome::Canceled);
     }
-    let Some(format) = sniff(bytes).or_else(|| format_from_name(name))
+    let Some(format) = sniff(bytes).or_else(|| Format::from_name(name))
     else {
         eros::bail!("not an image");
     };
     let max_threads = max_threads.max(1);
     match format {
-        Format::Avif => {
-            avif::decode(bytes, max_threads).map(DecodeOutcome::Ready)
-        }
+        Format::Avif => avif::decode(bytes, max_threads).map(Outcome::Ready),
         Format::Jxl => jxl::decode(bytes, max_threads, cancel),
-        Format::Webp => {
-            webp::decode(bytes, max_threads).map(DecodeOutcome::Ready)
-        }
+        Format::Webp => webp::decode(bytes, max_threads).map(Outcome::Ready),
         Format::Jpeg
         | Format::Png
         | Format::Gif
         | Format::Bmp
-        | Format::Tiff => {
-            raster::decode(bytes, format).map(DecodeOutcome::Ready)
-        }
+        | Format::Tiff => raster::decode(bytes, format).map(Outcome::Ready),
     }
 }
 
@@ -72,10 +65,7 @@ pub fn play(
     name: &str,
     on_frame: &mut dyn FnMut(Image, Duration) -> bool,
 ) -> eros::Result<()> {
-    use super::raster;
-    use super::webp;
-
-    let Some(format) = sniff(bytes).or_else(|| format_from_name(name))
+    let Some(format) = sniff(bytes).or_else(|| Format::from_name(name))
     else {
         eros::bail!("not an image");
     };
@@ -88,28 +78,6 @@ pub fn play(
         | Format::Avif
         | Format::Jxl => Ok(()),
     }
-}
-
-/// Format for a page filename's extension. The same table decides what can
-/// decode and what gets listed as a page.
-pub fn format_from_name(name: &str) -> Option<Format> {
-    use std::path::Path;
-
-    let extension = Path::new(name)
-        .extension()
-        .and_then(|extension| extension.to_str())?
-        .to_ascii_lowercase();
-    Some(match extension.as_str() {
-        "jpg" | "jpeg" => Format::Jpeg,
-        "png" => Format::Png,
-        "gif" => Format::Gif,
-        "webp" => Format::Webp,
-        "bmp" => Format::Bmp,
-        "tif" | "tiff" => Format::Tiff,
-        "avif" | "avifs" => Format::Avif,
-        "jxl" => Format::Jxl,
-        _ => return None,
-    })
 }
 
 fn sniff(bytes: &[u8]) -> Option<Format> {
@@ -219,15 +187,8 @@ mod tests {
         assert_eq!(sniff(b"plain text"), None);
         assert_eq!(sniff(&[]), None);
 
-        assert_eq!(format_from_name("a.JPG"), Some(Format::Jpeg));
-        assert_eq!(format_from_name("a.tiff"), Some(Format::Tiff));
-        assert_eq!(format_from_name("a.avif"), Some(Format::Avif));
-        assert_eq!(format_from_name("a.jxl"), Some(Format::Jxl));
-        assert_eq!(format_from_name("cover.cbz"), None);
-        assert_eq!(format_from_name("noext"), None);
-
-        assert!(decode(b"hello world", "noext").is_err());
-        assert!(decode(b"hello world", "note.txt").is_err());
-        assert!(decode(&[], "x").is_err());
+        assert!(still(b"hello world", "noext").is_err());
+        assert!(still(b"hello world", "note.txt").is_err());
+        assert!(still(&[], "x").is_err());
     }
 }

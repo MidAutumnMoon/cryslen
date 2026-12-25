@@ -230,7 +230,7 @@ fn run_worker(
     mailbox: &Mailbox,
     wake: &dyn Fn(),
 ) {
-    use crate::book::source;
+    use super::unwind;
     use crate::image::decode::codec;
     use crate::image::resample;
 
@@ -247,7 +247,7 @@ fn run_worker(
     };
 
     let mut due = Instant::now();
-    let result = source::catch_panic("playback", || {
+    let result = unwind::catch_panic("playback", || {
         codec::play(&bytes, page_name, &mut |raw_image, raw_delay| {
             let delay = frame_delay(raw_delay);
             let frame_image = match resample::clamp_to_max_edge(

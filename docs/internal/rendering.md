@@ -1,6 +1,6 @@
 # Rendering: Wayland, GL, egui
 
-Wayland-only GUI: `winit` owns the window and events, `glutin` binds EGL, `glow` calls GL, `Window` (`src/render/window.rs`) hosts `egui_glow::Painter` + `PageRenderer` (`src/render/textures.rs`), and `App` (`src/app/run.rs`) emits layout-decoupled `DrawQuad`s (`src/app/layout.rs`). Role retention is in `docs/internal/cache.md`.
+Wayland-only GUI: `winit` owns the window and events, `glutin` binds EGL, `glow` calls GL, `Window` (`src/render/window.rs`) hosts `egui_glow::Painter` + `PageRenderer` (`src/render/frame.rs`), and `App` (`src/app/run.rs`) emits layout-decoupled `DrawQuad`s (`src/render/frame.rs`). Role retention is in `docs/internal/cache.md`.
 
 ## Frame loop (`src/app/run.rs`)
 
@@ -9,7 +9,7 @@ Wayland-only GUI: `winit` owns the window and events, `glutin` binds EGL, `glow`
 - Present without blocking (`Window::present`), notifying the window before swap (`pre_present_notify`) so Wayland's frame callback paces frames.
 - Background threads wake the parked loop via a `Wake` user event created before the loop runs.
 
-## GL rules (`src/render/window.rs`, `src/render/program.rs`, `src/render/textures.rs`)
+## GL rules (`src/render/window.rs`, `src/render/gl.rs`, `src/render/textures.rs`, `src/render/frame.rs`)
 
 - Floor is desktop OpenGL 3.3 core; the EGL config query requires `EGL_OPENGL_BIT`.
 - Clip space is bottom-origin; the vertex shader flips Y so layout stays top-origin.

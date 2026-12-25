@@ -2,8 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
-use std::path::Path;
-use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -18,9 +16,8 @@ use crate::book::catalog::Direction;
 use crate::book::catalog::PageNames;
 use crate::book::loader::WorkPlan;
 use crate::render::cache::Role;
-use crate::render::cache::Slot;
 use crate::render::cache::SlotTable;
-use crate::render::textures::DrawQuad;
+use crate::render::frame::DrawQuad;
 
 const THUMB_FALLBACK_GRACE: Duration = Duration::from_millis(50);
 const WAIT_INDICATOR_GRACE: Duration = Duration::from_millis(150);
@@ -65,10 +62,6 @@ impl WaitState {
 }
 
 pub struct Reading {
-    path: PathBuf,
-    is_archive: bool,
-    book_name: Option<String>,
-    page_names: PageNames,
     mode: ReadingMode,
     spreads: Spreads,
     target_page: usize,
@@ -84,27 +77,16 @@ pub struct Reading {
 impl Reading {
     #[must_use = "the reading state and initial work plan are dropped; the plan seeds the decode pool"]
     pub fn open(
-        path: PathBuf,
-        is_archive: bool,
-        page_names: PageNames,
+        page_names: &PageNames,
         land_on: Option<&str>,
         mode: ReadingMode,
         fit_mode: FitMode,
-        has_thumbs: bool,
     ) -> (Self, WorkPlan) {
-        let book_name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned());
         let target_page =
             land_on.map_or(0, |name| page_names.landing(name));
-        let spreads = Spreads::from_names(&page_names);
+        let spreads = Spreads::from_names(page_names);
         let target_spread = spreads.for_page(target_page, mode);
-        let work = initial_work_plan(target_spread, mode, has_thumbs);
-        let reading = Self {
-            path,
-            is_archive,
-            book_name,
-            page_names,
+        let mut reading = Self {
             mode,
             spreads,
             target_page: target_spread.first,
@@ -113,13 +95,11 @@ impl Reading {
             shown: None,
             faults: BTreeMap::new(),
             wait: Some(WaitState::start(Instant::now())),
-            last_work_plan: work.clone(),
+            last_work_plan: WorkPlan::default(),
         };
+        let work = reading.build_work(false, &SlotTable::<()>::default());
+        reading.last_work_plan.clone_from(&work);
         (reading, work)
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 
     pub const fn mode(&self) -> ReadingMode {
@@ -138,14 +118,6 @@ impl Reading {
         self.wait.as_ref().is_some_and(|wait| wait.loading_shown)
     }
 
-    pub fn book_name(&self) -> Option<&str> {
-        self.book_name.as_deref()
-    }
-
-    pub fn page_entry(&self, page: usize) -> &str {
-        self.page_names.entry(page)
-    }
-
     pub fn on_screen_fault(&self) -> Option<(usize, &str)> {
         self.on_screen().pages().find_map(|page| {
             self.faults.get(&page).map(|fault| (page, fault.as_str()))
@@ -156,10 +128,7 @@ impl Reading {
         &self,
         viewport: Viewport,
         cache: &SlotTable<Item>,
-    ) -> (f64, Vec<DrawQuad>)
-    where
-        Item: Slot,
-    {
+    ) -> (f64, Vec<DrawQuad>) {
         let spread_layout = layout::layout(self.seat_dims(cache));
         let placement = self.fit.resolve(spread_layout.total(), viewport);
         let quads = self.shown.map_or_else(Vec::new, |spread| {
@@ -174,10 +143,7 @@ impl Reading {
         cursor: (f64, f64),
         viewport: Viewport,
         cache: &SlotTable<Item>,
-    ) -> bool
-    where
-        Item: Slot,
-    {
+    ) -> bool {
         if (zoom_factor - 1.0).abs() <= f64::EPSILON {
             return false;
         }
@@ -191,10 +157,7 @@ impl Reading {
         delta: (f64, f64),
         viewport: Viewport,
         cache: &SlotTable<Item>,
-    ) -> bool
-    where
-        Item: Slot,
-    {
+    ) -> bool {
         if delta == (0.0, 0.0) {
             return false;
         }
@@ -208,10 +171,7 @@ impl Reading {
         viewport: Viewport,
         cache: &SlotTable<Item>,
         update: impl FnOnce(&mut Fit, (f64, f64), Viewport),
-    ) -> bool
-    where
-        Item: Slot,
-    {
+    ) -> bool {
         let (width, height) = viewport.size();
         if width == 0 || height == 0 {
             return false;
@@ -224,8 +184,8 @@ impl Reading {
         true
     }
 
-    pub fn page_count(&self) -> NonZeroUsize {
-        self.page_names.count()
+    pub const fn page_count(&self) -> NonZeroUsize {
+        self.spreads.page_count()
     }
 
     pub const fn shown(&self) -> Option<Spread> {
@@ -251,12 +211,6 @@ impl Reading {
 
     pub fn record_fault(&mut self, page: usize, fault: String) {
         self.faults.insert(page, fault);
-    }
-
-    pub fn sibling(&self, direction: Direction) -> Option<PathBuf> {
-        use crate::book::catalog;
-
-        catalog::sibling(&self.path, self.is_archive, direction)
     }
 
     pub fn turn(
@@ -353,10 +307,7 @@ impl Reading {
         &self,
         is_skimming: bool,
         cache: &SlotTable<Item>,
-    ) -> Vec<usize>
-    where
-        Item: Slot,
-    {
+    ) -> Vec<usize> {
         let target_spread = self.target_spread();
         let next_spread = is_skimming
             .then(|| {
@@ -388,12 +339,8 @@ impl Reading {
         &mut self,
         cache: &mut SlotTable<Item>,
         is_skimming: bool,
-        has_thumbs: bool,
         now: Instant,
-    ) -> ViewStep
-    where
-        Item: Slot,
-    {
+    ) -> ViewStep {
         let (_shown, shown_changed, thumb_deadline) =
             self.resolve_shown(now, is_skimming, cache);
         if shown_changed {
@@ -401,7 +348,7 @@ impl Reading {
         }
         cache.retain(|page, role| self.retains(page, role));
 
-        let next_plan = self.update_work(is_skimming, has_thumbs, cache);
+        let next_plan = self.update_work(is_skimming, cache);
         let (loading_changed, loading_deadline) = self.update_wait(now);
         let playback_pages = self.playback_targets(is_skimming, cache);
         ViewStep {
@@ -433,10 +380,7 @@ impl Reading {
     fn seat_dims<Item>(
         &self,
         cache: &SlotTable<Item>,
-    ) -> [Option<(u32, u32)>; 2]
-    where
-        Item: Slot,
-    {
+    ) -> [Option<(u32, u32)>; 2] {
         self.on_screen().seats(self.mode).map(|seat| {
             let page = seat?;
             cache.page_info(page).map(|info| info.dims)
@@ -448,10 +392,7 @@ impl Reading {
         now: Instant,
         is_skimming: bool,
         cache: &SlotTable<Item>,
-    ) -> (Option<Spread>, bool, Option<Instant>)
-    where
-        Item: Slot,
-    {
+    ) -> (Option<Spread>, bool, Option<Instant>) {
         let (shown, deadline) =
             self.choose_presented(now, is_skimming, cache);
         let previous_shown = self.shown;
@@ -486,10 +427,7 @@ impl Reading {
         now: Instant,
         is_skimming: bool,
         cache: &SlotTable<Item>,
-    ) -> (Option<Spread>, Option<Instant>)
-    where
-        Item: Slot,
-    {
+    ) -> (Option<Spread>, Option<Instant>) {
         let target_spread = self.target_spread();
         let shown = self.shown;
         let can_show = |candidate: usize, allow_thumb: bool| {
@@ -531,13 +469,9 @@ impl Reading {
     fn update_work<Item>(
         &mut self,
         is_skimming: bool,
-        has_thumbs: bool,
         cache: &SlotTable<Item>,
-    ) -> Option<WorkPlan>
-    where
-        Item: Slot,
-    {
-        let plan = self.build_work(is_skimming, has_thumbs, cache);
+    ) -> Option<WorkPlan> {
+        let plan = self.build_work(is_skimming, cache);
         if plan == self.last_work_plan {
             return None;
         }
@@ -554,12 +488,8 @@ impl Reading {
     fn build_work<Item>(
         &self,
         is_skimming: bool,
-        has_thumbs: bool,
         cache: &SlotTable<Item>,
-    ) -> WorkPlan
-    where
-        Item: Slot,
-    {
+    ) -> WorkPlan {
         let target_spread = self.target_spread();
         let on_screen = self.on_screen();
         let needs_page = |page: usize| {
@@ -625,8 +555,7 @@ impl Reading {
         WorkPlan {
             current,
             lookahead,
-            thumb_anchor: has_thumbs
-                .then_some((target_spread.first, self.direction)),
+            thumb_anchor: Some((target_spread.first, self.direction)),
         }
     }
 
@@ -660,10 +589,7 @@ impl Reading {
         &self,
         is_skimming: bool,
         cache: &SlotTable<Item>,
-    ) -> [Option<usize>; 2]
-    where
-        Item: Slot,
-    {
+    ) -> [Option<usize>; 2] {
         let settled =
             !is_skimming && self.shown == Some(self.target_spread());
         if !settled {
@@ -679,20 +605,6 @@ impl Reading {
     }
 }
 
-fn initial_work_plan(
-    spread: Spread,
-    mode: ReadingMode,
-    has_thumbs: bool,
-) -> WorkPlan {
-    let current = spread.seats(mode).into_iter().flatten().collect();
-    WorkPlan {
-        current,
-        lookahead: Vec::new(),
-        thumb_anchor: has_thumbs
-            .then_some((spread.first, Direction::Forward)),
-    }
-}
-
 #[cfg(test)]
 #[expect(
     clippy::expect_used,
@@ -703,39 +615,10 @@ mod tests {
     use crate::image::pixels::Format;
     use crate::image::pixels::PageInfo;
 
-    #[derive(Clone, Copy)]
-    struct TestPage {
-        info: PageInfo,
-        animated: bool,
-    }
-
-    impl Slot for TestPage {
-        fn page_info(&self) -> PageInfo {
-            self.info
-        }
-
-        fn is_animated(&self) -> bool {
-            self.animated
-        }
-    }
-
-    fn png(dims: (u32, u32)) -> TestPage {
-        TestPage {
-            info: PageInfo {
-                dims,
-                format: Format::Png,
-            },
-            animated: false,
-        }
-    }
-
-    fn animated_png(dims: (u32, u32)) -> TestPage {
-        TestPage {
-            info: PageInfo {
-                dims,
-                format: Format::Png,
-            },
-            animated: true,
+    fn png(dims: (u32, u32)) -> PageInfo {
+        PageInfo {
+            dims,
+            format: Format::Png,
         }
     }
 
@@ -747,15 +630,9 @@ mod tests {
         let names = (0..count)
             .map(|index| format!("{index:03}.png"))
             .collect::<Vec<_>>();
-        Reading::open(
-            PathBuf::from("/tmp/book"),
-            false,
-            PageNames::new(names).expect("non-empty test book"),
-            land_on,
-            mode,
-            FitMode::Page,
-            false,
-        )
+        let page_names =
+            PageNames::new(names).expect("non-empty test book");
+        Reading::open(&page_names, land_on, mode, FitMode::Page)
     }
 
     #[test]
@@ -764,8 +641,8 @@ mod tests {
         let mode = ReadingMode::Normal;
         let (mut reading, _) = reading_with_pages(10, None, mode);
         let mut cache = SlotTable::default();
-        cache.insert(0, Role::Page, png((100, 100)));
-        cache.insert(1, Role::Thumb, png((100, 100)));
+        cache.insert(0, Role::Page, png((100, 100)), false, ());
+        cache.insert(1, Role::Thumb, png((100, 100)), false, ());
         reading.shown = Some(Spread::single(0));
 
         let start = Instant::now();
@@ -817,11 +694,11 @@ mod tests {
         let mode = ReadingMode::Normal;
         let (mut reading, _) = reading_with_pages(20, None, mode);
         let mut cache = SlotTable::default();
-        cache.insert(4, Role::Page, animated_png((2, 2)));
-        cache.insert(6, Role::Thumb, animated_png((2, 2)));
-        cache.insert(8, Role::Page, png((2, 2)));
-        cache.insert(10, Role::Page, animated_png((2, 2)));
-        cache.insert(12, Role::Page, animated_png((2, 2)));
+        cache.insert(4, Role::Page, png((2, 2)), true, ());
+        cache.insert(6, Role::Thumb, png((2, 2)), true, ());
+        cache.insert(8, Role::Page, png((2, 2)), false, ());
+        cache.insert(10, Role::Page, png((2, 2)), true, ());
+        cache.insert(12, Role::Page, png((2, 2)), true, ());
         reading.record_fault(10, String::from("bad page"));
 
         reading.target_page = 6;
@@ -854,7 +731,7 @@ mod tests {
             reading_with_pages(4, None, ReadingMode::Normal);
         let mut cache = SlotTable::default();
         assert_eq!(reading.thumbs_to_hydrate(false, &cache), vec![0]);
-        cache.insert(0, Role::Thumb, png((10, 10)));
+        cache.insert(0, Role::Thumb, png((10, 10)), false, ());
         assert_eq!(reading.thumbs_to_hydrate(true, &cache), vec![1]);
         reading.record_fault(1, String::from("fault"));
         assert_eq!(
@@ -864,7 +741,7 @@ mod tests {
     }
 
     #[test]
-    fn reading_reports_names_faults_and_resolved_quads() {
+    fn reading_reports_faults_and_resolved_quads() {
         let (mut reading, _) =
             reading_with_pages(10, Some("001.png"), ReadingMode::Manga);
         let spread = Spread {
@@ -873,14 +750,12 @@ mod tests {
         };
         reading.shown = Some(spread);
 
-        assert_eq!(reading.book_name(), Some("book"));
-        assert_eq!(reading.page_entry(1), "001.png");
         assert_eq!(reading.on_screen_fault(), None);
         assert!(!reading.is_waiting());
 
         let mut cache = SlotTable::default();
-        cache.insert(1, Role::Page, png((800, 600)));
-        cache.insert(2, Role::Page, png((800, 600)));
+        cache.insert(1, Role::Page, png((800, 600)), false, ());
+        cache.insert(2, Role::Page, png((800, 600)), false, ());
         let (scale, quads) = reading.resolve_frame(
             Viewport::above_bottom_bar((1600, 1200), 1200.0),
             &cache,
@@ -903,8 +778,8 @@ mod tests {
         reading.shown = Some(Spread::single(10));
 
         let mut cache = SlotTable::default();
-        cache.insert(10, Role::Page, png((800, 600)));
-        let normal_plan = reading.build_work(false, false, &cache);
+        cache.insert(10, Role::Page, png((800, 600)), false, ());
+        let normal_plan = reading.build_work(false, &cache);
         let expected_normal: Vec<usize> = [11, 9]
             .into_iter()
             .chain(12..=18)
@@ -918,11 +793,8 @@ mod tests {
             first: 11,
             second: Some(12),
         });
-        let manga_plan = manga_reading.build_work(
-            false,
-            false,
-            &SlotTable::<TestPage>::default(),
-        );
+        let manga_plan =
+            manga_reading.build_work(false, &SlotTable::<()>::default());
         assert_eq!(
             manga_plan.lookahead.get(..4),
             Some([14, 13, 10, 9].as_slice())
@@ -950,16 +822,11 @@ mod tests {
 
         let mut cache = SlotTable::default();
         for page in [PAST_THUMB_PAGE, PAGE_EDGE_PAGE, PAST_PAGE_WINDOW] {
-            cache.insert(page, Role::Page, png((800, 600)));
-            cache.insert(page, Role::Thumb, png((100, 100)));
+            cache.insert(page, Role::Page, png((800, 600)), false, ());
+            cache.insert(page, Role::Thumb, png((100, 100)), false, ());
         }
-        cache.insert(ON_SCREEN_PAGE, Role::Page, png((800, 600)));
-        let _step = reading.reconcile_view(
-            &mut cache,
-            false,
-            true,
-            Instant::now(),
-        );
+        cache.insert(ON_SCREEN_PAGE, Role::Page, png((800, 600)), false, ());
+        let _step = reading.reconcile_view(&mut cache, false, Instant::now());
         assert!(
             cache.has(ON_SCREEN_PAGE, Role::Page),
             "on-screen Page retained"
@@ -991,17 +858,14 @@ mod tests {
         let mode = ReadingMode::Manga;
         let (reading, _) = reading_with_pages(20, Some("005.png"), mode);
         let mut warm_cache = SlotTable::default();
-        warm_cache.insert(5, Role::Thumb, png((10, 10)));
-        warm_cache.insert(6, Role::Thumb, png((10, 10)));
+        warm_cache.insert(5, Role::Thumb, png((10, 10)), false, ());
+        warm_cache.insert(6, Role::Thumb, png((10, 10)), false, ());
 
-        let warm_plan = reading.build_work(true, true, &warm_cache);
+        let warm_plan = reading.build_work(true, &warm_cache);
         assert_eq!(warm_plan, WorkPlan::default());
 
-        let cold_plan = reading.build_work(
-            true,
-            true,
-            &SlotTable::<TestPage>::default(),
-        );
+        let cold_plan =
+            reading.build_work(true, &SlotTable::<()>::default());
         assert_eq!(cold_plan.current, vec![6, 5]);
         assert_eq!(cold_plan.lookahead, Vec::new());
         assert_eq!(cold_plan.thumb_anchor, None);

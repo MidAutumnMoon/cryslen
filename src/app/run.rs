@@ -16,17 +16,20 @@ use winit::keyboard::PhysicalKey;
 use winit::window::WindowId;
 
 use crate::app::chrome;
+use crate::app::chrome::JumpStatus;
 use crate::app::chrome::ReadingStatus;
 use crate::app::chrome::StatusLine;
-use crate::app::input;
 use crate::app::input::Action;
 use crate::app::input::JumpOutcome;
+use crate::app::input::JumpPrompt;
 use crate::app::input::PointerState;
 use crate::app::layout::FitMode;
 use crate::app::layout::ReadingMode;
 use crate::app::layout::Viewport;
 use crate::app::reading::Reading;
 use crate::book::catalog;
+use crate::book::catalog::Direction;
+use crate::book::catalog::PageNames;
 use crate::book::loader::DecodePool;
 use crate::book::loader::PageEvent;
 use crate::book::playback::Playback;
@@ -34,11 +37,11 @@ use crate::book::source::PreparedBook;
 use crate::book::source::Source;
 use crate::book::thumbs::ThumbHandle;
 use crate::book::thumbs::ThumbStore;
+use crate::image::pixels::Format;
 use crate::render::cache::Role;
-use crate::render::cache::Slot;
 use crate::render::cache::SlotTable;
-use crate::render::textures::DrawQuad;
-use crate::render::textures::PageRenderer;
+use crate::render::frame::DrawQuad;
+use crate::render::frame::PageRenderer;
 use crate::render::window::Window;
 
 #[derive(Debug, Clone, Copy)]
@@ -51,16 +54,14 @@ struct BookStep {
 
 fn reading_status_line<'text, Item>(
     reading: &'text Reading,
-    jump_digits: Option<&'text str>,
+    book_name: Option<&'text str>,
+    page_names: &'text PageNames,
+    jump: Option<&'text JumpPrompt>,
     zoom_scale: f64,
     open_fault: Option<&'text str>,
     cache: &SlotTable<Item>,
-) -> StatusLine<'text>
-where
-    Item: Slot,
-{
-    use crate::image::decode::codec;
-
+) -> StatusLine<'text> {
+    let page_count = reading.page_count();
     let on_screen = reading.on_screen();
     let page_fault = reading.on_screen_fault();
     let status_page = if page_fault.is_some() {
@@ -74,10 +75,10 @@ where
         || status_page.map_or(on_screen.first, |(page, _)| page),
         |(page, _)| page,
     );
-    let entry = reading.page_entry(named_page);
+    let entry = page_names.entry(named_page);
     let (page_dims, actual_format) = match status_page {
         Some((_, info)) => {
-            let claimed_format = codec::format_from_name(entry);
+            let claimed_format = Format::from_name(entry);
             let actual_format = (claimed_format != Some(info.format))
                 .then_some(info.format);
             (Some(info.dims), actual_format)
@@ -85,18 +86,23 @@ where
         None => (None, None),
     };
     let fault = open_fault.or_else(|| page_fault.map(|(_, text)| text));
+    let jump = jump.map(|prompt| JumpStatus {
+        digits: prompt.digits(),
+        target: prompt.target(page_count),
+        max_digits: JumpPrompt::max_digits(page_count),
+    });
     StatusLine {
         reading: Some(ReadingStatus {
-            page_count: reading.page_count(),
+            page_count,
             spread: on_screen,
             mode: reading.mode(),
             page_dims,
             actual_format,
             active_fit: reading.active_fit(),
             zoom_scale,
-            jump_digits,
+            jump,
         }),
-        book: reading.book_name(),
+        book: book_name,
         entry,
         show_loading: fault.is_none() && reading.show_loading(),
         fault,
@@ -104,12 +110,14 @@ where
 }
 
 struct LoadedBook {
+    path: PathBuf,
+    book_name: Option<String>,
     source: Arc<Source>,
     thumb_handle: Option<Arc<ThumbHandle>>,
     reading: Reading,
     loader: DecodePool,
     playback: Playback,
-    jump_digits: Option<String>,
+    jump: Option<JumpPrompt>,
 }
 
 impl LoadedBook {
@@ -131,18 +139,13 @@ impl LoadedBook {
             };
             (mode, FitMode::default())
         });
-        let names = prepared.names().clone();
+        let book_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
         let source = Arc::new(prepared.start());
         let thumb_handle = book_thumbs.map(Arc::new);
-        let (reading, initial_plan) = Reading::open(
-            path,
-            is_archive,
-            names,
-            land_on,
-            mode,
-            fit_mode,
-            thumb_handle.is_some(),
-        );
+        let (reading, initial_plan) =
+            Reading::open(source.names(), land_on, mode, fit_mode);
         let loader = DecodePool::start(
             Arc::clone(&source),
             thumb_handle.clone(),
@@ -151,7 +154,7 @@ impl LoadedBook {
             Arc::clone(wake),
         );
         tracing::debug!(
-            path = %reading.path().display(),
+            path = %path.display(),
             count = reading.page_count().get(),
             "book adopted"
         );
@@ -161,13 +164,19 @@ impl LoadedBook {
             Arc::clone(wake),
         );
         Self {
+            path,
+            book_name,
             source,
             thumb_handle,
             reading,
             loader,
             playback,
-            jump_digits: None,
+            jump: None,
         }
+    }
+
+    fn sibling(&self, direction: Direction) -> Option<PathBuf> {
+        catalog::sibling(&self.path, self.source.is_archive(), direction)
     }
 
     fn reconcile(
@@ -218,12 +227,9 @@ impl LoadedBook {
             }
         }
 
-        let view_step = self.reading.reconcile_view(
-            pages.cache_mut(),
-            is_skimming,
-            self.thumb_handle.is_some(),
-            now,
-        );
+        let view_step =
+            self.reading
+                .reconcile_view(pages.cache_mut(), is_skimming, now);
         if view_step.needs_redraw
             || updated_pages
                 .iter()
@@ -257,15 +263,14 @@ impl LoadedBook {
         viewport: Viewport,
         open_fault: Option<&'text str>,
         cache: &SlotTable<Item>,
-    ) -> (Vec<DrawQuad>, StatusLine<'text>)
-    where
-        Item: Slot,
-    {
+    ) -> (Vec<DrawQuad>, StatusLine<'text>) {
         let (zoom_scale, quads) =
             self.reading.resolve_frame(viewport, cache);
         let status = reading_status_line(
             &self.reading,
-            self.jump_digits.as_deref(),
+            self.book_name.as_deref(),
+            self.source.names(),
+            self.jump.as_ref(),
             zoom_scale,
             open_fault,
             cache,
@@ -335,7 +340,7 @@ impl App {
         use winit::event_loop::EventLoop;
 
         let opening_label = OpeningLabel::from_path(path);
-        let initial_open = resolve_source_target(path);
+        let initial_open = catalog::resolve_source_target(path);
         let event_loop = EventLoop::<Wake>::with_user_event().build()?;
         let proxy = event_loop.create_proxy();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -423,9 +428,7 @@ impl App {
     }
 
     fn is_jumping(&self) -> bool {
-        self.book
-            .as_deref()
-            .is_some_and(|book| book.jump_digits.is_some())
+        self.book.as_deref().is_some_and(|book| book.jump.is_some())
     }
 
     fn show_status_bar(&self) -> bool {
@@ -630,11 +633,10 @@ impl App {
         match key.state {
             ElementState::Pressed => {
                 if let Some(book) = self.book.as_deref_mut()
-                    && let Some(digits) = &mut book.jump_digits
+                    && let Some(jump) = &mut book.jump
                 {
                     let page_count = book.reading.page_count();
-                    match input::step_jump(
-                        digits,
+                    match jump.step(
                         key.text.as_deref(),
                         key.physical_key,
                         key.repeat,
@@ -644,11 +646,11 @@ impl App {
                         JumpOutcome::Ignored => {}
                         JumpOutcome::Edited => self.needs_redraw = true,
                         JumpOutcome::Canceled => {
-                            book.jump_digits = None;
+                            book.jump = None;
                             self.needs_redraw = true;
                         }
                         JumpOutcome::Committed(target_page) => {
-                            book.jump_digits = None;
+                            book.jump = None;
                             self.open_fault = None;
                             book.reading
                                 .jump_to_page(target_page, Instant::now());
@@ -657,13 +659,13 @@ impl App {
                     }
                     return;
                 }
-                if input::is_jump_trigger(
+                if let Some(jump) = JumpPrompt::try_open(
                     key.text.as_deref(),
                     key.repeat,
                     self.modifiers,
                 ) {
                     if let Some(book) = self.book.as_deref_mut() {
-                        book.jump_digits = Some(String::new());
+                        book.jump = Some(jump);
                         self.skimming_turn_keys.clear();
                         self.set_dragging(false);
                         self.needs_redraw = true;
@@ -754,7 +756,7 @@ impl App {
                 let Some(path) = self
                     .book
                     .as_deref()
-                    .and_then(|book| book.reading.sibling(direction))
+                    .and_then(|book| book.sibling(direction))
                 else {
                     return;
                 };
@@ -878,6 +880,8 @@ impl ApplicationHandler<Wake> for App {
                 ElementState::Released => self.set_dragging(false),
             },
             WindowEvent::MouseWheel { delta, .. } => {
+                use crate::app::input;
+
                 if let Some(cursor) = self.browsing_cursor()
                     && let Some(window) = self.window.as_ref()
                 {
@@ -908,24 +912,6 @@ impl ApplicationHandler<Wake> for App {
     }
 }
 
-fn resolve_source_target(path: &Path) -> (PathBuf, Option<String>) {
-    use crate::image::decode::codec;
-
-    let normalized = catalog::normalize_path(path);
-    if let Some(name) = normalized.file_name() {
-        let name = name.to_string_lossy();
-        if codec::format_from_name(&name).is_some() && normalized.is_file()
-        {
-            let parent = normalized
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            return (parent.to_path_buf(), Some(name.into_owned()));
-        }
-    }
-    (normalized, None)
-}
-
 #[cfg(test)]
 #[expect(
     clippy::expect_used,
@@ -933,78 +919,6 @@ fn resolve_source_target(path: &Path) -> (PathBuf, Option<String>) {
 )]
 mod tests {
     use super::*;
-
-    #[test]
-    fn classify_argument_kinds() {
-        use std::env;
-        use std::fs;
-        use std::os::unix::fs as unix_fs;
-        use tempfile::TempDir;
-
-        let dir = TempDir::new().expect("create temp dir");
-        fs::write(dir.path().join("page.png"), b"x")
-            .expect("write page.png");
-        fs::write(dir.path().join("book.cbz"), b"not really a zip")
-            .expect("write book.cbz");
-        fs::write(dir.path().join("notes.txt"), b"not a page")
-            .expect("write notes.txt");
-        fs::create_dir_all(dir.path().join("sub")).expect("mkdir sub");
-        unix_fs::symlink(
-            dir.path().join("page.png"),
-            dir.path().join("link.png"),
-        )
-        .expect("symlink page");
-        unix_fs::symlink(
-            dir.path().join("sub"),
-            dir.path().join("link_dir"),
-        )
-        .expect("symlink dir");
-        unix_fs::symlink(
-            dir.path().join("missing.png"),
-            dir.path().join("broken.png"),
-        )
-        .expect("broken symlink");
-
-        let cases = [
-            (
-                dir.path().join("page.png"),
-                (dir.path().to_path_buf(), Some(String::from("page.png"))),
-            ),
-            (
-                dir.path().join("link.png"),
-                (dir.path().to_path_buf(), Some(String::from("link.png"))),
-            ),
-            (
-                dir.path().join("book.cbz"),
-                (dir.path().join("book.cbz"), None),
-            ),
-            (dir.path().to_path_buf(), (dir.path().to_path_buf(), None)),
-            (
-                dir.path().join("link_dir/."),
-                (dir.path().join("link_dir"), None),
-            ),
-            (
-                dir.path().join("broken.png"),
-                (dir.path().join("broken.png"), None),
-            ),
-            (
-                dir.path().join("notes.txt"),
-                (dir.path().join("notes.txt"), None),
-            ),
-            (
-                PathBuf::from("."),
-                (env::current_dir().expect("current dir"), None),
-            ),
-        ];
-        for (path, expected) in cases {
-            assert_eq!(
-                resolve_source_target(&path),
-                expected,
-                "{}",
-                path.display()
-            );
-        }
-    }
 
     #[test]
     fn opening_label_handles_archive_and_image_targets() {
@@ -1027,9 +941,6 @@ mod tests {
     #[test]
     fn status_line_covers_unloaded_waiting_format_and_faults() {
         use crate::app::layout::Spread;
-        use crate::book::catalog::Direction;
-        use crate::book::catalog::PageNames;
-        use crate::image::pixels::Format;
         use crate::image::pixels::PageInfo;
         use crate::testkit;
 
@@ -1050,15 +961,8 @@ mod tests {
             (0..6).map(|index| format!("ch1/{index:03}.png")).collect(),
         )
         .expect("non-empty test book");
-        let (mut reading, _) = Reading::open(
-            PathBuf::from("/shelf/vol_03.cbz"),
-            true,
-            names,
-            None,
-            ReadingMode::Manga,
-            FitMode::Page,
-            false,
-        );
+        let (mut reading, _) =
+            Reading::open(&names, None, ReadingMode::Manga, FitMode::Page);
         let mut cache = SlotTable::default();
         cache.insert(
             0,
@@ -1067,20 +971,27 @@ mod tests {
                 dims: (800, 600),
                 format: Format::Jxl,
             },
+            false,
+            (),
         );
         let now = Instant::now();
-        let _initial_step =
-            reading.reconcile_view(&mut cache, false, false, now);
+        let _initial_step = reading.reconcile_view(&mut cache, false, now);
         assert!(reading.turn(Direction::Forward, false, now));
         let _wait_step = reading.reconcile_view(
             &mut cache,
             false,
-            false,
             now + Duration::from_millis(200),
         );
 
-        let slow_turn =
-            reading_status_line(&reading, None, 0.75, None, &cache);
+        let slow_turn = reading_status_line(
+            &reading,
+            Some("vol_03.cbz"),
+            &names,
+            None,
+            0.75,
+            None,
+            &cache,
+        );
         let slow_reading =
             slow_turn.reading.expect("loaded reading status");
         assert_eq!(slow_reading.mode, ReadingMode::Manga);
@@ -1094,13 +1005,24 @@ mod tests {
 
         reading.jump_to_first(now);
         reading.record_fault(0, String::from("bad page"));
-        let faulted =
-            reading_status_line(&reading, Some("3"), 0.75, None, &cache);
+        let jump = JumpPrompt::from_digits("3");
+        let faulted = reading_status_line(
+            &reading,
+            Some("vol_03.cbz"),
+            &names,
+            Some(&jump),
+            0.75,
+            None,
+            &cache,
+        );
         assert!(!faulted.show_loading);
         assert_eq!(faulted.fault, Some("bad page"));
         let fault_reading =
             faulted.reading.expect("loaded reading status");
         assert_eq!(fault_reading.page_dims, None);
-        assert_eq!(fault_reading.jump_digits, Some("3"));
+        let fault_jump = fault_reading.jump.expect("jump status");
+        assert_eq!(fault_jump.digits, "3");
+        assert_eq!(fault_jump.target, Some(testkit::nz(3)));
+        assert_eq!(fault_jump.max_digits, 3);
     }
 }

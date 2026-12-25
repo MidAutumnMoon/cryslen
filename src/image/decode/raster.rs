@@ -13,7 +13,10 @@ use crate::image::pixels::Image;
 /// Decode with a concrete decoder so EXIF orientation is readable, then
 /// apply it. Multi-frame GIFs and 8-bit APNGs decode their first animation
 /// frame in one pass.
-pub fn decode(bytes: &[u8], format: Format) -> eros::Result<Image> {
+pub fn decode(
+    bytes: &[u8],
+    format: Format,
+) -> eros::Result<Image> {
     use std::io::Cursor;
 
     use image::DynamicImage;
@@ -197,7 +200,7 @@ fn try_open_animation_frames(
 /// intentionally ignored so multi-frame animations loop indefinitely.
 /// Still and 16-bit PNGs return with zero frames; a single-frame GIF stops
 /// after emitting its frame.
-pub(super) fn play(
+pub fn play(
     bytes: &[u8],
     format: Format,
     on_frame: &mut dyn FnMut(Image, Duration) -> bool,
@@ -244,7 +247,7 @@ mod tests {
         use crate::testkit;
 
         let png = testkit::tiny_png(4, 3, [10, 20, 30, 255]);
-        let png_page = codec::decode(&png, "p.png").expect("png decodes");
+        let png_page = codec::still(&png, "p.png").expect("png decodes");
         assert_eq!((png_page.width(), png_page.height()), (4, 3));
         assert_eq!(png_page.format(), Format::Png);
         match png_page.pixels() {
@@ -269,7 +272,7 @@ mod tests {
                 [200, 100, 50],
                 encoder_format,
             );
-            let page = codec::decode(&bytes, name).expect("decodes");
+            let page = codec::still(&bytes, name).expect("decodes");
             assert_eq!(page.format(), expected_format, "{name}");
             assert_eq!((page.width(), page.height()), dims, "{name}");
         }
@@ -298,7 +301,7 @@ mod tests {
                 .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
                 .expect("encode 8-bit grayscale png");
             let page =
-                codec::decode(&png, "g8.png").expect("luma8 decodes");
+                codec::still(&png, "g8.png").expect("luma8 decodes");
             let Pixels::Gray {
                 full_range,
                 planes:
@@ -330,7 +333,7 @@ mod tests {
                 .expect("encode 16-bit grayscale png");
 
             let page =
-                codec::decode(&png, "g16.png").expect("luma16 decodes");
+                codec::still(&png, "g16.png").expect("luma16 decodes");
             let Pixels::Gray {
                 full_range,
                 planes:
@@ -392,7 +395,7 @@ mod tests {
 
         let still = testkit::tiny_png(2, 2, [1, 2, 3, 255]);
         assert!(
-            !codec::decode(&still, "still.png")
+            !codec::still(&still, "still.png")
                 .expect("still png decodes")
                 .animated()
         );
@@ -423,7 +426,7 @@ mod tests {
         }
         writer.finish().expect("16-bit finish");
         assert!(
-            !codec::decode(&apng16, "g16.png")
+            !codec::still(&apng16, "g16.png")
                 .expect("apng16 decodes")
                 .animated()
         );
@@ -438,14 +441,14 @@ mod tests {
         let colors = [[255, 0, 0, 255], [0, 255, 0, 255]];
         let single_apng = tiny_apng(2, 2, &[colors[0]], 50);
         assert!(
-            !codec::decode(&single_apng, "single.png")
+            !codec::still(&single_apng, "single.png")
                 .expect("single apng decodes")
                 .animated()
         );
 
         let apng = tiny_apng(2, 2, &colors, 50);
         let first_frame =
-            codec::decode(&apng, "anim.png").expect("apng decodes");
+            codec::still(&apng, "anim.png").expect("apng decodes");
         assert!(first_frame.animated());
         assert_eq!(testkit::first_rgba_pixel(&first_frame), colors[0]);
 
@@ -468,7 +471,7 @@ mod tests {
         let still =
             testkit::tiny_rgb(2, 2, [10, 20, 30], ImageFormat::Gif);
         assert!(
-            !codec::decode(&still, "still.gif")
+            !codec::still(&still, "still.gif")
                 .expect("still gif decodes")
                 .animated()
         );
@@ -498,7 +501,7 @@ mod tests {
             Repeat::Finite(0),
         );
         assert!(
-            codec::decode(&bytes, "anim.gif")
+            codec::still(&bytes, "anim.gif")
                 .expect("animated gif decodes")
                 .animated()
         );

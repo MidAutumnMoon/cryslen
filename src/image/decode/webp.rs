@@ -96,7 +96,7 @@ pub fn encode_rgba(
     owned.ok_or_else(|| eros::error!("webp: encode failed"))
 }
 
-pub fn dims(bytes: &[u8]) -> eros::Result<(u32, u32)> {
+fn dims(bytes: &[u8]) -> eros::Result<(u32, u32)> {
     use libwebp_sys::WebPGetInfo;
 
     let mut raw_width = 0_i32;
@@ -842,7 +842,7 @@ mod tests {
         let lossy =
             encode_rgba(5, 3, &[200_u8, 120, 60, 255].repeat(15), false);
         let decoded_lossy =
-            codec::decode(&lossy, "page.webp").expect("lossy webp");
+            codec::still(&lossy, "page.webp").expect("lossy webp");
         assert!(!decoded_lossy.animated());
         assert_eq!(decoded_lossy.format(), Format::Webp);
         assert_eq!(
@@ -867,7 +867,7 @@ mod tests {
         let lossless =
             encode_rgba(4, 2, &[10_u8, 20, 30, 255].repeat(8), true);
         let decoded_lossless =
-            codec::decode(&lossless, "lossless.webp").expect("lossless");
+            codec::still(&lossless, "lossless.webp").expect("lossless");
         let Pixels::Rgba8(lossless_bytes) = decoded_lossless.pixels()
         else {
             panic!("lossless webp must decode to rgba");
@@ -877,7 +877,7 @@ mod tests {
         let alpha_plane =
             encode_rgba(3, 2, &[40_u8, 80, 120, 128].repeat(6), false);
         let decoded_alpha =
-            codec::decode(&alpha_plane, "alpha.webp").expect("alpha webp");
+            codec::still(&alpha_plane, "alpha.webp").expect("alpha webp");
         let Pixels::Rgba8(alpha_bytes) = decoded_alpha.pixels() else {
             panic!("alpha webp must decode to rgba");
         };
@@ -888,7 +888,7 @@ mod tests {
         let animated =
             wrap_animated_webp(&[&lossless, &second_frame], (4, 2), None);
         let decoded_animated =
-            codec::decode(&animated, "anim.webp").expect("anim webp");
+            codec::still(&animated, "anim.webp").expect("anim webp");
         assert!(decoded_animated.animated());
         let Pixels::Rgba8(animated_bytes) = decoded_animated.pixels()
         else {
@@ -899,7 +899,7 @@ mod tests {
         let single_frame_animated =
             wrap_animated_webp(&[&lossless], (4, 2), None);
         assert!(
-            !codec::decode(&single_frame_animated, "single.webp")
+            !codec::still(&single_frame_animated, "single.webp")
                 .expect("single-frame anim webp decodes")
                 .animated()
         );
@@ -911,7 +911,7 @@ mod tests {
             encode_rgba(4, 2, &[50_u8, 100, 150, 255].repeat(8), false);
         // Orientation 6 = 90 deg CW: 4x2 becomes 2x4.
         let rotated = wrap_vp8x_with_exif(&plain, 4, 2, 6);
-        let decoded = codec::decode(&rotated, "rot.webp")
+        let decoded = codec::still(&rotated, "rot.webp")
             .expect("rotated webp decodes");
         assert_eq!((decoded.width(), decoded.height()), (2, 4));
     }

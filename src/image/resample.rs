@@ -6,13 +6,16 @@ use crate::image::color;
 use crate::image::color::Transform;
 use crate::image::pixels;
 use crate::image::pixels::EncodedThumb;
+use crate::image::pixels::Format;
 use crate::image::pixels::Image;
+use crate::image::pixels::PageInfo;
 use crate::image::pixels::Pixels;
 use crate::image::pixels::Plane;
 use crate::image::pixels::RGBA_BYTES_PER_PIXEL;
 use crate::image::pixels::Subsampling;
 use crate::image::pixels::THUMB_EDGE;
 use crate::image::pixels::TextureFault;
+use crate::image::pixels::ThumbImage;
 use crate::image::pixels::Transfer;
 
 const THUMB_WEBP_QUALITY: f32 = 78.0;
@@ -64,11 +67,32 @@ pub fn derive_thumb(page: &Image) -> eros::Result<EncodedThumb> {
     Ok(encoded)
 }
 
+/// Decode a compact WebP thumbnail (`<= THUMB_EDGE` per axis) and validate
+/// its recorded original page dimensions.
+pub fn decode_thumb(
+    page_dims: (u32, u32),
+    format: Format,
+    webp_bytes: &[u8],
+) -> eros::Result<ThumbImage> {
+    use crate::image::decode::webp;
+
+    pixels::admit_dims(page_dims.0, page_dims.1, "thumb page dimensions")?;
+    let (dims, rgba) = webp::decode_rgba_bounded(webp_bytes, THUMB_EDGE)?;
+    Ok(ThumbImage {
+        dims,
+        info: PageInfo {
+            dims: page_dims,
+            format,
+        },
+        rgba,
+    })
+}
+
 #[expect(
     clippy::integer_division,
     reason = "box scaling is integer pixel arithmetic"
 )]
-pub fn fit_dims(dims: (u32, u32), bounds: (u32, u32)) -> (u32, u32) {
+fn fit_dims(dims: (u32, u32), bounds: (u32, u32)) -> (u32, u32) {
     let (width, height) = (u64::from(dims.0), u64::from(dims.1));
     let (max_width, max_height) =
         (u64::from(bounds.0), u64::from(bounds.1));

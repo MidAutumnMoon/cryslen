@@ -15,12 +15,11 @@ use egui::Stroke;
 use egui::TextFormat;
 use egui::text::LayoutJob;
 
-use crate::app::input;
 use crate::app::layout::FitMode;
 use crate::app::layout::ReadingMode;
 use crate::app::layout::Spread;
 use crate::app::layout::Viewport;
-use crate::book::order;
+use crate::book::catalog;
 use crate::image::pixels::Format;
 
 const BAR_HEIGHT: f32 = 32.0;
@@ -39,6 +38,13 @@ pub fn page_viewport(
     Viewport::above_bottom_bar(window_size, bar_top_px)
 }
 
+#[derive(Clone, Copy)]
+pub struct JumpStatus<'text> {
+    pub digits: &'text str,
+    pub target: Option<NonZeroUsize>,
+    pub max_digits: usize,
+}
+
 pub struct ReadingStatus<'text> {
     pub page_count: NonZeroUsize,
     pub spread: Spread,
@@ -49,7 +55,7 @@ pub struct ReadingStatus<'text> {
     pub active_fit: Option<FitMode>,
     /// Placement scale, screen px per image px.
     pub zoom_scale: f64,
-    pub jump_digits: Option<&'text str>,
+    pub jump: Option<JumpStatus<'text>>,
 }
 
 pub struct StatusLine<'text> {
@@ -139,9 +145,10 @@ pub fn paint(
         return;
     }
 
-    let active_jump = status.reading.as_ref().and_then(|reading| {
-        reading.jump_digits.map(|digits| (reading, digits))
-    });
+    let active_jump = status
+        .reading
+        .as_ref()
+        .and_then(|reading| reading.jump.map(|jump| (reading, jump)));
     let background = context.layer_painter(LayerId::background());
     if active_jump.is_some() {
         // Dim the full window before status text and rails so no seam shows at the borderless bar edge.
@@ -374,7 +381,8 @@ fn status_content_job(
             TextFormat::simple(sans.clone(), TEXT_DIM),
         );
     }
-    let (inner_dir, file_name) = split_entry_dir(status.entry);
+    let (inner_dir, stem, extension) =
+        catalog::split_entry_display(status.entry);
     if let Some(inner_dir) = inner_dir {
         append_name_part(
             inner_dir,
@@ -385,7 +393,6 @@ fn status_content_job(
             TextFormat::simple(sans.clone(), TEXT_DIM),
         );
     }
-    let (stem, extension) = order::split_file_extension(file_name);
     append_name_part(stem, primary_format(sans.clone()));
     if !extension.is_empty() {
         append_name_part(
@@ -440,7 +447,7 @@ fn paint_jump_card(
     context: &Context,
     page_area: Rect,
     reading: &ReadingStatus<'_>,
-    digits: &str,
+    jump: JumpStatus<'_>,
 ) {
     use egui::CornerRadius;
     use egui::Id;
@@ -466,9 +473,8 @@ fn paint_jump_card(
     let rail_bottom_offset = JUMP_RAIL_BOTTOM_OFFSET * scale;
     let text_upward_bias = JUMP_TEXT_UPWARD_BIAS * scale;
 
-    let target = input::parse_page_number(digits, reading.page_count);
-    let is_empty = digits.is_empty();
-    let is_invalid = !is_empty && target.is_none();
+    let is_empty = jump.digits.is_empty();
+    let is_invalid = !is_empty && jump.target.is_none();
     let main_font = FontId::monospace(JUMP_MAIN_FONT_SIZE * scale);
     let total_font = FontId::monospace(JUMP_TOTAL_FONT_SIZE * scale);
 
@@ -484,7 +490,7 @@ fn paint_jump_card(
         } else {
             primary_format(main_font.clone())
         };
-        left_job.append(digits, prefix_gap, value_format);
+        left_job.append(jump.digits, prefix_gap, value_format);
     }
 
     // Measure the card width against the page-digit cap so typing never resizes the card.
@@ -495,7 +501,7 @@ fn paint_jump_card(
         TextFormat::simple(main_font.clone(), TEXT_DIM),
     );
     cap_job.append(
-        &"9".repeat(input::max_jump_digits(reading.page_count)),
+        &"9".repeat(jump.max_digits),
         prefix_gap,
         TextFormat::simple(main_font, TEXT_DIM),
     );
@@ -566,7 +572,7 @@ fn paint_jump_card(
             content_x,
             (rail_bottom - rail_height)..=rail_bottom,
         );
-        let (track_color, fill) = match (is_empty, target) {
+        let (track_color, fill) = match (is_empty, jump.target) {
             (true, _) => (
                 RAIL_TRACK,
                 Some((
@@ -715,21 +721,6 @@ fn first_baseline_offset(galley: &Galley) -> f32 {
         .map_or_else(|| galley.size().y, |glyph| glyph.pos.y)
 }
 
-fn split_entry_dir(entry: &str) -> (Option<&str>, &str) {
-    let Some((parent_path, file_name)) = entry.rsplit_once(['/', '\\'])
-    else {
-        return (None, entry);
-    };
-    if file_name.is_empty() {
-        return (None, entry);
-    }
-    let inner_dir = parent_path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(parent_path);
-    ((!inner_dir.is_empty()).then_some(inner_dir), file_name)
-}
-
 #[cfg(test)]
 #[expect(
     clippy::expect_used,
@@ -747,18 +738,6 @@ mod tests {
         assert_eq!(windowed.size(), (1000, 686));
         let fullscreen = page_viewport((1000, 750), 2.0, false);
         assert_eq!(fullscreen.size(), (1000, 750));
-    }
-
-    #[test]
-    fn split_entry_dir_handles_paths_and_separators() {
-        assert_eq!(split_entry_dir("p1.png"), (None, "p1.png"));
-        assert_eq!(split_entry_dir("b/010.png"), (Some("b"), "010.png"));
-        assert_eq!(
-            split_entry_dir("b/deep/005.png"),
-            (Some("deep"), "005.png")
-        );
-        assert_eq!(split_entry_dir("b\\010.png"), (Some("b"), "010.png"));
-        assert_eq!(split_entry_dir("/"), (None, "/"));
     }
 
     #[test]
@@ -784,7 +763,7 @@ mod tests {
     }
 
     fn sample_status(
-        jump_digits: Option<&'static str>,
+        jump: Option<JumpStatus<'static>>,
     ) -> StatusLine<'static> {
         StatusLine {
             reading: Some(ReadingStatus {
@@ -798,7 +777,7 @@ mod tests {
                 actual_format: Some(Format::Jxl),
                 active_fit: Some(FitMode::Page),
                 zoom_scale: 0.866,
-                jump_digits,
+                jump,
             }),
             book: Some("vol.cbz"),
             entry: "b/010.png",
@@ -1094,9 +1073,21 @@ mod tests {
 
     #[test]
     fn jump_card_states_and_backdrop_dim() {
-        let empty_status = sample_status(Some(""));
-        let valid_status = sample_status(Some("42"));
-        let invalid_status = sample_status(Some("999"));
+        let empty_status = sample_status(Some(JumpStatus {
+            digits: "",
+            target: None,
+            max_digits: 4,
+        }));
+        let valid_status = sample_status(Some(JumpStatus {
+            digits: "42",
+            target: Some(testkit::nz(42)),
+            max_digits: 4,
+        }));
+        let invalid_status = sample_status(Some(JumpStatus {
+            digits: "999",
+            target: None,
+            max_digits: 4,
+        }));
 
         let empty_scene = render_scene(
             WIDE_SCREEN_WIDTH,

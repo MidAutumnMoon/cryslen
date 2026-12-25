@@ -16,16 +16,15 @@ use egui_glow::glow::Texture;
 use egui_glow::glow::UniformLocation;
 use indoc::indoc;
 
-use crate::render::program;
-use crate::render::program::BASE_MIP_LEVEL;
-use crate::render::program::DrawSource;
-use crate::render::program::DrawTarget;
-use crate::render::program::GLSL_VERSION;
-use crate::render::program::QuadUniforms;
-use crate::render::program::SeatGeometry;
-use crate::render::program::ShaderPipeline;
-use crate::render::program::SourceUniforms;
-use crate::render::program::StubTextures;
+use super::gl;
+use super::gl::BASE_MIP_LEVEL;
+use super::gl::DrawTarget;
+use super::gl::GLSL_VERSION;
+use super::gl::QuadUniforms;
+use super::gl::ShaderPipeline;
+use super::textures::PageTexture;
+use super::textures::SharedStubs;
+use super::textures::SourceUniforms;
 
 const MINIFY_SCALE_TOLERANCE: f64 = 1e-3;
 const SLICE_PAD_TEXELS: f64 = 1.0;
@@ -167,47 +166,42 @@ fn clip_span(start: f64, end: f64, limit: i32) -> Option<Range<i32>> {
 }
 
 pub fn compute_visible_slice(
-    seat: SeatGeometry,
+    origin: (f64, f64),
+    size: (f64, f64),
     clip_size: (i32, i32),
     texture_dims: (u32, u32),
 ) -> Option<VisibleSlice> {
     const PIXEL_CENTER_OFFSET: f64 = 0.5;
     const INCLUSIVE_TO_EXCLUSIVE_OFFSET: f64 = 1.0;
 
-    if seat.size.0 <= 0.0
-        || seat.size.1 <= 0.0
-        || !seat.origin.0.is_finite()
-        || !seat.origin.1.is_finite()
-        || !seat.size.0.is_finite()
-        || !seat.size.1.is_finite()
+    if size.0 <= 0.0
+        || size.1 <= 0.0
+        || !origin.0.is_finite()
+        || !origin.1.is_finite()
+        || !size.0.is_finite()
+        || !size.1.is_finite()
         || texture_dims.0 == 0
         || texture_dims.1 == 0
     {
         return None;
     }
-    let horizontal_span = clip_span(
-        seat.origin.0,
-        seat.origin.0 + seat.size.0,
-        clip_size.0,
-    )?;
-    let vertical_span = clip_span(
-        seat.origin.1,
-        seat.origin.1 + seat.size.1,
-        clip_size.1,
-    )?;
-    let source_per_screen_x = f64::from(texture_dims.0) / seat.size.0;
-    let source_per_screen_y = f64::from(texture_dims.1) / seat.size.1;
+    let horizontal_span =
+        clip_span(origin.0, origin.0 + size.0, clip_size.0)?;
+    let vertical_span =
+        clip_span(origin.1, origin.1 + size.1, clip_size.1)?;
+    let source_per_screen_x = f64::from(texture_dims.0) / size.0;
+    let source_per_screen_y = f64::from(texture_dims.1) / size.1;
     let support_radius_y = LANCZOS_RADIUS
         .mul_add(source_per_screen_y.max(1.0), SLICE_PAD_TEXELS);
     let center_y_start = (f64::from(vertical_span.start)
         + PIXEL_CENTER_OFFSET
-        - seat.origin.1)
+        - origin.1)
         * source_per_screen_y;
     let center_y_end = (f64::from(vertical_span.end)
         - PIXEL_CENTER_OFFSET
-        - seat.origin.1)
+        - origin.1)
         * source_per_screen_y;
-    let texture_height = program::gl_size(texture_dims.1);
+    let texture_height = gl::size(texture_dims.1);
     let source_y_range = clip_span(
         (center_y_start - support_radius_y)
             .min(f64::from(texture_height - 1)),
@@ -234,11 +228,11 @@ struct HorizontalProgram {
 
 impl HorizontalProgram {
     fn create(gl: Arc<Context>) -> eros::Result<Self> {
-        use crate::render::program::FULLSCREEN_VERTEX_SHADER_SOURCE;
-        use crate::render::program::GLSL_SOURCE_HEADER;
-        use crate::render::program::SOURCE_SAMPLERS;
+        use super::gl::FULLSCREEN_VERTEX_SHADER_SOURCE;
+        use super::textures::GLSL_SOURCE_HEADER;
+        use super::textures::SOURCE_SAMPLERS;
 
-        let shader = program::link(
+        let shader = gl::link(
             gl,
             FULLSCREEN_VERTEX_SHADER_SOURCE,
             &[
@@ -251,7 +245,7 @@ impl HorizontalProgram {
             "lanczos horizontal",
         )?;
         let location = |name: &str| {
-            program::uniform_location(&shader.gl, shader.program, name)
+            gl::uniform_location(&shader.gl, shader.program, name)
         };
         let source = SourceUniforms::lookup(&shader.gl, shader.program);
         Ok(Self {
@@ -285,16 +279,16 @@ impl HorizontalProgram {
             );
             gl.uniform_2_i32(
                 Some(&self.texture_dims_texels),
-                program::gl_size(texture_dims.0),
-                program::gl_size(texture_dims.1),
+                gl::size(texture_dims.0),
+                gl::size(texture_dims.1),
             );
             gl.uniform_1_f32(
                 Some(&self.seat_origin_x_px),
-                program::gl_f32(seat_origin_x_px),
+                gl::coord(seat_origin_x_px),
             );
             gl.uniform_1_f32(
                 Some(&self.source_per_screen_x),
-                program::gl_f32(slice.source_per_screen.0),
+                gl::coord(slice.source_per_screen.0),
             );
         }
     }
@@ -313,10 +307,10 @@ struct VerticalProgram {
 
 impl VerticalProgram {
     fn create(gl: Arc<Context>) -> eros::Result<Self> {
-        use crate::render::program::GLSL_BAYER4;
-        use crate::render::program::VERTEX_SHADER_SOURCE;
+        use super::gl::GLSL_BAYER4;
+        use super::gl::VERTEX_SHADER_SOURCE;
 
-        let shader = program::link(
+        let shader = gl::link(
             gl,
             VERTEX_SHADER_SOURCE,
             &[GLSL_VERSION, GLSL_BAYER4, GLSL_LANCZOS3, VERTICAL_BODY],
@@ -324,7 +318,7 @@ impl VerticalProgram {
             "lanczos vertical",
         )?;
         let location = |name: &str| {
-            program::uniform_location(&shader.gl, shader.program, name)
+            gl::uniform_location(&shader.gl, shader.program, name)
         };
         Ok(Self {
             quad: QuadUniforms::lookup(&shader.gl, shader.program),
@@ -378,7 +372,7 @@ impl Resampler {
             .map_err(|error| {
                 eros::error!("GL framebuffer creation failed: {error}")
             })?;
-        program::label(
+        gl::label(
             &gl,
             glow::FRAMEBUFFER,
             scratch_framebuffer.0.get(),
@@ -475,14 +469,12 @@ impl Resampler {
     pub fn draw_minified(
         &mut self,
         target: DrawTarget,
-        stubs: StubTextures,
-        source: DrawSource<'_>,
-        seat: SeatGeometry,
+        stubs: &SharedStubs,
+        source: &PageTexture,
+        origin: (f64, f64),
+        size: (f64, f64),
         slice: &VisibleSlice,
     ) -> bool {
-        use crate::render::program::FIRST_VERTEX_INDEX;
-        use crate::render::program::QUAD_VERTEX_COUNT;
-
         const ONE_TEXEL_PER_STEP: (f64, f64) = (1.0, 1.0);
 
         let scratch_dims = (slice.width_px, slice.source_row_count());
@@ -498,25 +490,23 @@ impl Resampler {
             self.gl.disable(glow::SCISSOR_TEST);
             self.gl.disable(glow::BLEND);
             self.gl.viewport(0, 0, scratch_dims.0, scratch_dims.1);
-            self.horizontal.bind(slice, source.dims, seat.origin.0);
+            self.horizontal.bind(slice, source.dims(), origin.0);
             self.horizontal.source.bind(
                 &self.gl,
                 source,
                 stubs,
                 ONE_TEXEL_PER_STEP,
             );
-            self.gl.draw_arrays(
-                glow::TRIANGLE_STRIP,
-                FIRST_VERTEX_INDEX,
-                QUAD_VERTEX_COUNT,
-            );
         }
+        gl::draw_quad(&self.gl);
 
-        program::restore_screen_state(&self.gl, target);
+        gl::restore_screen_state(&self.gl, target);
         // SAFETY: Context is current and default FBO is restored.
         unsafe {
             self.gl.use_program(Some(self.vertical.program.program));
-            self.vertical.quad.bind(&self.gl, target.window, seat);
+            self.vertical
+                .quad
+                .bind(&self.gl, target.window, origin, size);
             self.gl.uniform_1_i32(
                 Some(&self.vertical.visible_origin_x_px),
                 slice.origin_x_px,
@@ -535,21 +525,17 @@ impl Resampler {
             );
             self.gl.uniform_1_f32(
                 Some(&self.vertical.source_per_screen_y),
-                program::gl_f32(slice.source_per_screen.1),
+                gl::coord(slice.source_per_screen.1),
             );
             self.gl.uniform_1_i32(
                 Some(&self.vertical.dither),
-                i32::from(source.needs_dither),
+                i32::from(source.needs_dither()),
             );
             self.gl.active_texture(glow::TEXTURE0);
             self.gl
                 .bind_texture(glow::TEXTURE_2D, Some(scratch_texture));
-            self.gl.draw_arrays(
-                glow::TRIANGLE_STRIP,
-                FIRST_VERTEX_INDEX,
-                QUAD_VERTEX_COUNT,
-            );
         }
+        gl::draw_quad(&self.gl);
         true
     }
 }
@@ -572,13 +558,13 @@ fn allocate_scratch_texture(
     existing: Option<Texture>,
     dims: (i32, i32),
 ) -> Texture {
-    use crate::render::program::NO_BORDER;
+    use super::gl::NO_BORDER;
     use egui_glow::glow::PixelUnpackData;
 
     // SAFETY: Context is current; caller keeps `dims` within `1..=max_texture_edge`.
     unsafe {
         let texture = existing.unwrap_or_else(|| {
-            program::create_2d_texture(
+            gl::create_2d_texture(
                 gl,
                 glow::NEAREST,
                 glow::NEAREST,
@@ -614,10 +600,8 @@ mod tests {
     #[test]
     fn visible_slice_clips_viewport_and_pads_source_rows() {
         let panned = compute_visible_slice(
-            SeatGeometry {
-                origin: (-200.0, -500.0),
-                size: (2031.0, 2880.0),
-            },
+            (-200.0, -500.0),
+            (2031.0, 2880.0),
             (1280, 1000),
             (4062, 5760),
         )
@@ -629,10 +613,8 @@ mod tests {
         assert!(panned.is_minified());
 
         let exact = compute_visible_slice(
-            SeatGeometry {
-                origin: (0.0, 0.0),
-                size: (1805.0, 2560.0),
-            },
+            (0.0, 0.0),
+            (1805.0, 2560.0),
             (2560, 1440),
             (1805, 2560),
         )
@@ -640,10 +622,8 @@ mod tests {
         assert!(!exact.is_minified());
         assert!(
             compute_visible_slice(
-                SeatGeometry {
-                    origin: (2600.0, 0.0),
-                    size: (500.0, 500.0),
-                },
+                (2600.0, 0.0),
+                (500.0, 500.0),
                 (2560, 1440),
                 (1805, 2560),
             )
@@ -651,10 +631,8 @@ mod tests {
         );
 
         let huge_pan = compute_visible_slice(
-            SeatGeometry {
-                origin: (-1e12, -1e12),
-                size: (2e12, 2e12),
-            },
+            (-1e12, -1e12),
+            (2e12, 2e12),
             (1280, 1000),
             (4062, 5760),
         )
@@ -669,10 +647,8 @@ mod tests {
         );
 
         let tiny_scale = compute_visible_slice(
-            SeatGeometry {
-                origin: (0.0, 0.0),
-                size: (1e-9, 1e-9),
-            },
+            (0.0, 0.0),
+            (1e-9, 1e-9),
             (1280, 1000),
             (4062, 5760),
         )
@@ -696,7 +672,8 @@ mod tests {
              texture_dims: (u32, u32)| {
                 assert!(
                     compute_visible_slice(
-                        SeatGeometry { origin, size },
+                        origin,
+                        size,
                         clip,
                         texture_dims,
                     )
@@ -780,12 +757,9 @@ mod tests {
         ) {
             use proptest::prop_assert;
 
-            let seat = SeatGeometry {
-                origin: (origin_x, origin_y),
-                size: (size_x, size_y),
-            };
             if let Some(slice) = compute_visible_slice(
-                seat,
+                (origin_x, origin_y),
+                (size_x, size_y),
                 (clip_width, clip_height),
                 (texture_width, texture_height),
             ) {
@@ -795,7 +769,7 @@ mod tests {
                     slice.origin_x_px.saturating_add(slice.width_px)
                         <= clip_width
                 );
-                let gl_height = program::gl_size(texture_height);
+                let gl_height = gl::size(texture_height);
                 prop_assert!(slice.source_y_range.start >= 0);
                 prop_assert!(
                     slice.source_y_range.start < slice.source_y_range.end

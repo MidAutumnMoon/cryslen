@@ -83,13 +83,13 @@ impl<const N: usize> PartialEq<[&str; N]> for PageNames {
     }
 }
 
-pub enum ArchiveKind {
+pub(super) enum ArchiveKind {
     Zip,
     SevenZip,
     Rar,
 }
 
-pub fn archive_kind(path: &Path) -> Option<ArchiveKind> {
+pub(super) fn archive_kind(path: &Path) -> Option<ArchiveKind> {
     let extension = path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -103,7 +103,7 @@ pub fn archive_kind(path: &Path) -> Option<ArchiveKind> {
     }
 }
 
-pub fn is_archive(path: &Path) -> bool {
+fn is_archive(path: &Path) -> bool {
     archive_kind(path).is_some()
 }
 
@@ -131,12 +131,19 @@ fn entry_is(entry: &DirEntry, want_dir: bool) -> bool {
 }
 
 /// Whether `entry` resolves to a regular file, following symlinks.
-pub fn entry_is_file(entry: &DirEntry) -> bool {
+pub(super) fn entry_is_file(entry: &DirEntry) -> bool {
     entry_is(entry, false)
 }
 
 fn entry_is_dir(entry: &DirEntry) -> bool {
     entry_is(entry, true)
+}
+
+/// Split an entry path into `(inner_dir, stem, extension)` for display.
+pub fn split_entry_display(entry: &str) -> (Option<&str>, &str, &str) {
+    use crate::book::order;
+
+    order::split_entry_display(entry)
 }
 
 /// Resolve relative paths against the working directory and strip `.` components, preserving symlinks.
@@ -146,6 +153,24 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     let absolute =
         path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     absolute.components().collect()
+}
+
+/// Classify a CLI path into `(book_path, optional_landing_entry)`.
+pub fn resolve_source_target(path: &Path) -> (PathBuf, Option<String>) {
+    use crate::image::pixels::Format;
+
+    let normalized = normalize_path(path);
+    if let Some(name) = normalized.file_name() {
+        let name = name.to_string_lossy();
+        if Format::from_name(&name).is_some() && normalized.is_file() {
+            let parent = normalized
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            return (parent.to_path_buf(), Some(name.into_owned()));
+        }
+    }
+    (normalized, None)
 }
 
 /// The next or previous sibling book of the same kind, in natural order;
@@ -338,5 +363,75 @@ mod tests {
             None,
             "the first archive has no earlier book"
         );
+    }
+
+    #[test]
+    fn classify_argument_kinds() {
+        use std::env;
+        use std::os::unix::fs as unix_fs;
+
+        let dir = TempDir::new().expect("create temp dir");
+        fs::write(dir.path().join("page.png"), b"x")
+            .expect("write page.png");
+        fs::write(dir.path().join("book.cbz"), b"not really a zip")
+            .expect("write book.cbz");
+        fs::write(dir.path().join("notes.txt"), b"not a page")
+            .expect("write notes.txt");
+        fs::create_dir_all(dir.path().join("sub")).expect("mkdir sub");
+        unix_fs::symlink(
+            dir.path().join("page.png"),
+            dir.path().join("link.png"),
+        )
+        .expect("symlink page");
+        unix_fs::symlink(
+            dir.path().join("sub"),
+            dir.path().join("link_dir"),
+        )
+        .expect("symlink dir");
+        unix_fs::symlink(
+            dir.path().join("missing.png"),
+            dir.path().join("broken.png"),
+        )
+        .expect("broken symlink");
+
+        let cases = [
+            (
+                dir.path().join("page.png"),
+                (dir.path().to_path_buf(), Some(String::from("page.png"))),
+            ),
+            (
+                dir.path().join("link.png"),
+                (dir.path().to_path_buf(), Some(String::from("link.png"))),
+            ),
+            (
+                dir.path().join("book.cbz"),
+                (dir.path().join("book.cbz"), None),
+            ),
+            (dir.path().to_path_buf(), (dir.path().to_path_buf(), None)),
+            (
+                dir.path().join("link_dir/."),
+                (dir.path().join("link_dir"), None),
+            ),
+            (
+                dir.path().join("broken.png"),
+                (dir.path().join("broken.png"), None),
+            ),
+            (
+                dir.path().join("notes.txt"),
+                (dir.path().join("notes.txt"), None),
+            ),
+            (
+                PathBuf::from("."),
+                (env::current_dir().expect("current dir"), None),
+            ),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(
+                resolve_source_target(&path),
+                expected,
+                "{}",
+                path.display()
+            );
+        }
     }
 }

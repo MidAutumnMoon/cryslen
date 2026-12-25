@@ -10,7 +10,7 @@ use jxl::error::Result as JxlResult;
 
 use crate::image::pixels::Format;
 
-use super::codec::DecodeOutcome;
+use super::codec::Outcome;
 
 const MAX_JXL_THREADS: usize = 16;
 
@@ -18,7 +18,7 @@ pub fn decode(
     bytes: &[u8],
     max_threads: usize,
     cancel: &AtomicBool,
-) -> eros::Result<DecodeOutcome> {
+) -> eros::Result<Outcome> {
     use std::slice;
 
     use jxl::api::Event;
@@ -36,7 +36,7 @@ pub fn decode(
     use crate::image::pixels::Transfer;
 
     if cancel.load(Ordering::Relaxed) {
-        return Ok(DecodeOutcome::Canceled);
+        return Ok(Outcome::Canceled);
     }
 
     let mut runner = Pool {
@@ -53,7 +53,7 @@ pub fn decode(
             match decoder.process(&mut input, None, Some(&mut runner)) {
                 Ok(event) => event,
                 Err(_) if cancel.load(Ordering::Relaxed) => {
-                    return Ok(DecodeOutcome::Canceled);
+                    return Ok(Outcome::Canceled);
                 }
                 Err(error) => return Err(error.into()),
             };
@@ -114,7 +114,7 @@ pub fn decode(
         ) {
             Ok(event) => event,
             Err(_) if cancel.load(Ordering::Relaxed) => {
-                return Ok(DecodeOutcome::Canceled);
+                return Ok(Outcome::Canceled);
             }
             Err(error) => return Err(error.into()),
         };
@@ -154,7 +154,7 @@ pub fn decode(
             buffer.into_boxed_slice(),
         )?
     };
-    Ok(DecodeOutcome::Ready(page))
+    Ok(Outcome::Ready(page))
 }
 
 fn canceled_error() -> JxlError {
@@ -280,7 +280,7 @@ mod tests {
         use crate::image::pixels::Plane;
         use crate::image::pixels::PlaneSet;
 
-        let gray = codec::decode(
+        let gray = codec::still(
             include_bytes!("../../../tests/fixtures/gray.jxl"),
             "a.jxl",
         )
@@ -310,7 +310,7 @@ mod tests {
             }
         }
 
-        let alpha = codec::decode(
+        let alpha = codec::still(
             include_bytes!("../../../tests/fixtures/alpha.jxl"),
             "a.jxl",
         )
@@ -331,7 +331,7 @@ mod tests {
             }
         }
 
-        let wide = codec::decode(
+        let wide = codec::still(
             include_bytes!("../../../tests/fixtures/wide.jxl"),
             "a.jxl",
         )
@@ -344,7 +344,7 @@ mod tests {
             wide_rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 0xFF)
         );
 
-        let animated = codec::decode(
+        let animated = codec::still(
             include_bytes!("../../../tests/fixtures/animated.jxl"),
             "a.jxl",
         )
@@ -374,7 +374,7 @@ mod tests {
             for cut in 0..fixture.len() {
                 let truncated =
                     fixture.get(..cut).expect("cut inside the fixture");
-                let result = codec::decode(truncated, "a.jxl");
+                let result = codec::still(truncated, "a.jxl");
                 if sender.send((cut, result)).is_err() {
                     return;
                 }
