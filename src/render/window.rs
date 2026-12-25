@@ -336,7 +336,6 @@ impl Window {
         self.pages.max_texture_edge()
     }
 
-    #[must_use]
     pub const fn pages(&self) -> &PageRenderer {
         &self.pages
     }
@@ -345,7 +344,6 @@ impl Window {
         &mut self.pages
     }
 
-    #[must_use]
     pub const fn winit(&self) -> &WinitWindow {
         &self.winit
     }

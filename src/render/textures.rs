@@ -275,12 +275,10 @@ impl PageRenderer {
         })
     }
 
-    #[must_use]
     pub const fn max_texture_edge(&self) -> u32 {
         self.max_texture_edge
     }
 
-    #[must_use]
     pub const fn cache(&self) -> &SlotTable<PageTexture> {
         &self.cache
     }

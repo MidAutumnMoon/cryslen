@@ -259,7 +259,6 @@ pub struct PreparedBook {
 }
 
 impl PreparedBook {
-    #[must_use]
     pub fn names(&self) -> &PageNames {
         &self.names
     }
@@ -268,7 +267,7 @@ impl PreparedBook {
         self.is_archive
     }
 
-    #[must_use]
+    #[must_use = "starts any background archive unpack and returns the only source handle"]
     pub fn start(self) -> Source {
         Source {
             names: self.names,
@@ -517,14 +516,12 @@ impl Source {
     }
 
     /// Every page's entry name, in reading order.
-    #[must_use]
     pub fn names(&self) -> &PageNames {
         &self.names
     }
 
     /// Entry name of one page. For archives this includes the inner
     /// path; for directories it is the bare filename.
-    #[must_use]
     pub fn name(&self, index: usize) -> Option<&str> {
         self.names.get(index).map(String::as_str)
     }
@@ -545,12 +542,10 @@ impl Source {
     }
 
     #[cfg(test)]
-    #[must_use]
     pub fn is_archive(&self) -> bool {
         matches!(&self.backend, Backend::Archive(_))
     }
 
-    #[must_use]
     pub fn is_ready(&self, index: usize) -> bool {
         match &self.backend {
             Backend::Directory(_) => true,
@@ -570,7 +565,6 @@ impl Source {
         }
     }
 
-    #[must_use]
     pub fn archive_resident_bytes(&self) -> u64 {
         match &self.backend {
             Backend::Directory(_) => 0,

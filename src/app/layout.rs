@@ -18,17 +18,14 @@ pub enum ReadingMode {
 }
 
 impl ReadingMode {
-    #[must_use]
     pub const fn pairs(self) -> bool {
         matches!(self, Self::Manga | Self::Comic)
     }
 
-    #[must_use]
     pub const fn rtl(self) -> bool {
         matches!(self, Self::Manga)
     }
 
-    #[must_use]
     pub const fn key_code(self) -> KeyCode {
         match self {
             Self::Normal => KeyCode::KeyN,
@@ -53,7 +50,6 @@ impl Spread {
         }
     }
 
-    #[must_use]
     pub const fn last(self) -> usize {
         match self.second {
             Some(second) => second,
@@ -90,7 +86,6 @@ pub struct Spreads {
 }
 
 impl Spreads {
-    #[must_use]
     pub fn from_names(names: &PageNames) -> Self {
         let mut paired = Vec::new();
         let mut start = 0;
@@ -149,12 +144,11 @@ impl Spreads {
         }
     }
 
-    #[must_use]
     pub fn for_page(&self, page: usize, mode: ReadingMode) -> Spread {
         self.at_index(self.index_of(page, mode), mode)
     }
 
-    #[must_use]
+    #[must_use = "Spreads has no cursor; the returned spread is the new position"]
     pub fn step(
         &self,
         page: usize,
@@ -166,7 +160,7 @@ impl Spreads {
         Some(self.at_index(next_index, mode))
     }
 
-    #[must_use]
+    #[must_use = "Spreads has no cursor; the returned spread is the new position"]
     pub fn advance(
         &self,
         page: usize,
@@ -180,12 +174,10 @@ impl Spreads {
             })
     }
 
-    #[must_use]
     pub fn last(&self, mode: ReadingMode) -> Spread {
         self.at_index(self.count(mode).saturating_sub(1), mode)
     }
 
-    #[must_use]
     pub fn page_distance(
         &self,
         from_page: usize,
@@ -197,7 +189,7 @@ impl Spreads {
             .abs_diff(self.for_page(to_page, mode).first)
     }
 
-    #[must_use]
+    #[must_use = "Spreads has no cursor; the returned spreads are the walk result"]
     pub fn walk(
         &self,
         from_page: usize,
@@ -254,7 +246,6 @@ impl Viewport {
         }
     }
 
-    #[must_use]
     pub const fn size(self) -> (u32, u32) {
         self.size
     }
@@ -292,7 +283,6 @@ pub enum FitMode {
 }
 
 impl FitMode {
-    #[must_use]
     pub const fn key_code(self) -> KeyCode {
         match self {
             Self::Page => KeyCode::KeyR,
@@ -302,7 +292,6 @@ impl FitMode {
         }
     }
 
-    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Page => "Fit",
@@ -504,17 +493,14 @@ pub struct Fit {
 }
 
 impl Fit {
-    #[must_use]
     pub const fn new(mode: FitMode) -> Self {
         Self { mode, manual: None }
     }
 
-    #[must_use]
     pub const fn mode(&self) -> FitMode {
         self.mode
     }
 
-    #[must_use]
     pub const fn active_mode(&self) -> Option<FitMode> {
         if self.manual.is_some() {
             None

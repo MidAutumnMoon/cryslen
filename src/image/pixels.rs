@@ -41,12 +41,10 @@ pub enum Depth {
 }
 
 impl Depth {
-    #[must_use]
     pub const fn is_wide(self) -> bool {
         !matches!(self, Self::D8)
     }
 
-    #[must_use]
     pub const fn bits(self) -> u8 {
         match self {
             Self::D8 => 8,
@@ -56,7 +54,6 @@ impl Depth {
         }
     }
 
-    #[must_use]
     pub const fn sample_bytes(self) -> usize {
         if self.is_wide() {
             size_of::<u16>()
@@ -83,7 +80,6 @@ pub enum Subsampling {
 
 impl Subsampling {
     /// Chroma texels per luma texel on each axis.
-    #[must_use]
     pub fn chroma_ratio(self) -> (f64, f64) {
         match self {
             Self::Yuv444 => (1.0, 1.0),
@@ -147,7 +143,6 @@ impl ImageMeta {
         }
     }
 
-    #[must_use]
     pub const fn page_info(self) -> PageInfo {
         PageInfo {
             dims: self.page_dims,
@@ -265,7 +260,6 @@ pub enum Pixels {
 }
 
 impl Pixels {
-    #[must_use]
     pub const fn depth(&self) -> Depth {
         match self {
             Self::Rgba8(_) => Depth::D8,
@@ -283,47 +277,39 @@ pub struct Image {
 }
 
 impl Image {
-    #[must_use]
     pub const fn page_info(&self) -> PageInfo {
         self.meta.page_info()
     }
 
-    #[must_use]
     pub const fn width(&self) -> u32 {
         self.meta.width
     }
 
-    #[must_use]
     pub const fn height(&self) -> u32 {
         self.meta.height
     }
 
-    #[must_use]
     pub const fn pixels(&self) -> &Pixels {
         &self.pixels
     }
 
-    #[must_use]
     pub const fn transfer(&self) -> Transfer {
         self.meta.transfer
     }
 
-    #[must_use]
     pub const fn format(&self) -> Format {
         self.meta.format
     }
 
-    #[must_use]
     pub const fn page_dims(&self) -> (u32, u32) {
         self.meta.page_dims
     }
 
-    #[must_use]
     pub const fn animated(&self) -> bool {
         self.meta.animated
     }
 
-    #[must_use]
+    #[must_use = "discarding the result drops the image"]
     pub const fn with_animated(mut self, animated: bool) -> Self {
         self.meta.animated = animated;
         self
@@ -509,7 +495,7 @@ impl Image {
         )
     }
 
-    #[must_use]
+    #[must_use = "discarding the result drops the image"]
     pub fn apply_orientation(mut self, orientation: Orientation) -> Self {
         if orientation == Orientation::NoTransforms {
             return self;
@@ -584,7 +570,6 @@ pub struct EncodedThumb {
 }
 
 impl EncodedThumb {
-    #[must_use]
     pub fn is_valid_size(&self) -> bool {
         !self.webp.is_empty() && self.webp.len() <= MAX_THUMB_BYTES
     }
@@ -676,7 +661,6 @@ pub fn orientation_swaps_dims(orientation: Orientation) -> bool {
     )
 }
 
-#[must_use]
 fn oriented_dims(
     orientation: Orientation,
     (width, height): (u32, u32),

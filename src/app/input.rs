@@ -17,7 +17,6 @@ pub struct PointerState {
     pub dragging: bool,
 }
 
-#[must_use]
 pub fn parse_page_number(
     digits: &str,
     page_count: NonZeroUsize,
@@ -40,7 +39,6 @@ pub enum Turn {
 
 impl Turn {
     /// Manga flips the arrows (Left advances); reading-order keys never flip.
-    #[must_use]
     pub fn direction(self, mode: ReadingMode) -> Direction {
         match self {
             Self::ReadingOrder(direction) => direction,
@@ -151,7 +149,6 @@ impl Action {
     }
 }
 
-#[must_use]
 pub fn max_jump_digits(page_count: NonZeroUsize) -> usize {
     const MIN_JUMP_DIGITS: usize = 3;
     // One digit wider than the page count, so a number too large to be a

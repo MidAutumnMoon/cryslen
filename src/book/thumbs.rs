@@ -145,12 +145,11 @@ pub struct ThumbHandle {
 }
 
 impl ThumbHandle {
-    #[must_use]
     pub fn has(&self, page: usize) -> bool {
         self.state.lock().has(page)
     }
 
-    #[must_use]
+    #[must_use = "decodes a fresh thumbnail without caching it"]
     pub fn load(&self, page: usize) -> Option<ThumbImage> {
         use crate::image::pixels;
 

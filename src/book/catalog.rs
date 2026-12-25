@@ -14,7 +14,7 @@ pub enum Direction {
 }
 
 impl Direction {
-    #[must_use]
+    #[must_use = "returns the flipped direction; the original is unchanged"]
     pub const fn opposite(self) -> Self {
         match self {
             Self::Forward => Self::Backward,
@@ -40,7 +40,6 @@ impl PageNames {
         self.count
     }
 
-    #[must_use]
     pub fn entry(&self, page: usize) -> &str {
         self.names
             .get(page)
@@ -49,7 +48,6 @@ impl PageNames {
     }
 
     /// Index of `name` (exact match, then ASCII case-insensitive, else `0`).
-    #[must_use]
     pub fn landing(&self, name: &str) -> usize {
         self.names
             .iter()

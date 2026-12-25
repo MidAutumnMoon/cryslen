@@ -97,7 +97,6 @@ impl<Item> Default for SlotTable<Item> {
 }
 
 impl<Item: Slot> SlotTable<Item> {
-    #[must_use]
     pub fn best_role(&self, page: usize) -> Option<Role> {
         self.pages.get(&page)?.best_role()
     }
@@ -109,24 +108,20 @@ impl<Item: Slot> SlotTable<Item> {
             .is_some_and(Slot::is_animated)
     }
 
-    #[must_use]
     pub fn has(&self, page: usize, role: Role) -> bool {
         self.pages
             .get(&page)
             .is_some_and(|slots| slots.slot(role).is_some())
     }
 
-    #[must_use]
     pub fn has_any(&self, page: usize) -> bool {
         self.pages.get(&page).is_some_and(PageSlots::has_any)
     }
 
-    #[must_use]
     pub fn page_info(&self, page: usize) -> Option<PageInfo> {
         self.pages.get(&page)?.page_info()
     }
 
-    #[must_use]
     pub fn best_slot(&self, page: usize) -> Option<&Item> {
         self.pages.get(&page)?.best_slot()
     }

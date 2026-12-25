@@ -25,7 +25,6 @@ use crate::image::pixels::Format;
 
 const BAR_HEIGHT: f32 = 32.0;
 
-#[must_use]
 pub fn page_viewport(
     window_size: (u32, u32),
     scale_factor: f64,

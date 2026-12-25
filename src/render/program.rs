@@ -177,7 +177,6 @@ pub struct EmptyVao {
 }
 
 impl EmptyVao {
-    #[must_use]
     pub const fn handle(&self) -> VertexArray {
         self.handle
     }

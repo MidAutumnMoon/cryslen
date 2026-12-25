@@ -82,7 +82,7 @@ pub struct Reading {
 }
 
 impl Reading {
-    #[must_use]
+    #[must_use = "the reading state and initial work plan are dropped; the plan seeds the decode pool"]
     pub fn open(
         path: PathBuf,
         is_archive: bool,
@@ -118,22 +118,18 @@ impl Reading {
         (reading, work)
     }
 
-    #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    #[must_use]
     pub const fn mode(&self) -> ReadingMode {
         self.mode
     }
 
-    #[must_use]
     pub const fn fit_mode(&self) -> FitMode {
         self.fit.mode()
     }
 
-    #[must_use]
     pub const fn active_fit(&self) -> Option<FitMode> {
         self.fit.active_mode()
     }
@@ -142,17 +138,14 @@ impl Reading {
         self.wait.as_ref().is_some_and(|wait| wait.loading_shown)
     }
 
-    #[must_use]
     pub fn book_name(&self) -> Option<&str> {
         self.book_name.as_deref()
     }
 
-    #[must_use]
     pub fn page_entry(&self, page: usize) -> &str {
         self.page_names.entry(page)
     }
 
-    #[must_use]
     pub fn on_screen_fault(&self) -> Option<(usize, &str)> {
         self.on_screen().pages().find_map(|page| {
             self.faults.get(&page).map(|fault| (page, fault.as_str()))
@@ -231,22 +224,18 @@ impl Reading {
         true
     }
 
-    #[must_use]
     pub fn page_count(&self) -> NonZeroUsize {
         self.page_names.count()
     }
 
-    #[must_use]
     pub const fn shown(&self) -> Option<Spread> {
         self.shown
     }
 
-    #[must_use]
     pub fn target_spread(&self) -> Spread {
         self.spreads.for_page(self.target_page, self.mode)
     }
 
-    #[must_use]
     pub fn on_screen(&self) -> Spread {
         self.shown.unwrap_or_else(|| self.target_spread())
     }
@@ -264,7 +253,6 @@ impl Reading {
         self.faults.insert(page, fault);
     }
 
-    #[must_use]
     pub fn sibling(&self, direction: Direction) -> Option<PathBuf> {
         use crate::book::catalog;
 
@@ -360,7 +348,7 @@ impl Reading {
         self.direction = Direction::Forward;
     }
 
-    #[must_use]
+    #[must_use = "returns the pages whose thumbnails are not cached yet"]
     pub fn thumbs_to_hydrate<Item>(
         &self,
         is_skimming: bool,

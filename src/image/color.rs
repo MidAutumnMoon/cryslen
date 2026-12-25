@@ -27,7 +27,6 @@ fn multiply_matrix3(matrix: &[f32; 9], vector: [f32; 3]) -> [f32; 3] {
 }
 
 impl Transform {
-    #[must_use]
     pub fn apply(&self, samples: [f32; 3]) -> [f32; 3] {
         let mut rgb = multiply_matrix3(&self.matrix, samples);
         for (slot, offset) in rgb.iter_mut().zip(self.offset) {
@@ -37,7 +36,6 @@ impl Transform {
     }
 }
 
-#[must_use]
 pub fn max_storage_code(depth: Depth) -> f32 {
     if depth.is_wide() {
         R16_STORAGE_MAX
@@ -52,7 +50,6 @@ fn max_sample_code(depth: Depth) -> u16 {
 
 /// Compensate for GL `R16` normalization: sampling divides by
 /// [`R16_STORAGE_MAX`] even when only `depth` bits are used.
-#[must_use]
 pub fn depth_normalization(depth: Depth) -> f32 {
     max_storage_code(depth) / f32::from(max_sample_code(depth))
 }
@@ -106,7 +103,6 @@ pub fn gray_color_conversion(depth: Depth, full_range: bool) -> Transform {
 /// Fold storage samples to gamma RGB: depth normalization, quantization,
 /// and the KR/KB matrix (or GBR permutation). The offset is the matrix
 /// times the anchor codes.
-#[must_use]
 pub fn yuv_color_conversion(
     depth: Depth,
     full_range: bool,
@@ -196,7 +192,6 @@ fn yuv_to_rgb_matrix(matrix: Matrix) -> [f32; 9] {
 
 /// Map a normalized `[0, 1]` PQ channel value to sRGB `[0, 1]` using the
 /// same 203-nit diffuse-white clip as `GLSL_SOURCE_HEADER`.
-#[must_use]
 pub fn pq_to_srgb_channel(value: f32) -> f32 {
     const PQ_M1: f32 = 2610.0 / 16384.0;
     const PQ_M2: f32 = 2523.0 / 4096.0 * 128.0;
