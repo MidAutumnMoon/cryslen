@@ -19,6 +19,7 @@ glutin-winit = { version = "0.5", default-features = false, features = ["egl", "
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland"] }
 
 crossbeam-channel = "0.5"
+rayon = "1"
 strum = { version = "0.28", features = ["derive"] }
 
 eros = { version = "0.8", default-features = false, features = ["backtrace", "location"] }

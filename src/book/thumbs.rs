@@ -3,6 +3,7 @@
 //! lightweight `ThumbHandle` handle shared between UI reads and worker writes.
 
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::fs;
 use std::fs::File;
 use std::io::ErrorKind;
@@ -10,8 +11,15 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::thread::JoinHandle;
+use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 
+use crossbeam_channel::Receiver;
+use crossbeam_channel::Sender;
 use parking_lot::Mutex;
 use redb::Database;
 use redb::Error as RedbError;
@@ -31,6 +39,7 @@ const THUMB_PACK_CAP_BYTES: u64 = 512 * 1024 * 1024;
 const THUMB_PACK_PRUNE_NUMERATOR: u64 = 4;
 const THUMB_PACK_PRUNE_DENOMINATOR: u64 = 5;
 const FLUSH_ENTRY_THRESHOLD: usize = 32;
+const FLUSH_IDLE_DELAY: Duration = Duration::from_millis(250);
 
 const THUMB_DATABASE_FILENAME: &str = "thumbs-v1.redb";
 const THUMB_DATABASE_CACHE_BYTES: usize = 8 * 1024 * 1024;
@@ -43,10 +52,58 @@ const BOOKS_TABLE: TableDefinition<'_, [u8; 16], (u64, u64)> =
 const THUMBS_TABLE: TableDefinition<'_, ([u8; 16], u32), StoredThumb<'_>> =
     TableDefinition::new("thumbs");
 
+type BookKey = [u8; 16];
+type PendingKey = (BookKey, usize);
+type PendingMap = BTreeMap<PendingKey, Arc<EncodedThumb>>;
+type PendingItem = (PendingKey, Arc<EncodedThumb>);
+
+struct ThumbStorage {
+    database: Database,
+    pending: Mutex<PendingMap>,
+}
+
+enum ThumbEvent {
+    Touch {
+        book_key: BookKey,
+        now_secs: u64,
+    },
+    Write,
+    #[cfg(test)]
+    Flush {
+        now_secs: u64,
+        cap_bytes: u64,
+        done: Sender<()>,
+    },
+}
+
+struct ThumbWriter {
+    storage: Arc<ThumbStorage>,
+    events: Option<Sender<ThumbEvent>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl ThumbWriter {
+    fn send(&self, event: ThumbEvent) {
+        if let Some(events) = &self.events {
+            let _sent = events.send(event);
+        }
+    }
+}
+
+impl Drop for ThumbWriter {
+    fn drop(&mut self) {
+        drop(self.events.take());
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            tracing::warn!("thumb writer thread panicked");
+        }
+    }
+}
+
 /// Shared `redb` handle kept open for the lifetime of the app.
-#[derive(Clone)]
 pub struct ThumbStore {
-    database: Arc<Database>,
+    writer: Arc<ThumbWriter>,
 }
 
 impl ThumbStore {
@@ -61,14 +118,38 @@ impl ThumbStore {
     }
 
     fn open_dir(root: &Path) -> Option<Self> {
+        use std::thread::Builder;
+
         if make_dir(root).is_none() {
             tracing::warn!(root = %root.display(), "thumb pack disabled");
             return None;
         }
         let database_path = root.join(THUMB_DATABASE_FILENAME);
         let database = open_or_recreate(&database_path)?;
+        let storage = Arc::new(ThumbStorage {
+            database,
+            pending: Mutex::new(BTreeMap::new()),
+        });
+        let (event_sender, event_receiver) =
+            crossbeam_channel::unbounded();
+        let worker_storage = Arc::clone(&storage);
+        let worker = match Builder::new()
+            .name(String::from("cy-thumbs"))
+            .spawn(move || {
+                writer_loop(&worker_storage, &event_receiver);
+            }) {
+            Ok(worker) => worker,
+            Err(error) => {
+                tracing::warn!(%error, "thumb writer spawn failed");
+                return None;
+            }
+        };
         Some(Self {
-            database: Arc::new(database),
+            writer: Arc::new(ThumbWriter {
+                storage,
+                events: Some(event_sender),
+                worker: Some(worker),
+            }),
         })
     }
 
@@ -85,7 +166,7 @@ impl ThumbStore {
     #[cfg(test)]
     pub fn open_book_with_key(
         &self,
-        book_key: [u8; 16],
+        book_key: BookKey,
         page_count: usize,
     ) -> Option<ThumbHandle> {
         self.open_book_key(book_key, page_count)
@@ -93,75 +174,69 @@ impl ThumbStore {
 
     fn open_book_key(
         &self,
-        book_key: [u8; 16],
+        book_key: BookKey,
         page_count: usize,
     ) -> Option<ThumbHandle> {
-        let (available, existing_last_used) =
-            scan_book(&self.database, book_key, page_count)
+        let (mut available, existing_last_used) =
+            scan_book(&self.writer.storage.database, book_key, page_count)
                 .inspect_err(|error| {
                     tracing::warn!(%error, "thumb pack scan failed");
                 })
                 .ok()?;
+        {
+            let pending = self.writer.storage.pending.lock();
+            for (&(_, page), _) in
+                pending.range((book_key, 0)..=(book_key, usize::MAX))
+            {
+                if let Some(slot) = available.get_mut(page) {
+                    *slot = true;
+                }
+            }
+        }
         let warm = available.iter().filter(|&&hit| hit).count();
         tracing::debug!(warm, total = page_count, "thumb pack opened");
         let now_secs = now_unix_secs();
-        if let Some(last_used) = existing_last_used
-            && last_used != now_secs
-            && let Err(error) =
-                touch_book_last_used(&self.database, book_key, now_secs)
+        if existing_last_used
+            .is_some_and(|last_used| last_used != now_secs)
         {
-            tracing::debug!(%error, "thumb pack touch failed");
+            self.writer.send(ThumbEvent::Touch { book_key, now_secs });
         }
+        let available =
+            available.into_iter().map(AtomicBool::new).collect();
         Some(ThumbHandle {
-            database: Arc::clone(&self.database),
+            writer: Arc::clone(&self.writer),
             book_key,
-            state: Mutex::new(ThumbState {
-                available,
-                pending: BTreeMap::new(),
-                pruned_once: false,
-            }),
-            flush_lock: Mutex::new(()),
+            available,
         })
     }
 }
 
-struct ThumbState {
-    available: Vec<bool>,
-    pending: BTreeMap<usize, Arc<EncodedThumb>>,
-    pruned_once: bool,
-}
-
-impl ThumbState {
-    fn has(&self, page: usize) -> bool {
-        self.available.get(page).copied().unwrap_or(false)
-    }
-}
-
-/// Per-book view into [`ThumbStore`]. Lock order: `flush_lock` before `state`.
+/// Per-book view into [`ThumbStore`]; writes serialize through `cy-thumbs`.
 pub struct ThumbHandle {
-    database: Arc<Database>,
-    book_key: [u8; 16],
-    state: Mutex<ThumbState>,
-    flush_lock: Mutex<()>,
+    writer: Arc<ThumbWriter>,
+    book_key: BookKey,
+    available: Box<[AtomicBool]>,
 }
 
 impl ThumbHandle {
     pub fn has(&self, page: usize) -> bool {
-        self.state.lock().has(page)
+        self.available
+            .get(page)
+            .is_some_and(|slot| slot.load(Ordering::Acquire))
     }
 
     #[must_use = "decodes a fresh thumbnail without caching it"]
     pub fn load(&self, page: usize) -> Option<ThumbImage> {
-        let pending = {
-            let state = self.state.lock();
-            if let Some(pending) = state.pending.get(&page) {
-                Some(Arc::clone(pending))
-            } else if state.has(page) {
-                None
-            } else {
-                return None;
-            }
-        };
+        if !self.has(page) {
+            return None;
+        }
+        let pending = self
+            .writer
+            .storage
+            .pending
+            .lock()
+            .get(&(self.book_key, page))
+            .cloned();
         if let Some(pending) = pending {
             return resample::decode_thumb(
                 pending.page_dims,
@@ -174,7 +249,8 @@ impl ThumbHandle {
             .ok();
         }
         let page_u32 = u32::try_from(page).ok()?;
-        let read_transaction = self.database.begin_read().ok()?;
+        let read_transaction =
+            self.writer.storage.database.begin_read().ok()?;
         let table = read_transaction.open_table(THUMBS_TABLE).ok()?;
         let entry = table.get((self.book_key, page_u32)).ok()??;
         let (page_width, page_height, format_tag, webp) = entry.value();
@@ -187,79 +263,221 @@ impl ThumbHandle {
     }
 
     pub fn record(&self, page: usize, thumb: EncodedThumb) {
-        let mut state = self.state.lock();
-        let Some(is_available) = state.available.get_mut(page) else {
+        let Some(slot) = self.available.get(page) else {
             return;
         };
-        if *is_available {
+        if slot.load(Ordering::Acquire) {
             return;
         }
-        *is_available = true;
-        state.pending.insert(page, Arc::new(thumb));
-    }
-
-    pub fn flush_if_due(&self) {
-        if self.state.lock().pending.len() >= FLUSH_ENTRY_THRESHOLD {
-            self.flush();
+        let mut pending = self.writer.storage.pending.lock();
+        if slot.load(Ordering::Relaxed) {
+            return;
         }
+        pending.insert((self.book_key, page), Arc::new(thumb));
+        // Publish after insert so `has(page)` guarantees presence in RAM or redb.
+        slot.store(true, Ordering::Release);
+        drop(pending);
+        self.writer.send(ThumbEvent::Write);
     }
 
+    #[cfg(test)]
     pub fn flush(&self) {
-        if self.state.lock().pending.is_empty() {
-            return;
-        }
-        if let Err(error) =
-            self.flush_pending(now_unix_secs(), THUMB_PACK_CAP_BYTES)
-        {
-            tracing::warn!(%error, "thumb pack flush failed");
-        }
+        self.flush_with(now_unix_secs(), THUMB_PACK_CAP_BYTES);
     }
 
-    fn flush_pending(
-        &self,
-        now_secs: u64,
-        cap_bytes: u64,
-    ) -> Result<(), RedbError> {
-        use std::collections::btree_map::Entry;
+    #[cfg(test)]
+    fn flush_with(&self, now_secs: u64, cap_bytes: u64) {
+        let (done_sender, done_receiver) = crossbeam_channel::bounded(0);
+        self.writer.send(ThumbEvent::Flush {
+            now_secs,
+            cap_bytes,
+            done: done_sender,
+        });
+        let _flushed = done_receiver.recv();
+    }
+}
 
-        let _flush_guard = self.flush_lock.lock();
-        let (items, pruned_once): (Vec<(usize, Arc<EncodedThumb>)>, bool) = {
-            let state = self.state.lock();
-            if state.pending.is_empty() {
-                return Ok(());
+fn writer_loop(storage: &ThumbStorage, events: &Receiver<ThumbEvent>) {
+    use crossbeam_channel::RecvTimeoutError;
+
+    let mut touches: BTreeMap<BookKey, u64> = BTreeMap::new();
+    let mut pruned_books: HashSet<BookKey> = HashSet::new();
+    let mut writes_since_flush = 0_usize;
+    let mut deadline: Option<Instant> = None;
+
+    loop {
+        let event = if touches.is_empty() && writes_since_flush == 0 {
+            if let Ok(event) = events.recv() {
+                event
+            } else {
+                flush_pending(
+                    storage,
+                    &mut touches,
+                    &mut pruned_books,
+                    now_unix_secs(),
+                    THUMB_PACK_CAP_BYTES,
+                );
+                return;
             }
-            (
-                state
-                    .pending
-                    .iter()
-                    .map(|(&page, thumb)| (page, Arc::clone(thumb)))
-                    .collect(),
-                state.pruned_once,
-            )
+        } else {
+            let flush_deadline = *deadline
+                .get_or_insert_with(|| Instant::now() + FLUSH_IDLE_DELAY);
+            match events.recv_deadline(flush_deadline) {
+                Ok(event) => event,
+                Err(RecvTimeoutError::Timeout) => {
+                    flush_pending(
+                        storage,
+                        &mut touches,
+                        &mut pruned_books,
+                        now_unix_secs(),
+                        THUMB_PACK_CAP_BYTES,
+                    );
+                    writes_since_flush = 0;
+                    deadline = None;
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    flush_pending(
+                        storage,
+                        &mut touches,
+                        &mut pruned_books,
+                        now_unix_secs(),
+                        THUMB_PACK_CAP_BYTES,
+                    );
+                    return;
+                }
+            }
         };
 
-        let write_transaction = self.database.begin_write()?;
-        {
-            let mut books_table =
-                write_transaction.open_table(BOOKS_TABLE)?;
-            let mut thumbs_table =
-                write_transaction.open_table(THUMBS_TABLE)?;
+        match event {
+            ThumbEvent::Touch { book_key, now_secs } => {
+                touches.insert(book_key, now_secs);
+            }
+            ThumbEvent::Write => {
+                writes_since_flush = writes_since_flush.saturating_add(1);
+                if writes_since_flush >= FLUSH_ENTRY_THRESHOLD {
+                    flush_pending(
+                        storage,
+                        &mut touches,
+                        &mut pruned_books,
+                        now_unix_secs(),
+                        THUMB_PACK_CAP_BYTES,
+                    );
+                    writes_since_flush = 0;
+                    deadline = None;
+                }
+            }
+            #[cfg(test)]
+            ThumbEvent::Flush {
+                now_secs,
+                cap_bytes,
+                done,
+            } => {
+                flush_pending(
+                    storage,
+                    &mut touches,
+                    &mut pruned_books,
+                    now_secs,
+                    cap_bytes,
+                );
+                writes_since_flush = 0;
+                deadline = None;
+                drop(done);
+            }
+        }
+    }
+}
 
+fn flush_pending(
+    storage: &ThumbStorage,
+    touches: &mut BTreeMap<BookKey, u64>,
+    pruned_books: &mut HashSet<BookKey>,
+    now_secs: u64,
+    cap_bytes: u64,
+) {
+    use std::collections::btree_map::Entry;
+    use std::mem;
+
+    let items: Vec<PendingItem> = storage
+        .pending
+        .lock()
+        .iter()
+        .map(|(&key, thumb)| (key, Arc::clone(thumb)))
+        .collect();
+    let pending_touches = mem::take(touches);
+    if items.is_empty() && pending_touches.is_empty() {
+        return;
+    }
+    if let Err(error) = commit_pending(
+        &storage.database,
+        &pending_touches,
+        &items,
+        pruned_books,
+        now_secs,
+        cap_bytes,
+    ) {
+        tracing::warn!(%error, "thumb pack flush failed");
+        return;
+    }
+    let mut pending = storage.pending.lock();
+    for (key, thumb) in items {
+        if let Entry::Occupied(entry) = pending.entry(key)
+            && Arc::ptr_eq(entry.get(), &thumb)
+        {
+            entry.remove();
+        }
+    }
+}
+
+fn commit_pending(
+    database: &Database,
+    touches: &BTreeMap<BookKey, u64>,
+    items: &[PendingItem],
+    pruned_books: &mut HashSet<BookKey>,
+    now_secs: u64,
+    cap_bytes: u64,
+) -> Result<(), RedbError> {
+    let mut newly_pruned = Vec::new();
+    let write_transaction = database.begin_write()?;
+    {
+        let mut books_table = write_transaction.open_table(BOOKS_TABLE)?;
+        let mut thumbs_table =
+            write_transaction.open_table(THUMBS_TABLE)?;
+
+        for (&book_key, &touch_secs) in touches {
+            let existing =
+                books_table.get(book_key)?.map(|guard| guard.value());
+            if let Some((last_used, total_bytes)) = existing
+                && last_used != touch_secs
+            {
+                books_table.insert(book_key, (touch_secs, total_bytes))?;
+            }
+        }
+
+        let force_prune = cap_bytes != THUMB_PACK_CAP_BYTES;
+        for book_items in
+            items.chunk_by(|((left_book, _), _), ((right_book, _), _)| {
+                left_book == right_book
+            })
+        {
+            let Some(&((book_key, _), _)) = book_items.first() else {
+                continue;
+            };
             let mut book_bytes =
-                books_table.get(self.book_key)?.map_or(0, |existing| {
+                books_table.get(book_key)?.map_or(0, |existing| {
                     let (_last_used_secs, existing_bytes) =
                         existing.value();
                     existing_bytes
                 });
 
-            for (page, thumb) in &items {
+            for ((_, page), thumb) in book_items {
                 let Ok(page_u32) = u32::try_from(*page) else {
                     continue;
                 };
                 let new_bytes = thumb.webp.len() as u64;
                 let previous_bytes = thumbs_table
                     .insert(
-                        (self.book_key, page_u32),
+                        (book_key, page_u32),
                         (
                             thumb.page_dims.0,
                             thumb.page_dims.1,
@@ -276,36 +494,22 @@ impl ThumbHandle {
                     .saturating_sub(previous_bytes);
             }
 
-            books_table.insert(self.book_key, (now_secs, book_bytes))?;
+            books_table.insert(book_key, (now_secs, book_bytes))?;
 
-            if !pruned_once {
+            if force_prune || !pruned_books.contains(&book_key) {
                 prune_old_books(
                     &mut books_table,
                     &mut thumbs_table,
-                    self.book_key,
+                    book_key,
                     cap_bytes,
                 )?;
+                newly_pruned.push(book_key);
             }
         }
-        write_transaction.commit()?;
-
-        let mut state = self.state.lock();
-        state.pruned_once = true;
-        for (page, thumb) in items {
-            if let Entry::Occupied(entry) = state.pending.entry(page)
-                && Arc::ptr_eq(entry.get(), &thumb)
-            {
-                entry.remove();
-            }
-        }
-        Ok(())
     }
-}
-
-impl Drop for ThumbHandle {
-    fn drop(&mut self) {
-        self.flush();
-    }
+    write_transaction.commit()?;
+    pruned_books.extend(newly_pruned);
+    Ok(())
 }
 
 fn open_or_recreate(path: &Path) -> Option<Database> {
@@ -440,30 +644,6 @@ const fn book_thumb_range(
     book_key: [u8; 16],
 ) -> RangeInclusive<([u8; 16], u32)> {
     (book_key, 0)..=(book_key, u32::MAX)
-}
-
-fn touch_book_last_used(
-    database: &Database,
-    book_key: [u8; 16],
-    now_secs: u64,
-) -> Result<(), RedbError> {
-    let write_transaction = database.begin_write()?;
-    let mut updated = false;
-    {
-        let mut books_table = write_transaction.open_table(BOOKS_TABLE)?;
-        let existing =
-            books_table.get(book_key)?.map(|guard| guard.value());
-        if let Some((last_used, total_bytes)) = existing
-            && last_used != now_secs
-        {
-            books_table.insert(book_key, (now_secs, total_bytes))?;
-            updated = true;
-        }
-    }
-    if updated {
-        write_transaction.commit()?;
-    }
-    Ok(())
 }
 
 fn prune_old_books(
@@ -682,8 +862,7 @@ mod tests {
         pack.record(0, thumb_b);
         assert!(pack.has(0));
         assert_eq!(pack.load(0), Some(expected_a.clone()));
-        pack.flush_pending(2, THUMB_PACK_CAP_BYTES)
-            .expect("flush pack");
+        pack.flush_with(2, THUMB_PACK_CAP_BYTES);
         assert_eq!(pack.load(0), Some(expected_a));
         assert!(pack.load(1).is_none());
 
@@ -702,9 +881,7 @@ mod tests {
             .open_book_with_key(middle_key, 4)
             .expect("middle pack");
         middle_pack.record(1, thumb_b);
-        middle_pack
-            .flush_pending(1, THUMB_PACK_CAP_BYTES)
-            .expect("flush middle");
+        middle_pack.flush_with(1, THUMB_PACK_CAP_BYTES);
         drop(middle_pack);
 
         let reopened = store
@@ -727,7 +904,7 @@ mod tests {
         for &page in pages {
             pack.record(page, thumb.clone());
         }
-        pack.flush_pending(now_secs, cap_bytes).expect("flush pack");
+        pack.flush_with(now_secs, cap_bytes);
     }
 
     #[test]
@@ -869,5 +1046,30 @@ mod tests {
             .open_book(book_dir.path(), false, &names)
             .expect("second handle");
         assert!(!second_handle.has(0));
+    }
+
+    #[test]
+    fn dropping_handle_and_store_persists_recorded_thumbs() {
+        let (_dir, root, store) = open_temp_store();
+        let (thumb, expected) = sample_thumb(16, 12);
+        let key = [0x44; 16];
+
+        let handle = store.open_book_with_key(key, 4).expect("book pack");
+        handle.record(1, thumb);
+        let warm_reopen =
+            store.open_book_with_key(key, 4).expect("warm reopen");
+        assert!(warm_reopen.has(1));
+        assert_eq!(warm_reopen.load(1), Some(expected.clone()));
+        drop(warm_reopen);
+        drop(handle);
+        drop(store);
+
+        let reopened_store =
+            ThumbStore::open_at(&root).expect("reopened store");
+        let reopened = reopened_store
+            .open_book_with_key(key, 4)
+            .expect("reopened pack");
+        assert!(reopened.has(1));
+        assert_eq!(reopened.load(1), Some(expected));
     }
 }

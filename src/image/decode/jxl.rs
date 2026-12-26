@@ -164,8 +164,8 @@ fn canceled_error() -> JxlError {
     JxlError::IOError(Error::new(ErrorKind::Interrupted, "canceled"))
 }
 
-/// Scoped-thread runner. A failing task fails the whole run, which is
-/// how the crate's driver expects a broken codestream to be reported.
+/// `rayon`-backed runner. A failing task fails the whole run and signals
+/// peer workers to stop pulling new tasks.
 struct Pool<'cancel> {
     threads: usize,
     cancel: &'cancel AtomicBool,
@@ -177,47 +177,7 @@ impl JxlParallelRunner for Pool<'_> {
         num: usize,
         fun: &JxlParallelRunnerFun<'_>,
     ) -> JxlResult<()> {
-        use std::sync::OnceLock;
-        use std::thread;
-
-        if self.cancel.load(Ordering::Relaxed) {
-            return Err(canceled_error());
-        }
-        let thread_count = self.threads.min(num);
-        if thread_count <= 1 {
-            for task_index in 0..num {
-                if self.cancel.load(Ordering::Relaxed) {
-                    return Err(canceled_error());
-                }
-                fun(task_index)?;
-            }
-            return Ok(());
-        }
-        let tasks_per_thread = num.div_ceil(thread_count);
-        let failure: OnceLock<JxlError> = OnceLock::new();
-        let cancel = self.cancel;
-        let run_chunk = |thread_index: usize| {
-            for task_index in thread_index * tasks_per_thread
-                ..((thread_index + 1) * tasks_per_thread).min(num)
-            {
-                if cancel.load(Ordering::Relaxed) {
-                    failure.get_or_init(canceled_error);
-                    break;
-                }
-                if let Err(task_error) = fun(task_index) {
-                    // The first failure wins; a later one has nothing to add.
-                    failure.get_or_init(|| task_error);
-                    break;
-                }
-            }
-        };
-        thread::scope(|scope| {
-            for thread_index in 1..thread_count {
-                scope.spawn(move || run_chunk(thread_index));
-            }
-            run_chunk(0);
-        });
-        failure.into_inner().map_or(Ok(()), Err)
+        self.run_ordered(num, Some(self.threads), fun)
     }
 
     fn run_ordered(
@@ -228,11 +188,15 @@ impl JxlParallelRunner for Pool<'_> {
     ) -> JxlResult<()> {
         use std::sync::atomic::AtomicUsize;
 
-        let max_threads = max_threads
-            .unwrap_or(usize::MAX)
-            .min(self.num_threads())
-            .min(num);
-        if max_threads <= 1 {
+        use rayon::prelude::IntoParallelIterator as _;
+        use rayon::prelude::ParallelIterator as _;
+
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(canceled_error());
+        }
+        let worker_count =
+            max_threads.unwrap_or(usize::MAX).min(self.threads).min(num);
+        if worker_count <= 1 {
             for task_index in 0..num {
                 if self.cancel.load(Ordering::Relaxed) {
                     return Err(canceled_error());
@@ -243,15 +207,22 @@ impl JxlParallelRunner for Pool<'_> {
         }
         let next_index = AtomicUsize::new(0);
         let cancel = self.cancel;
-        self.run(max_threads, &|_| loop {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(canceled_error());
+        (0..worker_count).into_par_iter().try_for_each(|_| {
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(canceled_error());
+                }
+                let task_index =
+                    next_index.fetch_add(1, Ordering::Relaxed);
+                if task_index >= num {
+                    return Ok(());
+                }
+                if let Err(task_error) = fun(task_index) {
+                    // Exhaust the shared counter so peer workers stop pulling tasks.
+                    next_index.store(num, Ordering::Relaxed);
+                    return Err(task_error);
+                }
             }
-            let task_index = next_index.fetch_add(1, Ordering::Relaxed);
-            if task_index >= num {
-                return Ok(());
-            }
-            fun(task_index)?;
         })
     }
 

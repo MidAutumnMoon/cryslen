@@ -1,12 +1,12 @@
-//! Self-paced animated frame playback feeding `Role::Page` via a 1-frame mailbox.
+//! Self-paced animated frame playback feeding `Role::Page` via a 1-frame channel.
 
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
 
-use parking_lot::Condvar;
-use parking_lot::Mutex;
+use crossbeam_channel::Receiver;
+use crossbeam_channel::Sender;
 
 use crate::book::source::Source;
 use crate::image::pixels::Image;
@@ -28,59 +28,28 @@ fn next_due(due: Instant, now: Instant, delay: Duration) -> Instant {
     if now >= next { now + delay } else { next }
 }
 
-struct MailboxState {
-    frame: Option<Image>,
-    stopped: bool,
+struct SeatChannels {
+    frames: Receiver<Image>,
+    _stop_signal: Sender<()>,
 }
 
-struct Mailbox {
-    state: Mutex<MailboxState>,
-    condvar: Condvar,
-}
+fn publish_at(
+    frame: Image,
+    due: Instant,
+    frames: &Sender<Image>,
+    stop: &Receiver<()>,
+) -> bool {
+    use crossbeam_channel::RecvTimeoutError;
 
-impl Mailbox {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(MailboxState {
-                frame: None,
-                stopped: false,
-            }),
-            condvar: Condvar::new(),
-        }
-    }
-
-    fn stop(&self) {
-        self.state.lock().stopped = true;
-        self.condvar.notify_all();
-    }
-
-    fn take(&self) -> Option<Image> {
-        let frame = self.state.lock().frame.take();
-        if frame.is_some() {
-            self.condvar.notify_one();
-        }
-        frame
-    }
-
-    fn publish_at(&self, frame: Image, due: Instant) -> bool {
-        let mut state = self.state.lock();
-        while !state.stopped && Instant::now() < due {
-            self.condvar.wait_until(&mut state, due);
-        }
-        while !state.stopped && state.frame.is_some() {
-            self.condvar.wait(&mut state);
-        }
-        if state.stopped {
-            return false;
-        }
-        state.frame = Some(frame);
-        true
+    match stop.recv_deadline(due) {
+        Err(RecvTimeoutError::Timeout) => frames.send(frame).is_ok(),
+        Ok(()) | Err(RecvTimeoutError::Disconnected) => false,
     }
 }
 
 struct SeatPlayer {
     page: usize,
-    mailbox: Arc<Mailbox>,
+    channels: Option<SeatChannels>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -93,8 +62,11 @@ impl SeatPlayer {
     ) -> Self {
         use std::thread::Builder;
 
-        let mailbox = Arc::new(Mailbox::new());
-        let worker_mailbox = Arc::clone(&mailbox);
+        const QUEUED_FRAME_CAPACITY: usize = 1;
+
+        let (frame_sender, frame_receiver) =
+            crossbeam_channel::bounded(QUEUED_FRAME_CAPACITY);
+        let (stop_sender, stop_receiver) = crossbeam_channel::bounded(0);
         let worker = Builder::new()
             .name(String::from("cy-anim"))
             .spawn(move || {
@@ -102,7 +74,8 @@ impl SeatPlayer {
                     page,
                     &source,
                     max_texture_edge,
-                    &worker_mailbox,
+                    &frame_sender,
+                    &stop_receiver,
                     &*wake,
                 );
             })
@@ -110,17 +83,19 @@ impl SeatPlayer {
                 tracing::warn!(page, %error, "could not spawn playback worker");
             })
             .ok();
+        let channels = worker.is_some().then_some(SeatChannels {
+            frames: frame_receiver,
+            _stop_signal: stop_sender,
+        });
         Self {
             page,
-            mailbox,
+            channels,
             worker,
         }
     }
-}
 
-impl Drop for SeatPlayer {
-    fn drop(&mut self) {
-        self.mailbox.stop();
+    fn take(&self) -> Option<Image> {
+        self.channels.as_ref()?.frames.try_recv().ok()
     }
 }
 
@@ -190,7 +165,7 @@ impl Playback {
 
         let mut uploaded_any = false;
         for seat in self.seats.iter().flatten() {
-            if let Some(image) = seat.mailbox.take() {
+            if let Some(image) = seat.take() {
                 upload(seat.page, &image);
                 uploaded_any = true;
             }
@@ -206,8 +181,8 @@ impl Playback {
     }
 
     pub fn stop_and_join(&mut self) {
-        for seat in self.seats.iter().flatten() {
-            seat.mailbox.stop();
+        for seat in self.seats.iter_mut().flatten() {
+            seat.channels = None;
         }
         for seat in self.seats.iter_mut().flatten() {
             if let Some(handle) = seat.worker.take()
@@ -227,7 +202,8 @@ fn run_worker(
     page: usize,
     source: &Source,
     max_texture_edge: u32,
-    mailbox: &Mailbox,
+    frames: &Sender<Image>,
+    stop: &Receiver<()>,
     wake: &dyn Fn(),
 ) {
     use super::unwind;
@@ -264,7 +240,7 @@ fn run_worker(
                     return false;
                 }
             };
-            if !mailbox.publish_at(frame_image, due) {
+            if !publish_at(frame_image, due, frames, stop) {
                 return false;
             }
             due = next_due(due, Instant::now(), delay);
@@ -368,7 +344,9 @@ mod tests {
                     let has_queued_frame =
                         |seats: &[Option<SeatPlayer>; 2]| {
                             seats[0].as_ref().is_some_and(|seat| {
-                                seat.mailbox.state.lock().frame.is_some()
+                                seat.channels.as_ref().is_some_and(
+                                    |channels| !channels.frames.is_empty(),
+                                )
                             })
                         };
                     testkit::eventually(

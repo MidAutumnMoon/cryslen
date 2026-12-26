@@ -18,7 +18,6 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
 use eros::ErrorUnion;
-use parking_lot::Mutex;
 
 use crate::book::catalog::PageNames;
 use crate::book::order;
@@ -91,20 +90,41 @@ impl<Reader: Read + Seek> Seek for SeekBufReader<Reader> {
     }
 }
 
-struct CancellableRead<'cancel, Reader: ?Sized> {
+pub(super) struct CancellableRead<'cancel, Reader: ?Sized> {
     inner: &'cancel mut Reader,
     cancel: &'cancel AtomicBool,
 }
 
-impl<Reader: Read + ?Sized> Read for CancellableRead<'_, Reader> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+impl<'cancel, Reader: ?Sized> CancellableRead<'cancel, Reader> {
+    pub(super) const fn new(
+        inner: &'cancel mut Reader,
+        cancel: &'cancel AtomicBool,
+    ) -> Self {
+        Self { inner, cancel }
+    }
+
+    fn check_canceled(&self) -> io::Result<()> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(io::Error::new(
                 ErrorKind::Interrupted,
                 "canceled",
             ));
         }
+        Ok(())
+    }
+}
+
+impl<Reader: Read + ?Sized> Read for CancellableRead<'_, Reader> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.check_canceled()?;
         self.inner.read(buf)
+    }
+}
+
+impl<Reader: Seek + ?Sized> Seek for CancellableRead<'_, Reader> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.check_canceled()?;
+        self.inner.seek(pos)
     }
 }
 
@@ -113,7 +133,7 @@ pub type ReadyHook = Arc<dyn Fn() + Send + Sync>;
 
 pub struct ArchiveSlots {
     slots: Box<[OnceLock<SlotValue>]>,
-    on_ready: Mutex<Option<ReadyHook>>,
+    on_ready: Option<ReadyHook>,
     cancel: Arc<AtomicBool>,
     resident_bytes: AtomicU64,
 }
@@ -127,13 +147,13 @@ impl Debug for ArchiveSlots {
 }
 
 impl ArchiveSlots {
-    pub fn new(count: usize) -> Self {
+    pub fn new(count: usize, on_ready: Option<ReadyHook>) -> Self {
         use std::iter;
 
         let slots = iter::repeat_with(OnceLock::new).take(count).collect();
         Self {
             slots,
-            on_ready: Mutex::new(None),
+            on_ready,
             cancel: Arc::new(AtomicBool::new(false)),
             resident_bytes: AtomicU64::new(0),
         }
@@ -157,13 +177,8 @@ impl ArchiveSlots {
             .is_none_or(|slot| slot.get().is_some())
     }
 
-    pub fn set_on_ready(&self, hook: Option<ReadyHook>) {
-        *self.on_ready.lock() = hook;
-    }
-
     fn notify_ready(&self) {
-        let hook = self.on_ready.lock().clone();
-        if let Some(hook) = hook {
+        if let Some(hook) = &self.on_ready {
             hook();
         }
     }
@@ -212,9 +227,12 @@ impl ArchiveSlots {
     }
 }
 
+type MaterializeBody =
+    Box<dyn FnOnce(&Arc<ArchiveSlots>) -> eros::Result<()> + Send>;
+
 pub struct PreparedArchive {
     names: PageNames,
-    start: Box<dyn FnOnce() -> Arc<ArchiveSlots> + Send>,
+    body: MaterializeBody,
 }
 
 impl PreparedArchive {
@@ -224,14 +242,9 @@ impl PreparedArchive {
         + Send
         + 'static,
     ) -> Self {
-        let slots = Arc::new(ArchiveSlots::new(names.len()));
-        let start_slots = Arc::clone(&slots);
         Self {
             names,
-            start: Box::new(move || {
-                spawn_materialize(&start_slots, body);
-                slots
-            }),
+            body: Box::new(body),
         }
     }
 
@@ -239,8 +252,14 @@ impl PreparedArchive {
         &self.names
     }
 
-    pub fn start(self) -> Arc<ArchiveSlots> {
-        (self.start)()
+    pub fn start(
+        self,
+        on_ready: Option<ReadyHook>,
+    ) -> (PageNames, Arc<ArchiveSlots>) {
+        let slots =
+            Arc::new(ArchiveSlots::new(self.names.len(), on_ready));
+        spawn_materialize(&slots, self.body);
+        (self.names, slots)
     }
 }
 
@@ -447,7 +466,7 @@ mod tests {
         let good_ptr = good.as_ptr();
         let bad = failed_page("bad page");
         let fatal = failed_page("stream broke");
-        let slots = ArchiveSlots::new(3);
+        let slots = ArchiveSlots::new(3, None);
         slots.fill(0, Ok(good));
         slots.fill(1, Err(Arc::clone(&bad)));
         slots.finish(Err(Arc::clone(&fatal)));
@@ -461,7 +480,7 @@ mod tests {
             matches!(slots.get(2), Err(error) if Arc::ptr_eq(&error, &fatal))
         );
 
-        let whole = ArchiveSlots::new(2);
+        let whole = ArchiveSlots::new(2, None);
         whole.fill(0, Ok(b"a".as_slice().into()));
         whole.finish(Ok(()));
         let missed = whole.get(1).expect_err("missed slot must fail");
@@ -470,7 +489,7 @@ mod tests {
 
     #[test]
     fn a_panicking_materializer_answers_unfilled_pages() {
-        let slots = Arc::new(ArchiveSlots::new(2));
+        let slots = Arc::new(ArchiveSlots::new(2, None));
         spawn_materialize(&slots, |slots| {
             slots.fill(0, Ok(b"a".as_slice().into()));
             panic!("boom");
@@ -486,7 +505,7 @@ mod tests {
     fn archive_slots_serve_filled_pages_before_pass_ends() {
         use std::sync::mpsc;
 
-        let slots = Arc::new(ArchiveSlots::new(2));
+        let slots = Arc::new(ArchiveSlots::new(2, None));
         let (release_sender, release_receiver) = mpsc::channel();
         spawn_materialize(&slots, move |slots| {
             slots.fill(0, Ok(b"first".as_slice().into()));

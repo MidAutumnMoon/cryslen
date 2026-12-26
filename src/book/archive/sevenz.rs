@@ -68,14 +68,18 @@ pub fn prepare(
                 break;
             }
             let mut remaining_pages = planned.page_count.get();
+            let mut cancellable_reader = unpack::CancellableRead::new(
+                &mut reader,
+                archive_slots.cancel_flag(),
+            );
             let decoder = BlockDecoder::new(
                 BLOCK_DECODER_THREADS,
                 planned.index,
                 &archive,
                 &unpack_password,
-                &mut reader,
+                &mut cancellable_reader,
             );
-            decoder.for_each_entries(&mut |entry, data| {
+            match decoder.for_each_entries(&mut |entry, data| {
                 if archive_slots.is_canceled() {
                     return Ok(false);
                 }
@@ -95,7 +99,11 @@ pub fn prepare(
                     remaining_pages = remaining_pages.saturating_sub(1);
                 }
                 Ok(remaining_pages > 0 && !archive_slots.is_canceled())
-            })?;
+            }) {
+                Ok(_) => {}
+                Err(_) if archive_slots.is_canceled() => break,
+                Err(error) => return Err(error.into()),
+            }
         }
         Ok(())
     }))

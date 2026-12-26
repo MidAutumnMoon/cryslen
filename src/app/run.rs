@@ -33,7 +33,6 @@ use crate::book::catalog::PageNames;
 use crate::book::loader::DecodePool;
 use crate::book::loader::PageEvent;
 use crate::book::playback::Playback;
-use crate::book::source::PreparedBook;
 use crate::book::source::Source;
 use crate::book::thumbs::ThumbHandle;
 use crate::book::thumbs::ThumbStore;
@@ -113,74 +112,20 @@ struct LoadedBook {
     path: PathBuf,
     book_name: Option<String>,
     source: Arc<Source>,
-    thumb_handle: Option<Arc<ThumbHandle>>,
     reading: Reading,
-    loader: DecodePool,
     playback: Playback,
     jump: Option<JumpPrompt>,
+    thumb_handle: Option<Arc<ThumbHandle>>,
 }
 
 impl LoadedBook {
-    fn open(
-        path: PathBuf,
-        land_on: Option<&str>,
-        prepared: PreparedBook,
-        book_thumbs: Option<ThumbHandle>,
-        max_texture_edge: u32,
-        previous_view: Option<(ReadingMode, FitMode)>,
-        wake: &Arc<dyn Fn() + Send + Sync>,
-    ) -> Self {
-        let is_archive = prepared.is_archive();
-        let (mode, fit_mode) = previous_view.unwrap_or_else(|| {
-            let mode = if is_archive {
-                ReadingMode::Manga
-            } else {
-                ReadingMode::Normal
-            };
-            (mode, FitMode::default())
-        });
-        let book_name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned());
-        let source = Arc::new(prepared.start());
-        let thumb_handle = book_thumbs.map(Arc::new);
-        let (reading, initial_plan) =
-            Reading::open(source.names(), land_on, mode, fit_mode);
-        let loader = DecodePool::start(
-            Arc::clone(&source),
-            thumb_handle.clone(),
-            max_texture_edge,
-            initial_plan,
-            Arc::clone(wake),
-        );
-        tracing::debug!(
-            path = %path.display(),
-            count = reading.page_count().get(),
-            "book adopted"
-        );
-        let playback = Playback::new(
-            Arc::clone(&source),
-            max_texture_edge,
-            Arc::clone(wake),
-        );
-        Self {
-            path,
-            book_name,
-            source,
-            thumb_handle,
-            reading,
-            loader,
-            playback,
-            jump: None,
-        }
-    }
-
     fn sibling(&self, direction: Direction) -> Option<PathBuf> {
         catalog::sibling(&self.path, self.source.is_archive(), direction)
     }
 
     fn reconcile(
         &mut self,
+        decoder: &DecodePool,
         pages: &mut PageRenderer,
         is_skimming: bool,
         now: Instant,
@@ -190,7 +135,7 @@ impl LoadedBook {
         pages
             .cache_mut()
             .retain(|page, role| self.reading.retains(page, role));
-        for event in self.loader.drain() {
+        for event in decoder.drain() {
             match event {
                 PageEvent::Ready { page, image } => {
                     if !self.reading.retains(page, Role::Page) {
@@ -246,7 +191,7 @@ impl LoadedBook {
             needs_redraw = true;
         }
         if let Some(plan) = view_step.next_plan {
-            self.loader.set_work(plan);
+            decoder.set_work(plan);
         }
 
         if self.playback.step(view_step.playback_pages, |page, image| {
@@ -284,12 +229,6 @@ impl LoadedBook {
             cache,
         );
         (quads, status)
-    }
-
-    fn stop_and_join(mut self) {
-        self.loader.stop();
-        self.playback.stop_and_join();
-        self.loader.stop_and_join();
     }
 }
 
@@ -332,6 +271,7 @@ pub struct App {
     opening_label: OpeningLabel,
     wake: Arc<dyn Fn() + Send + Sync>,
     window: Option<Window>,
+    decoder: Option<DecodePool>,
     thumb_store: Option<ThumbStore>,
     book: Option<Box<LoadedBook>>,
     open_fault: Option<String>,
@@ -361,6 +301,7 @@ impl App {
             opening_label,
             wake,
             window: None,
+            decoder: None,
             thumb_store: None,
             book: None,
             open_fault: None,
@@ -390,6 +331,9 @@ impl App {
         else {
             return;
         };
+        if self.decoder.is_none() {
+            return;
+        }
         let reclaimable_bytes = self
             .book
             .as_deref()
@@ -412,20 +356,53 @@ impl App {
         if let Some(window) = &mut self.window {
             window.pages_mut().cache_mut().clear();
         }
-
-        let loaded = LoadedBook::open(
-            path,
-            land_on,
-            prepared,
-            book_thumbs,
-            max_texture_edge,
-            previous_view,
-            &self.wake,
+        let Some(decoder) = self.decoder.as_mut() else {
+            return;
+        };
+        let is_archive = prepared.is_archive();
+        let (mode, fit_mode) = previous_view.unwrap_or_else(|| {
+            let mode = if is_archive {
+                ReadingMode::Manga
+            } else {
+                ReadingMode::Normal
+            };
+            (mode, FitMode::default())
+        });
+        let book_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        let source = Arc::new(prepared.start(Some(decoder.ready_hook())));
+        let thumb_handle = book_thumbs.map(Arc::new);
+        let (reading, initial_plan) =
+            Reading::open(source.names(), land_on, mode, fit_mode);
+        decoder.set_book(
+            Arc::clone(&source),
+            thumb_handle.clone(),
+            initial_plan,
         );
+        tracing::debug!(
+            path = %path.display(),
+            count = reading.page_count().get(),
+            "book adopted"
+        );
+        let playback = Playback::new(
+            Arc::clone(&source),
+            max_texture_edge,
+            Arc::clone(&self.wake),
+        );
+        let loaded_book = LoadedBook {
+            path,
+            book_name,
+            source,
+            reading,
+            playback,
+            jump: None,
+            thumb_handle,
+        };
         self.open_fault = None;
         self.skimming_turn_keys.clear();
         self.set_dragging(false);
-        self.book = Some(Box::new(loaded));
+        self.book = Some(Box::new(loaded_book));
         self.needs_redraw = true;
     }
 
@@ -546,17 +523,21 @@ impl App {
         let Self {
             book,
             window,
+            decoder,
             skimming_turn_keys,
             needs_redraw,
             ..
         } = self;
-        let Some(window) = window.as_mut() else {
+        let (Some(window), Some(decoder)) =
+            (window.as_mut(), decoder.as_ref())
+        else {
             return;
         };
         let is_skimming = !skimming_turn_keys.is_empty();
 
         let deadline = book.as_mut().and_then(|loaded_book| {
             let step = loaded_book.reconcile(
+                decoder,
                 window.pages_mut(),
                 is_skimming,
                 now,
@@ -798,7 +779,18 @@ impl ApplicationHandler<Wake> for App {
                 return;
             }
         };
+        let decoder = match DecodePool::new(
+            window.max_texture_edge(),
+            Arc::clone(&self.wake),
+        ) {
+            Ok(decoder) => decoder,
+            Err(error) => {
+                self.fail(error, event_loop);
+                return;
+            }
+        };
         self.thumb_store = ThumbStore::open();
+        self.decoder = Some(decoder);
         self.window = Some(window);
         self.needs_redraw = true;
         if let Some((path, land_on)) = self.initial_open.take() {
@@ -814,9 +806,13 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(book) = self.book.take() {
-            book.stop_and_join();
+        if let Some(mut book) = self.book.take() {
+            book.playback.stop_and_join();
         }
+        if let Some(decoder) = self.decoder.take() {
+            decoder.stop_and_join();
+        }
+        self.thumb_store = None;
         self.window = None;
     }
 

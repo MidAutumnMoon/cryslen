@@ -9,13 +9,13 @@
 ## Thumb store
 
 - One shared `redb` database of lossy WebP thumbnails at `$XDG_CACHE_HOME/cryslen/thumbs-v1.redb` (`src/book/thumbs.rs`), opened once per `App` as `ThumbStore` with per-book `ThumbHandle` instances.
-- Safe across concurrent `cy` windows (`MultiWriter`), recreates on corruption or schema/table mismatch, tracks page presence in RAM so warm opens skip payload reads, flushes asynchronously via MVCC outside the handle mutex, and prunes oldest books by LRU.
+- Safe across concurrent `cy` windows (`MultiWriter`), recreates on corruption or schema/table mismatch, tracks page presence in RAM so warm opens skip payload reads, serializes all writes and LRU pruning through one app-lived `cy-thumbs` thread while reads use `redb` MVCC directly.
 - Directory `book_key` hashes per-entry `(len, mtime)` alongside archive `(len, mtime)` so edits invalidate stale cached thumbnails.
 
 ## Decode pool (`src/book/loader.rs`)
 
-- In-process worker pool (`DecodePool`) over a strict 3-tier `WorkPlan`: `current` preempts `lookahead`, which preempts background `thumb_anchor` warmup. `Current` scales across CPU threads; `lookahead` and `thumb` decode single-threaded per worker.
-- Preemption cancels lower-tier decodes cooperatively (`src/image/decode/jxl.rs`), leaving canceled JXL pages unfaulted. Finished decodes still publish if in plan and record missing thumbs, deferring `redb` flushes on `current` or canceled jobs; workers purge mimalloc arenas and flush dirty thumbs on exit.
+- App-lived event-driven scheduler (`DecodePool`) dispatching onto one shared `rayon::ThreadPool` over a strict 3-tier `WorkPlan`: `current` preempts `lookahead`, which preempts background `thumb_anchor` warmup. `Current` scales across CPU threads; `lookahead` and `thumb` decode single-threaded per job.
+- Preemption cancels lower-tier decodes cooperatively (`src/image/decode/jxl.rs`), leaving canceled JXL pages unfaulted. Finished decodes still publish if in plan and hand missing thumbs off to `cy-thumbs`; book switches trigger non-blocking mimalloc arena purges across the pool.
 - Decoded pages clamp to `MAX_TEXTURE_SIZE` (`resample::clamp_to_max_edge`) and publish directly to `Role::Page`; `Thumb` generation derives off the critical path via `resample::derive_thumb`.
 
 ## Presentation and input

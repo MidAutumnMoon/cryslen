@@ -1,4 +1,5 @@
-//! In-process 3-tier decode pool (`Current > Lookahead > Thumb`).
+//! App-lived 3-tier decode scheduler (`Current > Lookahead > Thumb`)
+//! running page jobs and JXL decode tasks on one `rayon::ThreadPool`.
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
@@ -6,17 +7,16 @@ use std::fmt::Display;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
-use std::thread::JoinHandle;
 use std::time::Instant;
 
 use crossbeam_channel::Receiver;
 use crossbeam_channel::Sender;
-use parking_lot::Condvar;
 use parking_lot::Mutex;
+use rayon::ThreadPool;
 
+use crate::book::archive::unpack::ReadyHook;
 use crate::book::catalog::Direction;
 use crate::book::source::Source;
 use crate::book::thumbs::ThumbHandle;
@@ -24,6 +24,7 @@ use crate::image::pixels::Image;
 
 const DEFAULT_CPU_THREADS: usize = 2;
 const BACKGROUND_DECODE_THREADS: usize = 1;
+const MAX_POOL_THREADS: usize = 16;
 
 const THUMB_WARM_AHEAD_PAGES: usize = 256;
 const THUMB_WARM_BEHIND_PAGES: usize = 32;
@@ -48,70 +49,118 @@ pub enum PageEvent {
 }
 
 pub struct DecodePool {
-    shared: Arc<Shared>,
+    scheduler: Arc<Scheduler>,
     events: Receiver<PageEvent>,
-    workers: Vec<JoinHandle<()>>,
 }
 
 impl DecodePool {
-    pub fn start(
-        source: Arc<Source>,
-        thumbs: Option<Arc<ThumbHandle>>,
+    pub fn new(
         max_texture_edge: u32,
-        initial_plan: WorkPlan,
         wake: Arc<dyn Fn() + Send + Sync>,
-    ) -> Self {
-        use std::thread::Builder;
+    ) -> eros::Result<Self> {
+        use rayon::ThreadPoolBuilder;
 
-        let budget = ThreadBudget::for_cpus(available_parallelism());
-        let worker_count = budget.worker_count();
-        let (event_sender, events) = crossbeam_channel::unbounded();
-        let on_ready_source = Arc::clone(&source);
-        let shared = Arc::new(Shared {
-            source,
-            thumbs,
+        use super::unwind;
+
+        let cpu_threads = available_parallelism();
+        let budget = ThreadBudget::for_cpus(cpu_threads);
+        let pool_threads = cpu_threads.get().clamp(1, MAX_POOL_THREADS);
+        let pool = ThreadPoolBuilder::new()
+            .num_threads(pool_threads)
+            .thread_name(|index| format!("cy-worker-{index}"))
+            .panic_handler(|payload| {
+                tracing::warn!(
+                    reason = %unwind::panic_message(payload.as_ref()),
+                    "decode worker panicked"
+                );
+            })
+            .build()?;
+        let scheduler = Arc::new(Scheduler {
+            pool,
             max_texture_edge,
             budget,
-            state: Mutex::new(BookState::new(initial_plan)),
-            wake: Condvar::new(),
-            events: event_sender,
-            ui_wake: wake,
-            remaining_workers: AtomicUsize::new(worker_count),
+            wake,
+            state: Mutex::new(SchedulerState {
+                next_book_id: 0,
+                book: None,
+                running_jobs: 0,
+                stopped: false,
+                idle_signal: None,
+            }),
         });
-        let weak = Arc::downgrade(&shared);
-        on_ready_source.set_on_ready(Some(Arc::new(move || {
-            if let Some(live) = weak.upgrade() {
-                live.wake_all();
-            }
-        })));
+        Ok(Self {
+            scheduler,
+            events: crossbeam_channel::never(),
+        })
+    }
 
-        let mut workers = Vec::with_capacity(worker_count);
-        for worker_index in 0..worker_count {
-            let thread_shared = Arc::clone(&shared);
-            match Builder::new()
-                .name(format!("cy-worker-{worker_index}"))
-                .spawn(move || worker_loop(&thread_shared))
-            {
-                Ok(handle) => workers.push(handle),
-                Err(error) => {
-                    tracing::warn!(
-                        worker_index,
-                        ?error,
-                        "worker thread spawn failed"
-                    );
-                    shared.on_worker_exit();
-                }
+    pub fn ready_hook(&self) -> ReadyHook {
+        let weak = Arc::downgrade(&self.scheduler);
+        Arc::new(move || {
+            if let Some(live) = weak.upgrade() {
+                live.pump();
             }
+        })
+    }
+
+    pub fn set_book(
+        &mut self,
+        source: Arc<Source>,
+        thumbs: Option<Arc<ThumbHandle>>,
+        initial_plan: WorkPlan,
+    ) {
+        let (event_sender, event_receiver) =
+            crossbeam_channel::unbounded();
+        let previous_book = {
+            let mut state = self.scheduler.state.lock();
+            if state.stopped {
+                return;
+            }
+            let book_id = state.next_book_id;
+            state.next_book_id = state.next_book_id.wrapping_add(1);
+            let previous_book = state.book.replace(ActiveBook::new(
+                book_id,
+                source,
+                thumbs,
+                event_sender,
+                initial_plan,
+            ));
+            drop(state);
+            previous_book
+        };
+        if let Some(previous_book) = &previous_book {
+            previous_book.cancel_all();
         }
-        Self {
-            shared,
-            events,
-            workers,
+        let had_previous = previous_book.is_some();
+        drop(previous_book);
+        self.events = event_receiver;
+        if had_previous {
+            self.scheduler.pool.spawn_broadcast(|context| {
+                use rustfs_mimalloc::MiMalloc;
+
+                MiMalloc::collect(true);
+                if context.index() == 0 {
+                    MiMalloc::arenas_purge();
+                }
+            });
         }
+        self.scheduler.pump();
     }
 
     pub fn set_work(&self, plan: WorkPlan) {
-        self.shared.apply_work(plan);
+        tracing::debug!(
+            current = plan.current.len(),
+            lookahead = plan.lookahead.len(),
+            has_thumb_anchor = plan.thumb_anchor.is_some(),
+            "work plan"
+        );
+        {
+            let mut state = self.scheduler.state.lock();
+            if let Some(book) = &mut state.book {
+                book.apply_work(plan);
+            }
+        }
+        self.scheduler.pump();
     }
 
     pub fn drain(&self) -> impl Iterator<Item = PageEvent> + '_ {
@@ -119,18 +168,11 @@ impl DecodePool {
     }
 
     pub fn stop(&self) {
-        self.shared.source.cancel();
-        self.shared.source.set_on_ready(None);
-        self.shared.stop();
+        self.scheduler.shutdown(false);
     }
 
-    pub fn stop_and_join(&mut self) {
-        self.stop();
-        for handle in self.workers.drain(..) {
-            if handle.join().is_err() {
-                tracing::warn!("worker thread panicked");
-            }
-        }
+    pub fn stop_and_join(&self) {
+        self.scheduler.shutdown(true);
     }
 }
 
@@ -201,6 +243,10 @@ impl InFlight {
 }
 
 struct PageJob {
+    book_id: u64,
+    source: Arc<Source>,
+    thumbs: Option<Arc<ThumbHandle>>,
+    events: Sender<PageEvent>,
     page: usize,
     tier: JobTier,
     threads: usize,
@@ -208,13 +254,38 @@ struct PageJob {
     cancel: Arc<AtomicBool>,
 }
 
-impl PageJob {
-    fn is_canceled(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
+struct SchedulerState {
+    next_book_id: u64,
+    book: Option<ActiveBook>,
+    running_jobs: usize,
+    stopped: bool,
+    idle_signal: Option<Sender<()>>,
+}
+
+impl SchedulerState {
+    fn active_book(&self, book_id: u64) -> Option<&ActiveBook> {
+        (!self.stopped)
+            .then_some(self.book.as_ref())
+            .flatten()
+            .filter(|book| book.id == book_id)
+    }
+
+    fn active_book_mut(
+        &mut self,
+        book_id: u64,
+    ) -> Option<&mut ActiveBook> {
+        (!self.stopped)
+            .then_some(self.book.as_mut())
+            .flatten()
+            .filter(|book| book.id == book_id)
     }
 }
 
-struct BookState {
+struct ActiveBook {
+    id: u64,
+    source: Arc<Source>,
+    thumbs: Option<Arc<ThumbHandle>>,
+    events: Sender<PageEvent>,
     plan: WorkPlan,
     work_updated_at: Instant,
     /// Pages already handed over since they last entered the plan.
@@ -222,18 +293,26 @@ struct BookState {
     /// Pages whose first failure settled them for the session.
     failed: HashSet<usize>,
     in_flight: BTreeMap<usize, InFlight>,
-    stopped: bool,
 }
 
-impl BookState {
-    fn new(initial_plan: WorkPlan) -> Self {
+impl ActiveBook {
+    fn new(
+        id: u64,
+        source: Arc<Source>,
+        thumbs: Option<Arc<ThumbHandle>>,
+        events: Sender<PageEvent>,
+        initial_plan: WorkPlan,
+    ) -> Self {
         Self {
+            id,
+            source,
+            thumbs,
+            events,
             plan: initial_plan,
             work_updated_at: Instant::now(),
             served: HashSet::new(),
             failed: HashSet::new(),
             in_flight: BTreeMap::new(),
-            stopped: false,
         }
     }
 
@@ -241,10 +320,14 @@ impl BookState {
         !(self.served.contains(&page) || self.failed.contains(&page))
     }
 
-    fn active_plan_tier(
-        &self,
-        thumbs: Option<&ThumbHandle>,
-    ) -> Option<JobTier> {
+    fn active_in_flight(&self) -> usize {
+        self.in_flight
+            .values()
+            .filter(|job| job.is_active())
+            .count()
+    }
+
+    fn active_plan_tier(&self) -> Option<JobTier> {
         if self
             .plan
             .current
@@ -259,7 +342,8 @@ impl BookState {
             .any(|&page| self.is_unsettled(page))
         {
             Some(JobTier::Lookahead)
-        } else if self.plan.thumb_anchor.is_some() && thumbs.is_some() {
+        } else if self.plan.thumb_anchor.is_some() && self.thumbs.is_some()
+        {
             Some(JobTier::Thumb)
         } else {
             None
@@ -272,45 +356,39 @@ impl BookState {
             .any(|job| job.tier == tier && job.is_active())
     }
 
-    fn claim_publish(&mut self, page: usize) -> bool {
-        if self.stopped
-            || !self.plan.contains(page)
-            || !self.is_unsettled(page)
-        {
-            return false;
-        }
-        self.served.insert(page);
-        true
-    }
-
-    fn apply_work(
-        &mut self,
-        plan: WorkPlan,
-        thumbs: Option<&ThumbHandle>,
-    ) {
+    fn apply_work(&mut self, plan: WorkPlan) {
         self.work_updated_at = Instant::now();
         self.served.retain(|&page| plan.contains(page));
         self.plan = plan;
-        let active_tier = self.active_plan_tier(thumbs);
-        for (&page, job) in &self.in_flight {
-            let keep = match active_tier {
+        let active_tier = self.active_plan_tier();
+        for (&page, job) in &mut self.in_flight {
+            match active_tier {
                 Some(JobTier::Current) => {
-                    self.plan.current.contains(&page)
+                    if self.plan.current.contains(&page) {
+                        job.tier = JobTier::Current;
+                    } else {
+                        job.cancel();
+                    }
                 }
                 Some(JobTier::Lookahead) => {
-                    self.plan.lookahead.contains(&page)
+                    if self.plan.lookahead.contains(&page) {
+                        job.tier = JobTier::Lookahead;
+                    } else {
+                        job.cancel();
+                    }
                 }
-                Some(JobTier::Thumb) => job.tier == JobTier::Thumb,
-                None => false,
-            };
-            if !keep {
-                job.cancel();
+                Some(JobTier::Thumb) => {
+                    if job.tier != JobTier::Thumb {
+                        job.cancel();
+                    }
+                }
+                None => job.cancel(),
             }
         }
     }
 
-    fn stop(&mut self) {
-        self.stopped = true;
+    fn cancel_all(&self) {
+        self.source.cancel();
         for job in self.in_flight.values() {
             job.cancel();
         }
@@ -331,6 +409,10 @@ impl BookState {
             },
         );
         PageJob {
+            book_id: self.id,
+            source: Arc::clone(&self.source),
+            thumbs: self.thumbs.clone(),
+            events: self.events.clone(),
             page,
             tier,
             threads,
@@ -341,18 +423,17 @@ impl BookState {
 
     fn next_thumb_page(
         &self,
-        source: &Source,
         thumbs: &ThumbHandle,
         anchor: usize,
         direction: Direction,
     ) -> Option<usize> {
-        let page_count = source.names().count().get();
+        let page_count = self.source.names().count().get();
         let anchor = anchor.min(page_count - 1);
         let is_eligible = |&page: &usize| {
             !self.failed.contains(&page)
                 && !self.in_flight.contains_key(&page)
                 && !thumbs.has(page)
-                && source.is_ready(page)
+                && self.source.is_ready(page)
         };
         let forward = |span: usize| {
             anchor.saturating_add(1)
@@ -376,36 +457,36 @@ impl BookState {
 
     fn take_job(
         &mut self,
-        source: &Source,
-        thumbs: Option<&ThumbHandle>,
         budget: ThreadBudget,
+        running_jobs: usize,
     ) -> Option<PageJob> {
-        let current_pages: Vec<usize> = self
+        let unsettled_current = self
             .plan
             .current
             .iter()
-            .copied()
-            .filter(|&page| self.is_unsettled(page))
-            .collect();
-        if let Some(&page) = current_pages.iter().find(|&&page| {
-            !self.in_flight.contains_key(&page) && source.is_ready(page)
+            .filter(|&&page| self.is_unsettled(page))
+            .count();
+        if let Some(&page) = self.plan.current.iter().find(|&&page| {
+            self.is_unsettled(page)
+                && !self.in_flight.contains_key(&page)
+                && self.source.is_ready(page)
         }) {
-            // Only allocate all CPU threads when no other decode worker is busy.
+            // Only allocate all CPU threads when no other decode job is running.
             const MIN_SHARED_JOBS: usize = 2;
 
-            let concurrent_jobs = if self.in_flight.is_empty() {
-                current_pages.len()
-            } else {
-                current_pages.len().max(MIN_SHARED_JOBS)
-            };
+            let concurrent_jobs =
+                if self.in_flight.is_empty() && running_jobs == 0 {
+                    unsettled_current
+                } else {
+                    unsettled_current.max(MIN_SHARED_JOBS)
+                };
             return Some(self.launch(
                 page,
                 JobTier::Current,
                 budget.threads_for(concurrent_jobs),
             ));
         }
-        if !current_pages.is_empty()
-            || self.has_active_tier(JobTier::Current)
+        if unsettled_current > 0 || self.has_active_tier(JobTier::Current)
         {
             return None;
         }
@@ -413,7 +494,7 @@ impl BookState {
         if let Some(&page) = self.plan.lookahead.iter().find(|&&page| {
             self.is_unsettled(page)
                 && !self.in_flight.contains_key(&page)
-                && source.is_ready(page)
+                && self.source.is_ready(page)
         }) {
             return Some(self.launch(
                 page,
@@ -435,122 +516,164 @@ impl BookState {
             return None;
         }
         let (anchor, direction) = self.plan.thumb_anchor?;
-        let thumbs = thumbs?;
-        let page =
-            self.next_thumb_page(source, thumbs, anchor, direction)?;
+        let thumbs = self.thumbs.as_deref()?;
+        let page = self.next_thumb_page(thumbs, anchor, direction)?;
         Some(self.launch(page, JobTier::Thumb, BACKGROUND_DECODE_THREADS))
     }
 }
 
-struct Shared {
-    source: Arc<Source>,
-    thumbs: Option<Arc<ThumbHandle>>,
+enum PublishDecision {
+    Publish,
+    Skip,
+    Stale,
+}
+
+struct Scheduler {
+    pool: ThreadPool,
     max_texture_edge: u32,
     budget: ThreadBudget,
-    state: Mutex<BookState>,
-    wake: Condvar,
-    events: Sender<PageEvent>,
-    ui_wake: Arc<dyn Fn() + Send + Sync>,
-    remaining_workers: AtomicUsize,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    state: Mutex<SchedulerState>,
 }
 
-impl Shared {
-    fn finish_page_job(&self, page: usize) {
-        self.state.lock().in_flight.remove(&page);
-        self.wake.notify_all();
-    }
+impl Scheduler {
+    fn pump(self: &Arc<Self>) {
+        // Allow newly prioritized work to launch while canceled jobs wind down.
+        const RUNNING_JOB_CAP_MULTIPLIER: usize = 2;
 
-    fn on_worker_exit(&self) {
-        use rustfs_mimalloc::MiMalloc;
-
-        if self.remaining_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
-            if let Some(thumbs) = &self.thumbs {
-                thumbs.flush();
-            }
-            MiMalloc::collect(true);
-            MiMalloc::arenas_purge();
-        }
-    }
-
-    fn is_stopped(&self) -> bool {
-        self.state.lock().stopped
-    }
-
-    fn stop(&self) {
-        self.state.lock().stop();
-        self.wake.notify_all();
-    }
-
-    fn wake_all(&self) {
-        drop(self.state.lock());
-        self.wake.notify_all();
-    }
-
-    fn apply_work(&self, plan: WorkPlan) {
-        tracing::debug!(
-            current = plan.current.len(),
-            lookahead = plan.lookahead.len(),
-            has_thumb_anchor = plan.thumb_anchor.is_some(),
-            "work plan"
-        );
-        self.state.lock().apply_work(plan, self.thumbs.as_deref());
-        self.wake.notify_all();
-    }
-
-    #[expect(
-        clippy::significant_drop_tightening,
-        reason = "condvar wait loop holds the mutex guard across iterations"
-    )]
-    fn next_job(&self) -> Option<PageJob> {
-        let mut state = self.state.lock();
+        let max_workers = self.budget.worker_count();
+        let max_running =
+            max_workers.saturating_mul(RUNNING_JOB_CAP_MULTIPLIER);
         loop {
-            if state.stopped {
-                return None;
-            }
-            if let Some(job) = state.take_job(
-                &self.source,
-                self.thumbs.as_deref(),
-                self.budget,
-            ) {
-                return Some(job);
-            }
-            self.wake.wait(&mut state);
+            let job = {
+                let mut state = self.state.lock();
+                if state.stopped || state.running_jobs >= max_running {
+                    return;
+                }
+                let running_jobs = state.running_jobs;
+                let Some(book) = &mut state.book else {
+                    return;
+                };
+                if book.active_in_flight() >= max_workers {
+                    return;
+                }
+                let Some(job) = book.take_job(self.budget, running_jobs)
+                else {
+                    return;
+                };
+                state.running_jobs += 1;
+                job
+            };
+            let scheduler = Arc::clone(self);
+            self.pool.spawn(move || run_page_job(&scheduler, &job));
         }
     }
 
-    fn emit(&self, event: PageEvent) {
-        if self.events.send(event).is_err() {
-            self.stop();
+    fn finish_page_job(self: &Arc<Self>, book_id: u64, page: usize) {
+        let idle_signal = {
+            let mut state = self.state.lock();
+            if let Some(book) = state.active_book_mut(book_id) {
+                book.in_flight.remove(&page);
+            }
+            state.running_jobs = state.running_jobs.saturating_sub(1);
+            if state.running_jobs == 0 {
+                state.idle_signal.take()
+            } else {
+                None
+            }
+        };
+        drop(idle_signal);
+        self.pump();
+    }
+
+    fn shutdown(&self, wait_for_idle: bool) {
+        let (previous_book, idle_receiver) = {
+            let mut state = self.state.lock();
+            state.stopped = true;
+            let previous_book = state.book.take();
+            let idle_receiver = (wait_for_idle && state.running_jobs > 0)
+                .then(|| {
+                    let (idle_sender, idle_receiver) =
+                        crossbeam_channel::bounded(0);
+                    state.idle_signal = Some(idle_sender);
+                    idle_receiver
+                });
+            drop(state);
+            (previous_book, idle_receiver)
+        };
+        if let Some(previous_book) = &previous_book {
+            previous_book.cancel_all();
+        }
+        drop(previous_book);
+        if let Some(idle_receiver) = idle_receiver {
+            let _idle = idle_receiver.recv();
+        }
+    }
+
+    fn is_stale(&self, book_id: u64) -> bool {
+        self.state.lock().active_book(book_id).is_none()
+    }
+
+    fn claim_publish(&self, book_id: u64, page: usize) -> PublishDecision {
+        let mut state = self.state.lock();
+        let decision = state.active_book_mut(book_id).map_or(
+            PublishDecision::Stale,
+            |book| {
+                if book.plan.contains(page) && book.is_unsettled(page) {
+                    book.served.insert(page);
+                    PublishDecision::Publish
+                } else {
+                    PublishDecision::Skip
+                }
+            },
+        );
+        drop(state);
+        decision
+    }
+
+    fn emit(&self, events: &Sender<PageEvent>, event: PageEvent) {
+        if events.send(event).is_err() {
             return;
         }
-        (self.ui_wake)();
+        (self.wake)();
     }
 
-    fn record_failure(&self, page: usize, error: &dyn Display) {
-        if self.state.lock().failed.insert(page) {
-            self.emit(PageEvent::Failed {
-                page,
-                fault: error.to_string(),
-            });
+    fn record_failure(&self, job: &PageJob, error: &dyn Display) {
+        let should_emit = self
+            .state
+            .lock()
+            .active_book_mut(job.book_id)
+            .is_some_and(|book| book.failed.insert(job.page));
+        if should_emit {
+            self.emit(
+                &job.events,
+                PageEvent::Failed {
+                    page: job.page,
+                    fault: error.to_string(),
+                },
+            );
         }
     }
 }
 
-fn decode_page_source(shared: &Shared, job: &PageJob) -> Option<Image> {
+fn decode_page_source(
+    scheduler: &Scheduler,
+    job: &PageJob,
+) -> Option<Image> {
     use super::unwind;
     use crate::image::decode::codec;
     use crate::image::decode::codec::Outcome;
 
     let page = job.page;
-    let bytes = match shared.source.bytes(page) {
+    let bytes = match job.source.bytes(page) {
         Ok(bytes) => bytes,
         Err(error) => {
-            shared.record_failure(page, &error);
+            scheduler.record_failure(job, &error);
             return None;
         }
     };
-    let Some(name) = shared.source.name(page) else {
-        shared.record_failure(page, &"no such page");
+    let Some(name) = job.source.name(page) else {
+        scheduler.record_failure(job, &"no such page");
         return None;
     };
     let decode_started = Instant::now();
@@ -569,7 +692,7 @@ fn decode_page_source(shared: &Shared, job: &PageJob) -> Option<Image> {
             return None;
         }
         Err(error) => {
-            shared.record_failure(page, &error);
+            scheduler.record_failure(job, &error);
             return None;
         }
     };
@@ -584,96 +707,75 @@ fn decode_page_source(shared: &Shared, job: &PageJob) -> Option<Image> {
     Some(decoded)
 }
 
-fn record_missing_thumb(shared: &Shared, page: usize, image: &Image) {
+fn run_page_job(scheduler: &Arc<Scheduler>, job: &PageJob) {
+    use std::mem::DropGuard;
+
     use crate::image::resample;
 
-    let Some(thumbs) = &shared.thumbs else {
+    let _job_guard = DropGuard::new(
+        (Arc::clone(scheduler), job.book_id, job.page),
+        |(scheduler, book_id, page)| {
+            scheduler.finish_page_job(book_id, page);
+        },
+    );
+    tracing::debug!(
+        page = job.page,
+        tier = ?job.tier,
+        threads = job.threads,
+        waited = ?job.requested_at.elapsed(),
+        "job"
+    );
+    let started = Instant::now();
+    let Some(decoded) = decode_page_source(scheduler, job) else {
         return;
     };
-    if thumbs.has(page) || shared.is_stopped() {
+    if scheduler.is_stale(job.book_id) {
         return;
     }
-    match resample::derive_thumb(image) {
-        Ok(thumb) => thumbs.record(page, thumb),
-        Err(error) => {
-            tracing::debug!(page, %error, "thumb derive failed");
-        }
-    }
-}
-
-fn finish_decoded_page(
-    shared: &Shared,
-    page: usize,
-    tier: JobTier,
-    requested_at: Instant,
-    decoded: Image,
-    started: Instant,
-) {
-    use crate::image::resample;
-
-    if shared.is_stopped() {
-        return;
-    }
-
     let image = match resample::clamp_to_max_edge(
         decoded,
-        shared.max_texture_edge,
+        scheduler.max_texture_edge,
     ) {
         Ok(image) => Arc::new(image),
         Err(fault) => {
-            shared.record_failure(page, &fault);
+            scheduler.record_failure(job, &fault);
             return;
         }
     };
-
-    if shared.state.lock().claim_publish(page) {
-        tracing::debug!(
-            page,
-            width = image.width(),
-            height = image.height(),
-            animated = image.animated(),
-            ?tier,
-            waited = ?requested_at.elapsed(),
-            elapsed = ?started.elapsed(),
-            "served"
-        );
-        shared.emit(PageEvent::Ready {
-            page,
-            image: Arc::clone(&image),
-        });
-    }
-    record_missing_thumb(shared, page, &image);
-}
-
-fn worker_loop(shared: &Shared) {
-    use std::mem::DropGuard;
-
-    let _exit_guard = DropGuard::new((), |()| shared.on_worker_exit());
-    while let Some(job) = shared.next_job() {
-        let _job_guard =
-            DropGuard::new(job.page, |page| shared.finish_page_job(page));
-        tracing::debug!(
-            page = job.page,
-            tier = ?job.tier,
-            threads = job.threads,
-            waited = ?job.requested_at.elapsed(),
-            "job"
-        );
-        let started = Instant::now();
-        if let Some(decoded) = decode_page_source(shared, &job) {
-            finish_decoded_page(
-                shared,
-                job.page,
-                job.tier,
-                job.requested_at,
-                decoded,
-                started,
+    match scheduler.claim_publish(job.book_id, job.page) {
+        PublishDecision::Stale => return,
+        PublishDecision::Skip => {}
+        PublishDecision::Publish => {
+            tracing::debug!(
+                page = job.page,
+                width = image.width(),
+                height = image.height(),
+                animated = image.animated(),
+                tier = ?job.tier,
+                waited = ?job.requested_at.elapsed(),
+                elapsed = ?started.elapsed(),
+                "served"
             );
-            if !job.is_canceled()
-                && job.tier != JobTier::Current
-                && let Some(thumbs) = &shared.thumbs
-            {
-                thumbs.flush_if_due();
+            scheduler.emit(
+                &job.events,
+                PageEvent::Ready {
+                    page: job.page,
+                    image: Arc::clone(&image),
+                },
+            );
+        }
+    }
+    if let Some(thumbs) = &job.thumbs
+        && !thumbs.has(job.page)
+    {
+        match resample::derive_thumb(&image) {
+            Ok(thumb) => thumbs.record(job.page, thumb),
+            Err(error) => {
+                tracing::debug!(
+                    page = job.page,
+                    %error,
+                    "thumb derive failed"
+                );
             }
         }
     }
@@ -736,21 +838,25 @@ mod tests {
     }
 
     impl LoaderHarness {
+        fn new() -> Self {
+            Self {
+                loader: DecodePool::new(
+                    testkit::TEST_MAX_TEXTURE_EDGE,
+                    testkit::noop_wake(),
+                )
+                .expect("decode pool"),
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+
         fn start(
             source: Arc<Source>,
             thumbs: Option<Arc<ThumbHandle>>,
             plan: WorkPlan,
         ) -> Self {
-            Self {
-                loader: DecodePool::start(
-                    source,
-                    thumbs,
-                    testkit::TEST_MAX_TEXTURE_EDGE,
-                    plan,
-                    testkit::noop_wake(),
-                ),
-                seen: Mutex::new(Vec::new()),
-            }
+            let mut harness = Self::new();
+            harness.loader.set_book(source, thumbs, plan);
+            harness
         }
 
         fn drain(&self) {
@@ -929,12 +1035,16 @@ mod tests {
             .into_iter()
             .map(String::from)
             .collect();
-        let (source, slots) =
-            Source::from_test_slots(names).expect("test archive");
+        let mut harness = LoaderHarness::new();
+        let (source, slots) = Source::from_test_slots(
+            names,
+            Some(harness.loader.ready_hook()),
+        )
+        .expect("test archive");
         let source = Arc::new(source);
         slots.fill(0, testkit::tiny_png(16, 16, [10, 20, 30, 255]));
 
-        let harness = LoaderHarness::start(
+        harness.loader.set_book(
             Arc::clone(&source),
             None,
             WorkPlan {
@@ -1006,7 +1116,7 @@ mod tests {
         let names =
             (0..6).map(|index| format!("{index:03}.png")).collect();
         let (source, slots) =
-            Source::from_test_slots(names).expect("test archive");
+            Source::from_test_slots(names, None).expect("test archive");
         for index in 0..6 {
             slots.fill(index, []);
         }
@@ -1018,27 +1128,20 @@ mod tests {
         );
         let (event_sender, _) = crossbeam_channel::unbounded();
         let budget = ThreadBudget::for_cpus(testkit::nz(12));
-        let shared = Shared {
-            source: Arc::clone(&source),
-            thumbs: Some(Arc::clone(&thumbs)),
-            max_texture_edge: testkit::TEST_MAX_TEXTURE_EDGE,
-            budget,
-            state: Mutex::new(BookState::new(WorkPlan {
+        let mut book = ActiveBook::new(
+            0,
+            source,
+            Some(thumbs),
+            event_sender,
+            WorkPlan {
                 current: vec![0],
                 lookahead: vec![1, 2],
                 thumb_anchor: Some((2, Direction::Forward)),
-            })),
-            wake: Condvar::new(),
-            events: event_sender,
-            ui_wake: testkit::noop_wake(),
-            remaining_workers: AtomicUsize::new(budget.worker_count()),
-        };
+            },
+        );
 
-        let single_current_job = shared
-            .state
-            .lock()
-            .take_job(&source, Some(&thumbs), budget)
-            .expect("single current job");
+        let single_current_job =
+            book.take_job(budget, 0).expect("single current job");
         assert_eq!(
             (
                 single_current_job.page,
@@ -1048,26 +1151,16 @@ mod tests {
             (0, JobTier::Current, 12)
         );
         assert!(
-            shared
-                .state
-                .lock()
-                .take_job(&source, Some(&thumbs), budget)
-                .is_none(),
+            book.take_job(budget, 1).is_none(),
             "lower tiers stay blocked while Tier 1 is in flight"
         );
-        shared.finish_page_job(0);
-        shared.state.lock().served.insert(0);
+        book.in_flight.remove(&0);
+        book.served.insert(0);
 
-        let first_lookahead = shared
-            .state
-            .lock()
-            .take_job(&source, Some(&thumbs), budget)
-            .expect("lookahead job 1");
-        let second_lookahead = shared
-            .state
-            .lock()
-            .take_job(&source, Some(&thumbs), budget)
-            .expect("lookahead job 2");
+        let first_lookahead =
+            book.take_job(budget, 0).expect("lookahead job 1");
+        let second_lookahead =
+            book.take_job(budget, 1).expect("lookahead job 2");
         assert_eq!(
             (
                 first_lookahead.page,
@@ -1085,31 +1178,21 @@ mod tests {
             (2, JobTier::Lookahead, BACKGROUND_DECODE_THREADS)
         );
         assert!(
-            shared
-                .state
-                .lock()
-                .take_job(&source, Some(&thumbs), budget)
-                .is_none(),
+            book.take_job(budget, 2).is_none(),
             "thumbs stay blocked while lookahead is active"
         );
 
-        shared.apply_work(WorkPlan {
+        book.apply_work(WorkPlan {
             current: vec![5, 4],
             lookahead: vec![1, 2],
             thumb_anchor: Some((2, Direction::Forward)),
         });
-        assert!(first_lookahead.is_canceled());
-        assert!(second_lookahead.is_canceled());
-        let first_current = shared
-            .state
-            .lock()
-            .take_job(&source, Some(&thumbs), budget)
-            .expect("current pair job 1");
-        let second_current = shared
-            .state
-            .lock()
-            .take_job(&source, Some(&thumbs), budget)
-            .expect("current pair job 2");
+        assert!(first_lookahead.cancel.load(Ordering::Relaxed));
+        assert!(second_lookahead.cancel.load(Ordering::Relaxed));
+        let first_current =
+            book.take_job(budget, 2).expect("current pair job 1");
+        let second_current =
+            book.take_job(budget, 3).expect("current pair job 2");
         assert_eq!(
             (
                 first_current.page,
@@ -1126,40 +1209,37 @@ mod tests {
             ),
             (4, JobTier::Current, 6)
         );
-        shared.finish_page_job(1);
-        shared.finish_page_job(2);
-        shared.finish_page_job(5);
-        shared.finish_page_job(4);
+        book.in_flight.remove(&1);
+        book.in_flight.remove(&2);
+        book.in_flight.remove(&5);
+        book.in_flight.remove(&4);
 
-        shared.apply_work(WorkPlan {
+        book.apply_work(WorkPlan {
             current: Vec::new(),
             lookahead: Vec::new(),
             thumb_anchor: Some((2, Direction::Forward)),
         });
-        let thumb_job = shared
-            .state
-            .lock()
-            .take_job(&source, Some(&thumbs), budget)
-            .expect("background thumb job");
+        let thumb_job =
+            book.take_job(budget, 0).expect("background thumb job");
         assert_eq!(
             (thumb_job.page, thumb_job.tier, thumb_job.threads),
             (3, JobTier::Thumb, BACKGROUND_DECODE_THREADS)
         );
         assert!(
-            shared
-                .state
-                .lock()
-                .take_job(&source, Some(&thumbs), budget)
-                .is_none(),
+            book.take_job(budget, 1).is_none(),
             "second worker stays idle while one background thumb is running"
         );
 
         // Jumping onto page 3 promotes the in-flight thumb job without canceling it.
-        shared.apply_work(WorkPlan {
+        book.apply_work(WorkPlan {
             current: vec![3],
             lookahead: Vec::new(),
             thumb_anchor: None,
         });
-        assert!(!thumb_job.is_canceled());
+        assert!(!thumb_job.cancel.load(Ordering::Relaxed));
+        assert_eq!(
+            book.in_flight.get(&3).map(|job| job.tier),
+            Some(JobTier::Current)
+        );
     }
 }

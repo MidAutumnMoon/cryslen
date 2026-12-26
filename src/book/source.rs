@@ -35,45 +35,47 @@ impl TestArchiveSlots {
     }
 }
 
+enum PreparedBackend {
+    Directory { names: PageNames, dir: PathBuf },
+    Archive(PreparedArchive),
+}
+
 /// Prepared book whose headers passed validation; `start` spawns any
 /// background archive unpack once the previous book has been dropped.
-pub struct PreparedBook {
-    names: PageNames,
-    is_archive: bool,
-    start: Box<dyn FnOnce() -> Backend + Send>,
-}
+pub struct PreparedBook(PreparedBackend);
 
 impl PreparedBook {
     fn directory(names: PageNames, dir: PathBuf) -> Self {
-        Self {
-            names,
-            is_archive: false,
-            start: Box::new(move || Backend::Directory(dir)),
-        }
+        Self(PreparedBackend::Directory { names, dir })
     }
 
     fn archive(prepared: PreparedArchive) -> Self {
-        Self {
-            names: prepared.names().clone(),
-            is_archive: true,
-            start: Box::new(move || Backend::Archive(prepared.start())),
-        }
+        Self(PreparedBackend::Archive(prepared))
     }
 
     pub fn names(&self) -> &PageNames {
-        &self.names
+        match &self.0 {
+            PreparedBackend::Directory { names, .. } => names,
+            PreparedBackend::Archive(prepared) => prepared.names(),
+        }
     }
 
     pub const fn is_archive(&self) -> bool {
-        self.is_archive
+        matches!(self.0, PreparedBackend::Archive(_))
     }
 
     #[must_use = "starts any background archive unpack and returns the only source handle"]
-    pub fn start(self) -> Source {
-        Source {
-            names: self.names,
-            backend: (self.start)(),
-        }
+    pub fn start(self, on_ready: Option<ReadyHook>) -> Source {
+        let (names, backend) = match self.0 {
+            PreparedBackend::Directory { names, dir } => {
+                (names, Backend::Directory(dir))
+            }
+            PreparedBackend::Archive(prepared) => {
+                let (names, slots) = prepared.start(on_ready);
+                (names, Backend::Archive(slots))
+            }
+        };
+        Source { names, backend }
     }
 }
 
@@ -92,7 +94,7 @@ pub struct Source {
 impl Source {
     #[cfg(test)]
     pub fn open(path: &Path) -> eros::Result<Self> {
-        Ok(Self::prepare(path, 0)?.start())
+        Ok(Self::prepare(path, 0)?.start(None))
     }
 
     pub fn prepare(
@@ -147,8 +149,9 @@ impl Source {
     #[cfg(test)]
     pub fn from_test_slots(
         names: Vec<String>,
+        on_ready: Option<ReadyHook>,
     ) -> eros::Result<(Self, TestArchiveSlots)> {
-        let slots = Arc::new(ArchiveSlots::new(names.len()));
+        let slots = Arc::new(ArchiveSlots::new(names.len(), on_ready));
         let source = Self {
             names: unpack::non_empty_names(names)?,
             backend: Backend::Archive(Arc::clone(&slots)),
@@ -190,12 +193,6 @@ impl Source {
         match &self.backend {
             Backend::Directory(_) => true,
             Backend::Archive(slots) => slots.is_ready(index),
-        }
-    }
-
-    pub(super) fn set_on_ready(&self, hook: Option<ReadyHook>) {
-        if let Backend::Archive(slots) = &self.backend {
-            slots.set_on_ready(hook);
         }
     }
 
