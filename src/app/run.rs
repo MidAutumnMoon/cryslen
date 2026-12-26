@@ -371,12 +371,11 @@ impl App {
         let book_name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned());
-        let source = Arc::new(prepared.start(Some(decoder.ready_hook())));
-        let thumb_handle = book_thumbs.map(Arc::new);
         let (reading, initial_plan) =
-            Reading::open(source.names(), land_on, mode, fit_mode);
-        decoder.set_book(
-            Arc::clone(&source),
+            Reading::open(prepared.names(), land_on, mode, fit_mode);
+        let thumb_handle = book_thumbs.map(Arc::new);
+        let source = decoder.open_book(
+            prepared,
             thumb_handle.clone(),
             initial_plan,
         );

@@ -16,8 +16,8 @@ use crossbeam_channel::Sender;
 use parking_lot::Mutex;
 use rayon::ThreadPool;
 
-use crate::book::archive::unpack::ReadyHook;
 use crate::book::catalog::Direction;
+use crate::book::source::PreparedBook;
 use crate::book::source::Source;
 use crate::book::thumbs::ThumbHandle;
 use crate::image::pixels::Image;
@@ -63,7 +63,6 @@ impl DecodePool {
         use super::unwind;
 
         let cpu_threads = available_parallelism();
-        let budget = ThreadBudget::for_cpus(cpu_threads);
         let pool_threads = cpu_threads.get().clamp(1, MAX_POOL_THREADS);
         let pool = ThreadPoolBuilder::new()
             .num_threads(pool_threads)
@@ -78,12 +77,13 @@ impl DecodePool {
         let scheduler = Arc::new(Scheduler {
             pool,
             max_texture_edge,
-            budget,
+            cpu_threads,
             wake,
             state: Mutex::new(SchedulerState {
                 next_book_id: 0,
                 book: None,
                 running_jobs: 0,
+                background_tasks: 0,
                 stopped: false,
                 idle_signal: None,
             }),
@@ -94,33 +94,37 @@ impl DecodePool {
         })
     }
 
-    pub fn ready_hook(&self) -> ReadyHook {
-        let weak = Arc::downgrade(&self.scheduler);
-        Arc::new(move || {
-            if let Some(live) = weak.upgrade() {
-                live.pump();
-            }
-        })
-    }
-
-    pub fn set_book(
+    pub fn open_book(
         &mut self,
-        source: Arc<Source>,
+        prepared: PreparedBook,
         thumbs: Option<Arc<ThumbHandle>>,
         initial_plan: WorkPlan,
-    ) {
+    ) -> Arc<Source> {
+        let weak_scheduler = Arc::downgrade(&self.scheduler);
+        let on_ready = Box::new(move || {
+            if let Some(scheduler) = weak_scheduler.upgrade() {
+                scheduler.pump();
+            }
+        });
+        let source = Arc::new(prepared.start(Some(on_ready)));
         let (event_sender, event_receiver) =
             crossbeam_channel::unbounded();
+        let thumbs_to_touch = thumbs
+            .as_ref()
+            .filter(|handle| handle.needs_touch())
+            .cloned();
         let previous_book = {
             let mut state = self.scheduler.state.lock();
             if state.stopped {
-                return;
+                drop(state);
+                source.cancel();
+                return source;
             }
             let book_id = state.next_book_id;
             state.next_book_id = state.next_book_id.wrapping_add(1);
             let previous_book = state.book.replace(ActiveBook::new(
                 book_id,
-                source,
+                Arc::clone(&source),
                 thumbs,
                 event_sender,
                 initial_plan,
@@ -128,13 +132,11 @@ impl DecodePool {
             drop(state);
             previous_book
         };
-        if let Some(previous_book) = &previous_book {
-            previous_book.cancel_all();
-        }
-        let had_previous = previous_book.is_some();
-        drop(previous_book);
         self.events = event_receiver;
-        if had_previous {
+        if let Some(previous_book) = previous_book {
+            previous_book.cancel_all();
+            self.scheduler
+                .spawn_background_task(move || drop(previous_book));
             self.scheduler.pool.spawn_broadcast(|context| {
                 use rustfs_mimalloc::MiMalloc;
 
@@ -144,7 +146,13 @@ impl DecodePool {
                 }
             });
         }
+        if let Some(thumbs_to_touch) = thumbs_to_touch {
+            self.scheduler.spawn_background_task(move || {
+                thumbs_to_touch.touch_if_needed();
+            });
+        }
         self.scheduler.pump();
+        source
     }
 
     pub fn set_work(&self, plan: WorkPlan) {
@@ -189,35 +197,28 @@ fn available_parallelism() -> NonZeroUsize {
         .unwrap_or(NonZeroUsize::MIN)
 }
 
-#[derive(Clone, Copy)]
-struct ThreadBudget {
-    cpu_threads: NonZeroUsize,
+fn worker_count(cpu_threads: NonZeroUsize) -> NonZeroUsize {
+    const CPU_THREADS_PER_WORKER: usize = 2;
+    const MAX_DECODE_WORKERS: usize = 4;
+
+    let workers = cpu_threads
+        .get()
+        .checked_div(CPU_THREADS_PER_WORKER)
+        .unwrap_or(1)
+        .clamp(1, MAX_DECODE_WORKERS);
+    NonZeroUsize::new(workers).unwrap_or(NonZeroUsize::MIN)
 }
 
-impl ThreadBudget {
-    fn for_cpus(cpu_threads: NonZeroUsize) -> Self {
-        Self { cpu_threads }
-    }
-
-    fn worker_count(self) -> usize {
-        const CPU_THREADS_PER_WORKER: usize = 2;
-        const MAX_DECODE_WORKERS: usize = 4;
-
-        self.cpu_threads
-            .get()
-            .checked_div(CPU_THREADS_PER_WORKER)
-            .unwrap_or(1)
-            .clamp(1, MAX_DECODE_WORKERS)
-    }
-
-    fn threads_for(self, concurrent_jobs: usize) -> usize {
-        let active_workers = concurrent_jobs.clamp(1, self.worker_count());
-        self.cpu_threads
-            .get()
-            .checked_div(active_workers)
-            .unwrap_or(1)
-            .max(1)
-    }
+fn decode_threads(
+    cpu_threads: NonZeroUsize,
+    concurrent_jobs: NonZeroUsize,
+) -> usize {
+    let active_workers = concurrent_jobs.min(worker_count(cpu_threads));
+    cpu_threads
+        .get()
+        .checked_div(active_workers.get())
+        .unwrap_or(1)
+        .max(1)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -258,11 +259,16 @@ struct SchedulerState {
     next_book_id: u64,
     book: Option<ActiveBook>,
     running_jobs: usize,
+    background_tasks: usize,
     stopped: bool,
     idle_signal: Option<Sender<()>>,
 }
 
 impl SchedulerState {
+    const fn is_idle(&self) -> bool {
+        self.running_jobs == 0 && self.background_tasks == 0
+    }
+
     fn active_book(&self, book_id: u64) -> Option<&ActiveBook> {
         (!self.stopped)
             .then_some(self.book.as_ref())
@@ -457,37 +463,40 @@ impl ActiveBook {
 
     fn take_job(
         &mut self,
-        budget: ThreadBudget,
+        cpu_threads: NonZeroUsize,
         running_jobs: usize,
     ) -> Option<PageJob> {
-        let unsettled_current = self
-            .plan
-            .current
-            .iter()
-            .filter(|&&page| self.is_unsettled(page))
-            .count();
-        if let Some(&page) = self.plan.current.iter().find(|&&page| {
-            self.is_unsettled(page)
-                && !self.in_flight.contains_key(&page)
-                && self.source.is_ready(page)
-        }) {
-            // Only allocate all CPU threads when no other decode job is running.
-            const MIN_SHARED_JOBS: usize = 2;
+        if let Some(unsettled_current) = NonZeroUsize::new(
+            self.plan
+                .current
+                .iter()
+                .filter(|&&page| self.is_unsettled(page))
+                .count(),
+        ) {
+            if let Some(&page) = self.plan.current.iter().find(|&&page| {
+                self.is_unsettled(page)
+                    && !self.in_flight.contains_key(&page)
+                    && self.source.is_ready(page)
+            }) {
+                // Only allocate all CPU threads when no other decode job is running.
+                const MIN_SHARED_JOBS: NonZeroUsize =
+                    NonZeroUsize::MIN.saturating_add(1);
 
-            let concurrent_jobs =
-                if self.in_flight.is_empty() && running_jobs == 0 {
-                    unsettled_current
-                } else {
-                    unsettled_current.max(MIN_SHARED_JOBS)
-                };
-            return Some(self.launch(
-                page,
-                JobTier::Current,
-                budget.threads_for(concurrent_jobs),
-            ));
+                let concurrent_jobs =
+                    if self.in_flight.is_empty() && running_jobs == 0 {
+                        unsettled_current
+                    } else {
+                        unsettled_current.max(MIN_SHARED_JOBS)
+                    };
+                return Some(self.launch(
+                    page,
+                    JobTier::Current,
+                    decode_threads(cpu_threads, concurrent_jobs),
+                ));
+            }
+            return None;
         }
-        if unsettled_current > 0 || self.has_active_tier(JobTier::Current)
-        {
+        if self.has_active_tier(JobTier::Current) {
             return None;
         }
 
@@ -531,7 +540,7 @@ enum PublishDecision {
 struct Scheduler {
     pool: ThreadPool,
     max_texture_edge: u32,
-    budget: ThreadBudget,
+    cpu_threads: NonZeroUsize,
     wake: Arc<dyn Fn() + Send + Sync>,
     state: Mutex<SchedulerState>,
 }
@@ -541,7 +550,7 @@ impl Scheduler {
         // Allow newly prioritized work to launch while canceled jobs wind down.
         const RUNNING_JOB_CAP_MULTIPLIER: usize = 2;
 
-        let max_workers = self.budget.worker_count();
+        let max_workers = worker_count(self.cpu_threads).get();
         let max_running =
             max_workers.saturating_mul(RUNNING_JOB_CAP_MULTIPLIER);
         loop {
@@ -557,7 +566,8 @@ impl Scheduler {
                 if book.active_in_flight() >= max_workers {
                     return;
                 }
-                let Some(job) = book.take_job(self.budget, running_jobs)
+                let Some(job) =
+                    book.take_job(self.cpu_threads, running_jobs)
                 else {
                     return;
                 };
@@ -569,6 +579,40 @@ impl Scheduler {
         }
     }
 
+    fn spawn_background_task(
+        self: &Arc<Self>,
+        task: impl FnOnce() + Send + 'static,
+    ) {
+        {
+            let mut state = self.state.lock();
+            state.background_tasks =
+                state.background_tasks.saturating_add(1);
+        }
+        let scheduler = Arc::clone(self);
+        self.pool.spawn(move || {
+            use std::mem::DropGuard;
+
+            let _task_guard = DropGuard::new(scheduler, |scheduler| {
+                scheduler.finish_background_task();
+            });
+            task();
+        });
+    }
+
+    fn finish_background_task(&self) {
+        let idle_signal = {
+            let mut state = self.state.lock();
+            state.background_tasks =
+                state.background_tasks.saturating_sub(1);
+            if state.is_idle() {
+                state.idle_signal.take()
+            } else {
+                None
+            }
+        };
+        drop(idle_signal);
+    }
+
     fn finish_page_job(self: &Arc<Self>, book_id: u64, page: usize) {
         let idle_signal = {
             let mut state = self.state.lock();
@@ -576,7 +620,7 @@ impl Scheduler {
                 book.in_flight.remove(&page);
             }
             state.running_jobs = state.running_jobs.saturating_sub(1);
-            if state.running_jobs == 0 {
+            if state.is_idle() {
                 state.idle_signal.take()
             } else {
                 None
@@ -591,8 +635,8 @@ impl Scheduler {
             let mut state = self.state.lock();
             state.stopped = true;
             let previous_book = state.book.take();
-            let idle_receiver = (wait_for_idle && state.running_jobs > 0)
-                .then(|| {
+            let idle_receiver =
+                (wait_for_idle && !state.is_idle()).then(|| {
                     let (idle_sender, idle_receiver) =
                         crossbeam_channel::bounded(0);
                     state.idle_signal = Some(idle_sender);
@@ -604,10 +648,11 @@ impl Scheduler {
         if let Some(previous_book) = &previous_book {
             previous_book.cancel_all();
         }
-        drop(previous_book);
         if let Some(idle_receiver) = idle_receiver {
             let _idle = idle_receiver.recv();
         }
+        // Drop after idle so this holds the last `Arc<ThumbHandle>` and flushes before return.
+        drop(previous_book);
     }
 
     fn is_stale(&self, book_id: u64) -> bool {
@@ -769,7 +814,15 @@ fn run_page_job(scheduler: &Arc<Scheduler>, job: &PageJob) {
         && !thumbs.has(job.page)
     {
         match resample::derive_thumb(&image) {
-            Ok(thumb) => thumbs.record(job.page, thumb),
+            Ok(thumb) => {
+                let flush_due = thumbs.record(job.page, thumb);
+                if flush_due {
+                    let thumbs_to_flush = Arc::clone(thumbs);
+                    scheduler.spawn_background_task(move || {
+                        thumbs_to_flush.try_flush();
+                    });
+                }
+            }
             Err(error) => {
                 tracing::debug!(
                     page = job.page,
@@ -804,19 +857,19 @@ mod tests {
 
     fn temp_thumbs(
         path: &Path,
-        source: &Source,
+        prepared: &PreparedBook,
     ) -> (TempDir, Arc<ThumbHandle>) {
         let cache_dir = TempDir::new().expect("cache dir");
         let store = ThumbStore::open_at(cache_dir.path()).expect("store");
         let thumbs = Arc::new(
             store
-                .open_book(path, source.is_archive(), source.names())
+                .open_book(path, prepared.is_archive(), prepared.names())
                 .expect("book thumbs"),
         );
         (cache_dir, thumbs)
     }
 
-    fn page_dir(count: usize, size: u32) -> (TempDir, Arc<Source>) {
+    fn page_dir(count: usize, size: u32) -> (TempDir, PreparedBook) {
         let dir = TempDir::new().expect("create temp dir");
         for page in 0..count {
             let shade = u8::try_from(page % 256).expect("shade fits");
@@ -827,9 +880,9 @@ mod tests {
             )
             .expect("write page");
         }
-        let source =
-            Arc::new(Source::open(dir.path()).expect("temp source opens"));
-        (dir, source)
+        let prepared =
+            Source::prepare(dir.path(), 0).expect("temp source prepares");
+        (dir, prepared)
     }
 
     struct LoaderHarness {
@@ -838,25 +891,21 @@ mod tests {
     }
 
     impl LoaderHarness {
-        fn new() -> Self {
-            Self {
-                loader: DecodePool::new(
-                    testkit::TEST_MAX_TEXTURE_EDGE,
-                    testkit::noop_wake(),
-                )
-                .expect("decode pool"),
-                seen: Mutex::new(Vec::new()),
-            }
-        }
-
         fn start(
-            source: Arc<Source>,
+            prepared: PreparedBook,
             thumbs: Option<Arc<ThumbHandle>>,
             plan: WorkPlan,
         ) -> Self {
-            let mut harness = Self::new();
-            harness.loader.set_book(source, thumbs, plan);
-            harness
+            let mut loader = DecodePool::new(
+                testkit::TEST_MAX_TEXTURE_EDGE,
+                testkit::noop_wake(),
+            )
+            .expect("decode pool");
+            loader.open_book(prepared, thumbs, plan);
+            Self {
+                loader,
+                seen: Mutex::new(Vec::new()),
+            }
         }
 
         fn drain(&self) {
@@ -934,10 +983,10 @@ mod tests {
     #[test]
     fn an_archive_serves_page_and_records_thumb() {
         let fixture = Path::new(SEVENZ_FIXTURE);
-        let source = Arc::new(Source::open(fixture).expect("7z opens"));
-        let (_cache_dir, thumbs) = temp_thumbs(fixture, &source);
+        let prepared = Source::prepare(fixture, 0).expect("7z prepares");
+        let (_cache_dir, thumbs) = temp_thumbs(fixture, &prepared);
         let harness = LoaderHarness::start(
-            Arc::clone(&source),
+            prepared,
             Some(Arc::clone(&thumbs)),
             WorkPlan {
                 current: vec![0],
@@ -968,10 +1017,10 @@ mod tests {
             )
             .expect("write page");
         }
-        let source =
-            Arc::new(Source::open(dir.path()).expect("temp source opens"));
+        let prepared =
+            Source::prepare(dir.path(), 0).expect("temp source prepares");
         let harness = LoaderHarness::start(
-            Arc::clone(&source),
+            prepared,
             None,
             WorkPlan {
                 current: (0..5).collect(),
@@ -994,9 +1043,9 @@ mod tests {
         const REDUNDANT_DELIVERY_WAIT: Duration =
             Duration::from_millis(50);
 
-        let (_dir, source) = page_dir(1, UNSCALED_EDGE);
+        let (_dir, prepared) = page_dir(1, UNSCALED_EDGE);
         let harness = LoaderHarness::start(
-            Arc::clone(&source),
+            prepared,
             None,
             WorkPlan {
                 current: vec![0],
@@ -1027,25 +1076,30 @@ mod tests {
 
     #[test]
     fn unready_archive_slots_do_not_starve_and_wake_when_filled() {
-        use std::time::Duration;
-
-        const WORKER_PARK_SETTLE: Duration = Duration::from_millis(20);
-
         let names = ["p000.png", "p001.png", "p002.png"]
             .into_iter()
             .map(String::from)
             .collect();
-        let mut harness = LoaderHarness::new();
-        let (source, slots) = Source::from_test_slots(
-            names,
-            Some(harness.loader.ready_hook()),
-        )
-        .expect("test archive");
-        let source = Arc::new(source);
-        slots.fill(0, testkit::tiny_png(16, 16, [10, 20, 30, 255]));
-
-        harness.loader.set_book(
-            Arc::clone(&source),
+        let (release_sender, release_receiver) =
+            crossbeam_channel::bounded(0);
+        let prepared =
+            PreparedBook::from_materializer(names, move |slots| {
+                slots.fill(
+                    0,
+                    Ok(testkit::tiny_png(16, 16, [10, 20, 30, 255])
+                        .into()),
+                );
+                let _released = release_receiver.recv();
+                slots.fill(
+                    1,
+                    Ok(testkit::tiny_png(12, 12, [40, 50, 60, 255])
+                        .into()),
+                );
+                Ok(())
+            })
+            .expect("test archive");
+        let harness = LoaderHarness::start(
+            prepared,
             None,
             WorkPlan {
                 current: vec![1, 2, 0],
@@ -1054,17 +1108,25 @@ mod tests {
         );
         harness.ready("ready page 0 starved behind unready requests", 0);
 
-        thread::sleep(WORKER_PARK_SETTLE);
-        slots.fill(1, testkit::tiny_png(12, 12, [40, 50, 60, 255]));
+        testkit::eventually("scheduler never settled idle", || {
+            harness
+                .loader
+                .scheduler
+                .state
+                .lock()
+                .is_idle()
+                .then_some(())
+        });
+        release_sender.send(()).expect("release slot 1");
         harness.ready("worker never woke when requested slot filled", 1);
     }
 
     #[test]
     fn background_thumb_tier_records_thumbs_without_page_delivery() {
-        let (dir, source) = page_dir(3, UNSCALED_EDGE);
-        let (_cache_dir, thumbs) = temp_thumbs(dir.path(), &source);
+        let (dir, prepared) = page_dir(3, UNSCALED_EDGE);
+        let (_cache_dir, thumbs) = temp_thumbs(dir.path(), &prepared);
         let harness = LoaderHarness::start(
-            Arc::clone(&source),
+            prepared,
             Some(Arc::clone(&thumbs)),
             WorkPlan {
                 current: Vec::new(),
@@ -1085,49 +1147,16 @@ mod tests {
     }
 
     #[test]
-    fn thread_budget_scales_workers_and_threads() {
-        for (
-            cpus,
-            expected_workers,
-            threads_0,
-            threads_1,
-            threads_2,
-            threads_8,
-        ) in [
-            (1, 1, 1, 1, 1, 1),
-            (2, 1, 2, 2, 2, 2),
-            (3, 1, 3, 3, 3, 3),
-            (4, 2, 4, 4, 2, 2),
-            (8, 4, 8, 8, 4, 2),
-            (12, 4, 12, 12, 6, 3),
-            (64, 4, 64, 64, 32, 16),
-        ] {
-            let budget = ThreadBudget::for_cpus(testkit::nz(cpus));
-            assert_eq!(budget.worker_count(), expected_workers, "{cpus}");
-            assert_eq!(budget.threads_for(0), threads_0, "{cpus} j0");
-            assert_eq!(budget.threads_for(1), threads_1, "{cpus} j1");
-            assert_eq!(budget.threads_for(2), threads_2, "{cpus} j2");
-            assert_eq!(budget.threads_for(8), threads_8, "{cpus} j8");
-        }
-    }
-
-    #[test]
     fn fixed_pool_tiers_enforce_strict_priority_and_threads() {
-        let names =
-            (0..6).map(|index| format!("{index:03}.png")).collect();
-        let (source, slots) =
-            Source::from_test_slots(names, None).expect("test archive");
-        for index in 0..6 {
-            slots.fill(index, []);
-        }
-        let source = Arc::new(source);
+        let (_dir, prepared) = page_dir(6, UNSCALED_EDGE);
+        let source = Arc::new(prepared.start(None));
         let cache_dir = TempDir::new().expect("cache dir");
         let store = ThumbStore::open_at(cache_dir.path()).expect("store");
         let thumbs = Arc::new(
             store.open_book_with_key([7; 16], 6).expect("book thumbs"),
         );
         let (event_sender, _) = crossbeam_channel::unbounded();
-        let budget = ThreadBudget::for_cpus(testkit::nz(12));
+        let cpu_threads = testkit::nz(12);
         let mut book = ActiveBook::new(
             0,
             source,
@@ -1141,7 +1170,7 @@ mod tests {
         );
 
         let single_current_job =
-            book.take_job(budget, 0).expect("single current job");
+            book.take_job(cpu_threads, 0).expect("single current job");
         assert_eq!(
             (
                 single_current_job.page,
@@ -1151,16 +1180,16 @@ mod tests {
             (0, JobTier::Current, 12)
         );
         assert!(
-            book.take_job(budget, 1).is_none(),
+            book.take_job(cpu_threads, 1).is_none(),
             "lower tiers stay blocked while Tier 1 is in flight"
         );
         book.in_flight.remove(&0);
         book.served.insert(0);
 
         let first_lookahead =
-            book.take_job(budget, 0).expect("lookahead job 1");
+            book.take_job(cpu_threads, 0).expect("lookahead job 1");
         let second_lookahead =
-            book.take_job(budget, 1).expect("lookahead job 2");
+            book.take_job(cpu_threads, 1).expect("lookahead job 2");
         assert_eq!(
             (
                 first_lookahead.page,
@@ -1178,7 +1207,7 @@ mod tests {
             (2, JobTier::Lookahead, BACKGROUND_DECODE_THREADS)
         );
         assert!(
-            book.take_job(budget, 2).is_none(),
+            book.take_job(cpu_threads, 2).is_none(),
             "thumbs stay blocked while lookahead is active"
         );
 
@@ -1190,9 +1219,9 @@ mod tests {
         assert!(first_lookahead.cancel.load(Ordering::Relaxed));
         assert!(second_lookahead.cancel.load(Ordering::Relaxed));
         let first_current =
-            book.take_job(budget, 2).expect("current pair job 1");
+            book.take_job(cpu_threads, 2).expect("current pair job 1");
         let second_current =
-            book.take_job(budget, 3).expect("current pair job 2");
+            book.take_job(cpu_threads, 3).expect("current pair job 2");
         assert_eq!(
             (
                 first_current.page,
@@ -1220,13 +1249,13 @@ mod tests {
             thumb_anchor: Some((2, Direction::Forward)),
         });
         let thumb_job =
-            book.take_job(budget, 0).expect("background thumb job");
+            book.take_job(cpu_threads, 0).expect("background thumb job");
         assert_eq!(
             (thumb_job.page, thumb_job.tier, thumb_job.threads),
             (3, JobTier::Thumb, BACKGROUND_DECODE_THREADS)
         );
         assert!(
-            book.take_job(budget, 1).is_none(),
+            book.take_job(cpu_threads, 1).is_none(),
             "second worker stays idle while one background thumb is running"
         );
 

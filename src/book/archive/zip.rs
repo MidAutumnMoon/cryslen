@@ -10,8 +10,9 @@ use super::unpack;
 use super::unpack::ARCHIVE_READ_BUFFER_BYTES;
 use super::unpack::ArchiveListing;
 use super::unpack::ListedEntry;
-use super::unpack::PreparedArchive;
+use super::unpack::Materializer;
 use super::unpack::SeekBufReader;
+use crate::book::catalog::PageNames;
 use crate::image::pixels::Format;
 
 /// Listing reads the central directory, so a damaged local header fails
@@ -19,7 +20,7 @@ use crate::image::pixels::Format;
 pub fn prepare(
     path: &Path,
     reclaimable_bytes: u64,
-) -> eros::Result<PreparedArchive> {
+) -> eros::Result<(PageNames, Materializer)> {
     let reader =
         SeekBufReader::new(File::open(path)?, ARCHIVE_READ_BUFFER_BYTES);
     let mut zip = ZipArchive::new(reader)?;
@@ -44,27 +45,32 @@ pub fn prepare(
         unpacked_bytes,
     } = unpack::validated_listing(entries)?;
     unpack::check_memory_budget(unpacked_bytes, reclaimable_bytes)?;
-    Ok(PreparedArchive::new(names, move |archive_slots| {
-        for (page_index, entry_index) in indices.into_iter().enumerate() {
-            if archive_slots.is_canceled() {
-                break;
-            }
-            let page = match zip.by_index(entry_index) {
-                Ok(mut entry) => {
-                    let expected_bytes = entry.size();
-                    unpack::read_member(
-                        &mut entry,
-                        expected_bytes,
-                        archive_slots.cancel_flag(),
-                    )
-                    .map_err(Arc::new)
+    Ok((
+        names,
+        Materializer::new(move |archive_slots| {
+            for (page_index, entry_index) in
+                indices.into_iter().enumerate()
+            {
+                if archive_slots.is_canceled() {
+                    break;
                 }
-                Err(error) => Err(Arc::new(error.into())),
-            };
-            archive_slots.fill(page_index, page);
-        }
-        Ok(())
-    }))
+                let page = match zip.by_index(entry_index) {
+                    Ok(mut entry) => {
+                        let expected_bytes = entry.size();
+                        unpack::read_member(
+                            &mut entry,
+                            expected_bytes,
+                            archive_slots.cancel_flag(),
+                        )
+                        .map_err(Arc::new)
+                    }
+                    Err(error) => Err(Arc::new(error.into())),
+                };
+                archive_slots.fill(page_index, page);
+            }
+            Ok(())
+        }),
+    ))
 }
 
 #[cfg(test)]

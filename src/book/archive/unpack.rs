@@ -129,11 +129,10 @@ impl<Reader: Seek + ?Sized> Seek for CancellableRead<'_, Reader> {
 }
 
 type SlotValue = Result<Box<[u8]>, Arc<ErrorUnion>>;
-pub type ReadyHook = Arc<dyn Fn() + Send + Sync>;
 
 pub struct ArchiveSlots {
     slots: Box<[OnceLock<SlotValue>]>,
-    on_ready: Option<ReadyHook>,
+    on_ready: Option<Box<dyn Fn() + Send + Sync>>,
     cancel: Arc<AtomicBool>,
     resident_bytes: AtomicU64,
 }
@@ -147,10 +146,14 @@ impl Debug for ArchiveSlots {
 }
 
 impl ArchiveSlots {
-    pub fn new(count: usize, on_ready: Option<ReadyHook>) -> Self {
+    pub fn new(
+        page_count: usize,
+        on_ready: Option<Box<dyn Fn() + Send + Sync>>,
+    ) -> Self {
         use std::iter;
 
-        let slots = iter::repeat_with(OnceLock::new).take(count).collect();
+        let slots =
+            iter::repeat_with(OnceLock::new).take(page_count).collect();
         Self {
             slots,
             on_ready,
@@ -230,36 +233,25 @@ impl ArchiveSlots {
 type MaterializeBody =
     Box<dyn FnOnce(&Arc<ArchiveSlots>) -> eros::Result<()> + Send>;
 
-pub struct PreparedArchive {
-    names: PageNames,
-    body: MaterializeBody,
-}
+pub struct Materializer(MaterializeBody);
 
-impl PreparedArchive {
+impl Materializer {
     pub fn new(
-        names: PageNames,
         body: impl FnOnce(&Arc<ArchiveSlots>) -> eros::Result<()>
         + Send
         + 'static,
     ) -> Self {
-        Self {
-            names,
-            body: Box::new(body),
-        }
-    }
-
-    pub const fn names(&self) -> &PageNames {
-        &self.names
+        Self(Box::new(body))
     }
 
     pub fn start(
         self,
-        on_ready: Option<ReadyHook>,
-    ) -> (PageNames, Arc<ArchiveSlots>) {
-        let slots =
-            Arc::new(ArchiveSlots::new(self.names.len(), on_ready));
-        spawn_materialize(&slots, self.body);
-        (self.names, slots)
+        page_count: usize,
+        on_ready: Option<Box<dyn Fn() + Send + Sync>>,
+    ) -> Arc<ArchiveSlots> {
+        let slots = Arc::new(ArchiveSlots::new(page_count, on_ready));
+        spawn_materialize(&slots, self.0);
+        slots
     }
 }
 

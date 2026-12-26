@@ -15,8 +15,7 @@ use crate::book::archive::rar;
 use crate::book::archive::sevenz;
 use crate::book::archive::unpack;
 use crate::book::archive::unpack::ArchiveSlots;
-use crate::book::archive::unpack::PreparedArchive;
-use crate::book::archive::unpack::ReadyHook;
+use crate::book::archive::unpack::Materializer;
 use crate::book::archive::zip;
 use crate::book::catalog;
 use crate::book::catalog::PageNames;
@@ -25,57 +24,68 @@ use crate::image::pixels::Format;
 
 pub type PageRead<'source> = Result<Cow<'source, [u8]>, Arc<ErrorUnion>>;
 
-#[cfg(test)]
-pub struct TestArchiveSlots(Arc<ArchiveSlots>);
-
-#[cfg(test)]
-impl TestArchiveSlots {
-    pub fn fill(&self, index: usize, bytes: impl Into<Box<[u8]>>) {
-        self.0.fill(index, Ok(bytes.into()));
-    }
-}
-
 enum PreparedBackend {
-    Directory { names: PageNames, dir: PathBuf },
-    Archive(PreparedArchive),
+    Directory(PathBuf),
+    Archive(Materializer),
 }
 
-/// Prepared book whose headers passed validation; `start` spawns any
-/// background archive unpack once the previous book has been dropped.
-pub struct PreparedBook(PreparedBackend);
+/// Validated book; archive extraction does not begin until [`Self::start`].
+pub struct PreparedBook {
+    names: PageNames,
+    backend: PreparedBackend,
+}
 
 impl PreparedBook {
     fn directory(names: PageNames, dir: PathBuf) -> Self {
-        Self(PreparedBackend::Directory { names, dir })
-    }
-
-    fn archive(prepared: PreparedArchive) -> Self {
-        Self(PreparedBackend::Archive(prepared))
-    }
-
-    pub fn names(&self) -> &PageNames {
-        match &self.0 {
-            PreparedBackend::Directory { names, .. } => names,
-            PreparedBackend::Archive(prepared) => prepared.names(),
+        Self {
+            names,
+            backend: PreparedBackend::Directory(dir),
         }
     }
 
+    fn archive((names, materializer): (PageNames, Materializer)) -> Self {
+        Self {
+            names,
+            backend: PreparedBackend::Archive(materializer),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_materializer(
+        names: Vec<String>,
+        body: impl FnOnce(&Arc<ArchiveSlots>) -> eros::Result<()>
+        + Send
+        + 'static,
+    ) -> eros::Result<Self> {
+        Ok(Self::archive((
+            unpack::non_empty_names(names)?,
+            Materializer::new(body),
+        )))
+    }
+
+    pub fn names(&self) -> &PageNames {
+        &self.names
+    }
+
     pub const fn is_archive(&self) -> bool {
-        matches!(self.0, PreparedBackend::Archive(_))
+        matches!(self.backend, PreparedBackend::Archive(_))
     }
 
     #[must_use = "starts any background archive unpack and returns the only source handle"]
-    pub fn start(self, on_ready: Option<ReadyHook>) -> Source {
-        let (names, backend) = match self.0 {
-            PreparedBackend::Directory { names, dir } => {
-                (names, Backend::Directory(dir))
-            }
-            PreparedBackend::Archive(prepared) => {
-                let (names, slots) = prepared.start(on_ready);
-                (names, Backend::Archive(slots))
-            }
+    pub fn start(
+        self,
+        on_ready: Option<Box<dyn Fn() + Send + Sync>>,
+    ) -> Source {
+        let backend = match self.backend {
+            PreparedBackend::Directory(dir) => Backend::Directory(dir),
+            PreparedBackend::Archive(materializer) => Backend::Archive(
+                materializer.start(self.names.len(), on_ready),
+            ),
         };
-        Source { names, backend }
+        Source {
+            names: self.names,
+            backend,
+        }
     }
 }
 
@@ -144,19 +154,6 @@ impl Source {
             unpack::non_empty_names(names)?,
             dir.to_path_buf(),
         ))
-    }
-
-    #[cfg(test)]
-    pub fn from_test_slots(
-        names: Vec<String>,
-        on_ready: Option<ReadyHook>,
-    ) -> eros::Result<(Self, TestArchiveSlots)> {
-        let slots = Arc::new(ArchiveSlots::new(names.len(), on_ready));
-        let source = Self {
-            names: unpack::non_empty_names(names)?,
-            backend: Backend::Archive(Arc::clone(&slots)),
-        };
-        Ok((source, TestArchiveSlots(slots)))
     }
 
     /// Every page's entry name, in reading order.

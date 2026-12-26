@@ -14,8 +14,9 @@ use super::unpack;
 use super::unpack::ARCHIVE_READ_BUFFER_BYTES;
 use super::unpack::ArchiveListing;
 use super::unpack::ListedEntry;
-use super::unpack::PreparedArchive;
+use super::unpack::Materializer;
 use super::unpack::SeekBufReader;
+use crate::book::catalog::PageNames;
 use crate::image::pixels::Format;
 
 /// No password: a 7z with encrypted headers fails to open, and the
@@ -23,7 +24,7 @@ use crate::image::pixels::Format;
 pub fn prepare(
     path: &Path,
     reclaimable_bytes: u64,
-) -> eros::Result<PreparedArchive> {
+) -> eros::Result<(PageNames, Materializer)> {
     const BLOCK_DECODER_THREADS: u32 = 1;
 
     let mut reader =
@@ -58,55 +59,59 @@ pub fn prepare(
         .enumerate()
         .map(|(index, name)| (name.clone(), index))
         .collect();
-    Ok(PreparedArchive::new(names, move |archive_slots| {
-        for page_index in plan.empty_pages {
-            archive_slots.fill(page_index, Ok(Box::new([])));
-        }
-        let unpack_password = Password::empty();
-        for planned in plan.blocks {
-            if archive_slots.is_canceled() {
-                break;
+    Ok((
+        names,
+        Materializer::new(move |archive_slots| {
+            for page_index in plan.empty_pages {
+                archive_slots.fill(page_index, Ok(Box::new([])));
             }
-            let mut remaining_pages = planned.page_count.get();
-            let mut cancellable_reader = unpack::CancellableRead::new(
-                &mut reader,
-                archive_slots.cancel_flag(),
-            );
-            let decoder = BlockDecoder::new(
-                BLOCK_DECODER_THREADS,
-                planned.index,
-                &archive,
-                &unpack_password,
-                &mut cancellable_reader,
-            );
-            match decoder.for_each_entries(&mut |entry, data| {
+            let unpack_password = Password::empty();
+            for planned in plan.blocks {
                 if archive_slots.is_canceled() {
-                    return Ok(false);
+                    break;
                 }
-                let page_index = (!entry.is_directory())
-                    .then(|| page_by_name.get(&entry.name).copied())
-                    .flatten();
-                if let Some(index) = page_index {
-                    archive_slots.fill(
-                        index,
-                        unpack::read_member(
-                            data,
-                            entry.size(),
-                            archive_slots.cancel_flag(),
-                        )
-                        .map_err(Arc::new),
-                    );
-                    remaining_pages = remaining_pages.saturating_sub(1);
+                let mut remaining_pages = planned.page_count.get();
+                let mut cancellable_reader = unpack::CancellableRead::new(
+                    &mut reader,
+                    archive_slots.cancel_flag(),
+                );
+                let decoder = BlockDecoder::new(
+                    BLOCK_DECODER_THREADS,
+                    planned.index,
+                    &archive,
+                    &unpack_password,
+                    &mut cancellable_reader,
+                );
+                match decoder.for_each_entries(&mut |entry, data| {
+                    if archive_slots.is_canceled() {
+                        return Ok(false);
+                    }
+                    let page_index = (!entry.is_directory())
+                        .then(|| page_by_name.get(&entry.name).copied())
+                        .flatten();
+                    if let Some(index) = page_index {
+                        archive_slots.fill(
+                            index,
+                            unpack::read_member(
+                                data,
+                                entry.size(),
+                                archive_slots.cancel_flag(),
+                            )
+                            .map_err(Arc::new),
+                        );
+                        remaining_pages =
+                            remaining_pages.saturating_sub(1);
+                    }
+                    Ok(remaining_pages > 0 && !archive_slots.is_canceled())
+                }) {
+                    Ok(_) => {}
+                    Err(_) if archive_slots.is_canceled() => break,
+                    Err(error) => return Err(error.into()),
                 }
-                Ok(remaining_pages > 0 && !archive_slots.is_canceled())
-            }) {
-                Ok(_) => {}
-                Err(_) if archive_slots.is_canceled() => break,
-                Err(error) => return Err(error.into()),
             }
-        }
-        Ok(())
-    }))
+            Ok(())
+        }),
+    ))
 }
 
 struct PlannedBlock {

@@ -12,7 +12,8 @@ use super::unpack;
 use super::unpack::ArchiveListing;
 use super::unpack::ArchiveSlots;
 use super::unpack::ListedEntry;
-use super::unpack::PreparedArchive;
+use super::unpack::Materializer;
+use crate::book::catalog::PageNames;
 use crate::image::pixels::Format;
 
 /// Buffers one page and commits it to its slot when `rars` flushes the
@@ -43,7 +44,7 @@ impl io::Write for SlotWriter {
 pub fn prepare(
     path: &Path,
     reclaimable_bytes: u64,
-) -> eros::Result<PreparedArchive> {
+) -> eros::Result<(PageNames, Materializer)> {
     /// Packed read-ahead, filter scratch and block staging held beside a
     /// RAR5/7 history window during a sequential read.
     const RAR5_STAGING_PEAK_BYTES: u64 = 40 * 1024 * 1024;
@@ -127,64 +128,68 @@ pub fn prepare(
         });
 
     let page_count = names.len();
-    Ok(PreparedArchive::new(names, move |archive_slots| {
-        let cancellation = rars::ReadCancellation::from(Arc::clone(
-            archive_slots.cancel_flag(),
-        ));
-        let mut options = rars::ArchiveReadOptions::new()
-            .with_cancellation(&cancellation)
-            .with_max_rar50_dictionary_bytes(max_dictionary_bytes)
-            .with_max_member_output_bytes(max_page_bytes)
-            .with_max_total_output_bytes(unpacked_bytes)
-            .with_solid_skip_budget(skipped_member_bytes);
-        if let Some(limit) = workspace_limit_bytes {
-            options = options.with_max_reader_workspace_bytes(limit);
-        }
-        let mut remaining_pages = page_count;
-        let result = archive.extract_with_control_and_errors(
-            options,
-            |member| {
-                if remaining_pages == 0 {
-                    return Ok(rars::ExtractionDecision::Stop);
-                }
-                let Some(&page_index) =
-                    page_by_raw_name.get(member.meta.name_bytes())
-                else {
-                    return Ok(rars::ExtractionDecision::Skip);
-                };
-                remaining_pages -= 1;
-                let capacity = unpack::preallocated_capacity(
-                    member.meta.unpacked_size,
-                );
-                Ok(rars::ExtractionDecision::Extract(Box::new(
-                    SlotWriter {
-                        slots: Arc::clone(archive_slots),
-                        page_index,
-                        bytes: Vec::with_capacity(capacity),
-                    },
-                )))
-            },
-            |member, error| {
-                if let Some(&page_index) =
-                    page_by_raw_name.get(member.meta.name_bytes())
-                {
-                    let error: ErrorUnion = error.clone().into();
-                    archive_slots.fill(page_index, Err(Arc::new(error)));
-                }
-                Ok(rars::ExtractionErrorAction::Continue)
-            },
-        );
-        match result {
-            Ok(_) => Ok(()),
-            Err(error)
-                if archive_slots.is_canceled()
-                    && error.kind() == rars::ErrorKind::Cancelled =>
-            {
-                Ok(())
+    Ok((
+        names,
+        Materializer::new(move |archive_slots| {
+            let cancellation = rars::ReadCancellation::from(Arc::clone(
+                archive_slots.cancel_flag(),
+            ));
+            let mut options = rars::ArchiveReadOptions::new()
+                .with_cancellation(&cancellation)
+                .with_max_rar50_dictionary_bytes(max_dictionary_bytes)
+                .with_max_member_output_bytes(max_page_bytes)
+                .with_max_total_output_bytes(unpacked_bytes)
+                .with_solid_skip_budget(skipped_member_bytes);
+            if let Some(limit) = workspace_limit_bytes {
+                options = options.with_max_reader_workspace_bytes(limit);
             }
-            Err(error) => Err(error.into()),
-        }
-    }))
+            let mut remaining_pages = page_count;
+            let result = archive.extract_with_control_and_errors(
+                options,
+                |member| {
+                    if remaining_pages == 0 {
+                        return Ok(rars::ExtractionDecision::Stop);
+                    }
+                    let Some(&page_index) =
+                        page_by_raw_name.get(member.meta.name_bytes())
+                    else {
+                        return Ok(rars::ExtractionDecision::Skip);
+                    };
+                    remaining_pages -= 1;
+                    let capacity = unpack::preallocated_capacity(
+                        member.meta.unpacked_size,
+                    );
+                    Ok(rars::ExtractionDecision::Extract(Box::new(
+                        SlotWriter {
+                            slots: Arc::clone(archive_slots),
+                            page_index,
+                            bytes: Vec::with_capacity(capacity),
+                        },
+                    )))
+                },
+                |member, error| {
+                    if let Some(&page_index) =
+                        page_by_raw_name.get(member.meta.name_bytes())
+                    {
+                        let error: ErrorUnion = error.clone().into();
+                        archive_slots
+                            .fill(page_index, Err(Arc::new(error)));
+                    }
+                    Ok(rars::ExtractionErrorAction::Continue)
+                },
+            );
+            match result {
+                Ok(_) => Ok(()),
+                Err(error)
+                    if archive_slots.is_canceled()
+                        && error.kind() == rars::ErrorKind::Cancelled =>
+                {
+                    Ok(())
+                }
+                Err(error) => Err(error.into()),
+            }
+        }),
+    ))
 }
 
 #[cfg(test)]
