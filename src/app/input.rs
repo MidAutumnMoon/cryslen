@@ -9,7 +9,7 @@ use winit::keyboard::PhysicalKey;
 
 use crate::app::layout::FitMode;
 use crate::app::layout::ReadingMode;
-use crate::book::catalog::Direction;
+use crate::book::order::Direction;
 
 #[derive(Default)]
 pub struct PointerState {

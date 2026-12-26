@@ -19,7 +19,7 @@ use std::sync::atomic::Ordering;
 
 use eros::ErrorUnion;
 
-use crate::book::catalog::PageNames;
+use crate::book::order::PageNames;
 use crate::book::order;
 
 pub const ARCHIVE_READ_BUFFER_BYTES: usize = 64 * 1024;
@@ -295,13 +295,6 @@ fn available_memory_bytes() -> Option<u64> {
         .checked_mul(BYTES_PER_KIB)
 }
 
-pub fn non_empty_names(names: Vec<String>) -> eros::Result<PageNames> {
-    let Some(names) = PageNames::new(names) else {
-        eros::bail!("no image pages found");
-    };
-    Ok(names)
-}
-
 /// The first name a sorted listing carries twice, if any. Two pages
 /// would then share one entry's bytes, or one page would find no
 /// entry, so the listing refuses them.
@@ -347,7 +340,7 @@ pub fn validated_listing<Key>(
         eros::bail!("duplicate entry name: {name}");
     }
     Ok(ArchiveListing {
-        names: non_empty_names(names)?,
+        names: PageNames::new(names)?,
         keys,
         unpacked_bytes,
     })

@@ -12,7 +12,7 @@ use super::unpack::ArchiveListing;
 use super::unpack::ListedEntry;
 use super::unpack::Materializer;
 use super::unpack::SeekBufReader;
-use crate::book::catalog::PageNames;
+use crate::book::order::PageNames;
 use crate::image::pixels::Format;
 
 /// Listing reads the central directory, so a damaged local header fails

@@ -19,7 +19,7 @@ use crate::app::layout::FitMode;
 use crate::app::layout::ReadingMode;
 use crate::app::layout::Spread;
 use crate::app::layout::Viewport;
-use crate::book::catalog;
+use crate::book::order;
 use crate::image::pixels::Format;
 
 const BAR_HEIGHT: f32 = 32.0;
@@ -382,7 +382,7 @@ fn status_content_job(
         );
     }
     let (inner_dir, stem, extension) =
-        catalog::split_entry_display(status.entry);
+        order::split_entry_display(status.entry);
     if let Some(inner_dir) = inner_dir {
         append_name_part(
             inner_dir,

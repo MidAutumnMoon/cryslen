@@ -38,7 +38,7 @@ const THUMB_DATABASE_FILENAME: &str = "thumbs-v1.redb";
 const THUMB_DATABASE_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const THUMB_DATABASE_FILE_MODE: u32 = 0o600;
 
-type BookKey = [u8; 16];
+pub type BookKey = [u8; 16];
 type StoredThumb<'bytes> = (u32, u32, u8, &'bytes [u8]);
 
 const BOOKS_TABLE: TableDefinition<'_, BookKey, (u64, u64)> =
@@ -54,15 +54,15 @@ pub struct ThumbStore {
 impl ThumbStore {
     pub fn open() -> Option<Self> {
         let root = default_cache_dir()?;
-        Self::open_dir(&root)
+        Self::open_cache_dir(&root)
     }
 
     #[cfg(test)]
     pub fn open_at(root: &Path) -> Option<Self> {
-        Self::open_dir(root)
+        Self::open_cache_dir(root)
     }
 
-    fn open_dir(root: &Path) -> Option<Self> {
+    fn open_cache_dir(root: &Path) -> Option<Self> {
         if make_dir(root).is_none() {
             tracing::warn!(root = %root.display(), "thumb pack disabled");
             return None;
@@ -75,25 +75,6 @@ impl ThumbStore {
     }
 
     pub fn open_book(
-        &self,
-        path: &Path,
-        archive: bool,
-        names: &[String],
-    ) -> Option<ThumbHandle> {
-        let key = book_key(path, archive, names)?;
-        self.open_book_key(key, names.len())
-    }
-
-    #[cfg(test)]
-    pub fn open_book_with_key(
-        &self,
-        book_key: BookKey,
-        page_count: usize,
-    ) -> Option<ThumbHandle> {
-        self.open_book_key(book_key, page_count)
-    }
-
-    fn open_book_key(
         &self,
         book_key: BookKey,
         page_count: usize,
@@ -556,75 +537,6 @@ fn default_cache_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".cache").join("cryslen"))
 }
 
-#[expect(
-    clippy::little_endian_bytes,
-    reason = "book_key hashes metadata fields in fixed little-endian order"
-)]
-fn book_key(
-    path: &Path,
-    archive: bool,
-    names: &[String],
-) -> Option<[u8; 16]> {
-    use crate::book::catalog;
-    use xxhash_rust::xxh3::Xxh3;
-
-    const KEY_FIELD_SEPARATOR: &[u8] = b"\0";
-    const ENTRY_METADATA_PRESENT_TAG: &[u8] = &[1];
-    const ENTRY_METADATA_MISSING_TAG: &[u8] = &[0];
-
-    let normalized = catalog::normalize_path(path);
-    let metadata = fs::metadata(&normalized).ok()?;
-    let modified = metadata
-        .modified()
-        .ok()?
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default();
-
-    let mut hasher = Xxh3::new();
-    hasher.update(if archive {
-        b"archive".as_slice()
-    } else {
-        b"dir".as_slice()
-    });
-    hasher.update(KEY_FIELD_SEPARATOR);
-    hasher.update(normalized.as_os_str().as_encoded_bytes());
-    hasher.update(KEY_FIELD_SEPARATOR);
-    if archive {
-        hasher.update(&metadata.len().to_le_bytes());
-    }
-    hasher.update(&modified.as_secs().to_le_bytes());
-    hasher.update(&modified.subsec_nanos().to_le_bytes());
-    hasher.update(&(names.len() as u64).to_le_bytes());
-    for name in names {
-        hasher.update(name.as_bytes());
-        hasher.update(KEY_FIELD_SEPARATOR);
-        if !archive {
-            match fs::metadata(normalized.join(name)) {
-                Ok(entry_metadata) => {
-                    let entry_modified = entry_metadata
-                        .modified()
-                        .ok()
-                        .and_then(|time| {
-                            time.duration_since(SystemTime::UNIX_EPOCH)
-                                .ok()
-                        })
-                        .unwrap_or_default();
-                    hasher.update(ENTRY_METADATA_PRESENT_TAG);
-                    hasher.update(&entry_metadata.len().to_le_bytes());
-                    hasher.update(&entry_modified.as_secs().to_le_bytes());
-                    hasher.update(
-                        &entry_modified.subsec_nanos().to_le_bytes(),
-                    );
-                }
-                Err(_) => {
-                    hasher.update(ENTRY_METADATA_MISSING_TAG);
-                }
-            }
-        }
-    }
-    Some(hasher.digest128().to_le_bytes())
-}
-
 fn make_dir(path: &Path) -> Option<()> {
     use std::fs::DirBuilder;
     use std::os::unix::fs::DirBuilderExt as _;
@@ -694,7 +606,7 @@ mod tests {
         let (thumb_b, _) = sample_thumb(24, 10);
 
         let pack =
-            store.open_book_with_key([0x33; 16], 4).expect("book pack");
+            store.open_book([0x33; 16], 4).expect("book pack");
         pack.record(0, thumb_a);
         pack.record(2, thumb_b.clone());
         pack.record(0, thumb_b);
@@ -716,13 +628,13 @@ mod tests {
 
         let peer_store = ThumbStore::open_at(&root).expect("peer store");
         let middle_pack = peer_store
-            .open_book_with_key(middle_key, 4)
+            .open_book(middle_key, 4)
             .expect("middle pack");
         middle_pack.record(1, thumb_b);
         drop(middle_pack);
 
         let reopened = store
-            .open_book_with_key(middle_key, 4)
+            .open_book(middle_key, 4)
             .expect("reopened pack");
         assert!(reopened.has(1));
         assert!(!reopened.has(0));
@@ -737,7 +649,7 @@ mod tests {
         now_secs: u64,
         cap_bytes: u64,
     ) {
-        let pack = store.open_book_with_key(key, 4).expect("book pack");
+        let pack = store.open_book(key, 4).expect("book pack");
         for &page in pages {
             pack.record(page, thumb.clone());
         }
@@ -786,14 +698,14 @@ mod tests {
         let check_store = ThumbStore::open_at(&root).expect("check store");
         assert!(
             !check_store
-                .open_book_with_key(oldest_key, 4)
+                .open_book(oldest_key, 4)
                 .expect("check oldest")
                 .has(0),
             "oldest book should be pruned"
         );
         assert!(
             check_store
-                .open_book_with_key(middle_key, 4)
+                .open_book(middle_key, 4)
                 .expect("check middle")
                 .has(1),
             "newer middle book should survive"
@@ -806,7 +718,7 @@ mod tests {
         let (thumb_b, _) = sample_thumb(24, 10);
         let key = [0x33; 16];
 
-        let initial = store.open_book_with_key(key, 4).expect("pack");
+        let initial = store.open_book(key, 4).expect("pack");
         initial.record(0, thumb_b.clone());
         initial.flush();
         drop(initial);
@@ -818,7 +730,7 @@ mod tests {
         let recovered_store =
             ThumbStore::open_at(&root).expect("recovered store");
         let recovered = recovered_store
-            .open_book_with_key(key, 4)
+            .open_book(key, 4)
             .expect("recovered pack");
         assert!(!recovered.has(0));
         recovered.record(0, thumb_b);
@@ -859,33 +771,10 @@ mod tests {
         let migrated_store =
             ThumbStore::open_at(&root).expect("migrated store");
         let migrated = migrated_store
-            .open_book_with_key([0x33; 16], 4)
+            .open_book([0x33; 16], 4)
             .expect("migrated pack");
         migrated.record(0, thumb_b);
         migrated.flush();
         assert!(migrated.load(0).is_some());
-    }
-
-    #[test]
-    fn dir_book_key_changes_when_member_file_changes() {
-        let (_dir, _root, store) = open_temp_store();
-        let book_dir = TempDir::new().expect("book dir");
-        let page_path = book_dir.path().join("000.png");
-        let names = vec![String::from("000.png")];
-        let (thumb, _) = sample_thumb(24, 10);
-
-        fs::write(&page_path, b"first-version").expect("write v1");
-        let first_handle = store
-            .open_book(book_dir.path(), false, &names)
-            .expect("first handle");
-        first_handle.record(0, thumb);
-        first_handle.flush();
-        assert!(first_handle.has(0));
-
-        fs::write(&page_path, b"second-version-longer").expect("write v2");
-        let second_handle = store
-            .open_book(book_dir.path(), false, &names)
-            .expect("second handle");
-        assert!(!second_handle.has(0));
     }
 }

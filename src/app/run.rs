@@ -27,12 +27,12 @@ use crate::app::layout::FitMode;
 use crate::app::layout::ReadingMode;
 use crate::app::layout::Viewport;
 use crate::app::reading::Reading;
-use crate::book::catalog;
-use crate::book::catalog::Direction;
-use crate::book::catalog::PageNames;
 use crate::book::loader::DecodePool;
 use crate::book::loader::PageEvent;
+use crate::book::order::PageNames;
 use crate::book::playback::Playback;
+use crate::book::source;
+use crate::book::source::PreparedBook;
 use crate::book::source::Source;
 use crate::book::thumbs::ThumbHandle;
 use crate::book::thumbs::ThumbStore;
@@ -109,7 +109,6 @@ fn reading_status_line<'text, Item>(
 }
 
 struct LoadedBook {
-    path: PathBuf,
     book_name: Option<String>,
     source: Arc<Source>,
     reading: Reading,
@@ -119,10 +118,6 @@ struct LoadedBook {
 }
 
 impl LoadedBook {
-    fn sibling(&self, direction: Direction) -> Option<PathBuf> {
-        catalog::sibling(&self.path, self.source.is_archive(), direction)
-    }
-
     fn reconcile(
         &mut self,
         decoder: &DecodePool,
@@ -240,7 +235,7 @@ struct OpeningLabel {
 
 impl OpeningLabel {
     fn from_path(path: &Path) -> Self {
-        let normalized = catalog::normalize_path(path);
+        let normalized = source::normalize_path(path);
         let book = normalized
             .parent()
             .and_then(Path::file_name)
@@ -267,7 +262,7 @@ impl OpeningLabel {
 }
 
 pub struct App {
-    initial_open: Option<(PathBuf, Option<String>)>,
+    initial_path: Option<PathBuf>,
     opening_label: OpeningLabel,
     wake: Arc<dyn Fn() + Send + Sync>,
     window: Option<Window>,
@@ -288,7 +283,6 @@ impl App {
         use winit::event_loop::EventLoop;
 
         let opening_label = OpeningLabel::from_path(path);
-        let initial_open = catalog::resolve_source_target(path);
         let event_loop = EventLoop::<Wake>::with_user_event().build()?;
         let proxy = event_loop.create_proxy();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -297,7 +291,7 @@ impl App {
             }
         });
         let mut app = Self {
-            initial_open: Some(initial_open),
+            initial_path: Some(path.to_path_buf()),
             opening_label,
             wake,
             window: None,
@@ -325,54 +319,37 @@ impl App {
         event_loop.exit();
     }
 
-    fn open_book(&mut self, path: PathBuf, land_on: Option<&str>) {
-        let Some(max_texture_edge) =
-            self.window.as_ref().map(Window::max_texture_edge)
+    fn adopt_book(&mut self, prepared: PreparedBook) {
+        let (Some(window), Some(decoder)) =
+            (self.window.as_mut(), self.decoder.as_mut())
         else {
             return;
         };
-        if self.decoder.is_none() {
-            return;
-        }
-        let reclaimable_bytes = self
-            .book
-            .as_deref()
-            .map_or(0, |book| book.source.archive_resident_bytes());
-        let prepared = match Source::prepare(&path, reclaimable_bytes) {
-            Ok(prepared) => prepared,
-            Err(fault) => {
-                tracing::warn!(%fault, path = %path.display(), "book open failed");
-                self.open_fault = Some(fault.to_string());
-                self.needs_redraw = true;
-                return;
-            }
-        };
+        let max_texture_edge = window.max_texture_edge();
         let book_thumbs = self.thumb_store.as_ref().and_then(|store| {
-            store.open_book(&path, prepared.is_archive(), prepared.names())
+            store.open_book(prepared.thumb_key()?, prepared.names().len())
         });
         let previous_view = self.book.take().map(|previous| {
             (previous.reading.mode(), previous.reading.fit_mode())
         });
-        if let Some(window) = &mut self.window {
-            window.pages_mut().cache_mut().clear();
-        }
-        let Some(decoder) = self.decoder.as_mut() else {
-            return;
+        window.pages_mut().cache_mut().clear();
+        let default_mode = if prepared.is_archive() {
+            ReadingMode::Manga
+        } else {
+            ReadingMode::Normal
         };
-        let is_archive = prepared.is_archive();
-        let (mode, fit_mode) = previous_view.unwrap_or_else(|| {
-            let mode = if is_archive {
-                ReadingMode::Manga
-            } else {
-                ReadingMode::Normal
-            };
-            (mode, FitMode::default())
-        });
-        let book_name = path
+        let (mode, fit_mode) = previous_view
+            .unwrap_or_else(|| (default_mode, FitMode::default()));
+        let book_name = prepared
+            .path()
             .file_name()
             .map(|name| name.to_string_lossy().into_owned());
-        let (reading, initial_plan) =
-            Reading::open(prepared.names(), land_on, mode, fit_mode);
+        let (reading, initial_plan) = Reading::open(
+            prepared.names(),
+            prepared.land_on(),
+            mode,
+            fit_mode,
+        );
         let thumb_handle = book_thumbs.map(Arc::new);
         let source = decoder.open_book(
             prepared,
@@ -380,7 +357,7 @@ impl App {
             initial_plan,
         );
         tracing::debug!(
-            path = %path.display(),
+            path = %source.path().display(),
             count = reading.page_count().get(),
             "book adopted"
         );
@@ -390,7 +367,6 @@ impl App {
             Arc::clone(&self.wake),
         );
         let loaded_book = LoadedBook {
-            path,
             book_name,
             source,
             reading,
@@ -741,15 +717,17 @@ impl App {
                 }
             }
             Action::SwitchBook(direction) => {
-                let Some(path) = self
-                    .book
-                    .as_deref()
-                    .and_then(|book| book.sibling(direction))
-                else {
+                let Some(prepared) = self.book.as_deref().and_then(|book| {
+                    PreparedBook::open_sibling(
+                        book.source.path(),
+                        direction,
+                        book.source.archive_resident_bytes(),
+                    )
+                }) else {
                     return;
                 };
-                tracing::debug!(path = %path.display(), "book switch");
-                self.open_book(path, None);
+                tracing::debug!(path = %prepared.path().display(), "book switch");
+                self.adopt_book(prepared);
             }
             Action::Turn(turn) => {
                 let Some(book) = self.book.as_deref_mut() else {
@@ -792,8 +770,15 @@ impl ApplicationHandler<Wake> for App {
         self.decoder = Some(decoder);
         self.window = Some(window);
         self.needs_redraw = true;
-        if let Some((path, land_on)) = self.initial_open.take() {
-            self.open_book(path, land_on.as_deref());
+        if let Some(path) = self.initial_path.take() {
+            match PreparedBook::open(&path) {
+                Ok(prepared) => self.adopt_book(prepared),
+                Err(fault) => {
+                    tracing::warn!(%fault, path = %path.display(), "book open failed");
+                    self.open_fault = Some(fault.to_string());
+                    self.needs_redraw = true;
+                }
+            }
         }
     }
 
@@ -944,6 +929,7 @@ mod tests {
     #[test]
     fn status_line_covers_unloaded_waiting_format_and_faults() {
         use crate::app::layout::Spread;
+        use crate::book::order::Direction;
         use crate::image::pixels::PageInfo;
         use crate::testkit;
 

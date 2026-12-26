@@ -16,7 +16,7 @@ use super::unpack::ArchiveListing;
 use super::unpack::ListedEntry;
 use super::unpack::Materializer;
 use super::unpack::SeekBufReader;
-use crate::book::catalog::PageNames;
+use crate::book::order::PageNames;
 use crate::image::pixels::Format;
 
 /// No password: a 7z with encrypted headers fails to open, and the

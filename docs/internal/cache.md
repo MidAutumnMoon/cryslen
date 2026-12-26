@@ -10,7 +10,7 @@
 
 - One shared `redb` database of lossy WebP thumbnails at `$XDG_CACHE_HOME/cryslen/thumbs-v1.redb` (`src/book/thumbs.rs`), opened once per `App` as `ThumbStore` with per-book `ThumbHandle` instances.
 - Safe across concurrent `cy` windows (`MultiWriter`), recreates on corruption or schema/table mismatch, tracks page presence with lock-free `AtomicBool` flags in RAM so warm opens skip payload reads, reads via `redb` MVCC directly, and flushes/touches asynchronously via `DecodePool`'s `rayon::ThreadPool` (`try_flush` at 32 pending items, blocking `flush` on `ThumbHandle::drop`).
-- Directory `book_key` hashes per-entry `(len, mtime)` alongside archive `(len, mtime)` so edits invalidate stale cached thumbnails.
+- `PreparedBook::thumb_key` (`src/book/source.rs`) hashes directory `mtime` and per-entry `(len, mtime)` for directories, or archive `(len, mtime)` and entry names for archives, and passes the 128-bit `BookKey` into `ThumbStore::open_book`.
 
 ## Decode pool (`src/book/loader.rs`)
 

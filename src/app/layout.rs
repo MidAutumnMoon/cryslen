@@ -5,8 +5,8 @@ use std::num::NonZeroUsize;
 use strum::IntoStaticStr;
 use strum::VariantArray;
 
-use crate::book::catalog::Direction;
-use crate::book::catalog::PageNames;
+use crate::book::order::Direction;
+use crate::book::order::PageNames;
 use crate::render::frame::DrawQuad;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, IntoStaticStr, VariantArray)]

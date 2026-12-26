@@ -16,7 +16,7 @@ use crossbeam_channel::Sender;
 use parking_lot::Mutex;
 use rayon::ThreadPool;
 
-use crate::book::catalog::Direction;
+use crate::book::order::Direction;
 use crate::book::source::PreparedBook;
 use crate::book::source::Source;
 use crate::book::thumbs::ThumbHandle;
@@ -856,14 +856,16 @@ mod tests {
     const UNSCALED_EDGE: u32 = 16;
 
     fn temp_thumbs(
-        path: &Path,
         prepared: &PreparedBook,
     ) -> (TempDir, Arc<ThumbHandle>) {
         let cache_dir = TempDir::new().expect("cache dir");
         let store = ThumbStore::open_at(cache_dir.path()).expect("store");
         let thumbs = Arc::new(
             store
-                .open_book(path, prepared.is_archive(), prepared.names())
+                .open_book(
+                    prepared.thumb_key().expect("thumb key"),
+                    prepared.names().len(),
+                )
                 .expect("book thumbs"),
         );
         (cache_dir, thumbs)
@@ -881,7 +883,7 @@ mod tests {
             .expect("write page");
         }
         let prepared =
-            Source::prepare(dir.path(), 0).expect("temp source prepares");
+            PreparedBook::open(dir.path()).expect("temp source prepares");
         (dir, prepared)
     }
 
@@ -983,8 +985,8 @@ mod tests {
     #[test]
     fn an_archive_serves_page_and_records_thumb() {
         let fixture = Path::new(SEVENZ_FIXTURE);
-        let prepared = Source::prepare(fixture, 0).expect("7z prepares");
-        let (_cache_dir, thumbs) = temp_thumbs(fixture, &prepared);
+        let prepared = PreparedBook::open(fixture).expect("7z prepares");
+        let (_cache_dir, thumbs) = temp_thumbs(&prepared);
         let harness = LoaderHarness::start(
             prepared,
             Some(Arc::clone(&thumbs)),
@@ -1018,7 +1020,7 @@ mod tests {
             .expect("write page");
         }
         let prepared =
-            Source::prepare(dir.path(), 0).expect("temp source prepares");
+            PreparedBook::open(dir.path()).expect("temp source prepares");
         let harness = LoaderHarness::start(
             prepared,
             None,
@@ -1123,8 +1125,8 @@ mod tests {
 
     #[test]
     fn background_thumb_tier_records_thumbs_without_page_delivery() {
-        let (dir, prepared) = page_dir(3, UNSCALED_EDGE);
-        let (_cache_dir, thumbs) = temp_thumbs(dir.path(), &prepared);
+        let (_dir, prepared) = page_dir(3, UNSCALED_EDGE);
+        let (_cache_dir, thumbs) = temp_thumbs(&prepared);
         let harness = LoaderHarness::start(
             prepared,
             Some(Arc::clone(&thumbs)),
@@ -1153,7 +1155,7 @@ mod tests {
         let cache_dir = TempDir::new().expect("cache dir");
         let store = ThumbStore::open_at(cache_dir.path()).expect("store");
         let thumbs = Arc::new(
-            store.open_book_with_key([7; 16], 6).expect("book thumbs"),
+            store.open_book([7; 16], 6).expect("book thumbs"),
         );
         let (event_sender, _) = crossbeam_channel::unbounded();
         let cpu_threads = testkit::nz(12);

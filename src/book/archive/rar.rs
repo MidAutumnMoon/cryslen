@@ -13,7 +13,7 @@ use super::unpack::ArchiveListing;
 use super::unpack::ArchiveSlots;
 use super::unpack::ListedEntry;
 use super::unpack::Materializer;
-use crate::book::catalog::PageNames;
+use crate::book::order::PageNames;
 use crate::image::pixels::Format;
 
 /// Buffers one page and commits it to its slot when `rars` flushes the

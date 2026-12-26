@@ -1,7 +1,86 @@
 use std::cmp::Ordering;
 use std::iter;
+use std::num::NonZeroUsize;
+use std::ops::Deref;
+
+use strum::VariantArray;
 
 const ARCHIVE_PATH_SEPARATORS: [char; 2] = ['/', '\\'];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, VariantArray)]
+pub enum Direction {
+    Forward,
+    Backward,
+}
+
+impl Direction {
+    #[must_use = "returns the flipped direction; the original is unchanged"]
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Forward => Self::Backward,
+            Self::Backward => Self::Forward,
+        }
+    }
+}
+
+/// Non-empty page names in reading order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageNames {
+    names: Vec<String>,
+    count: NonZeroUsize,
+}
+
+impl PageNames {
+    pub fn new(names: Vec<String>) -> eros::Result<Self> {
+        let Some(count) = NonZeroUsize::new(names.len()) else {
+            eros::bail!("no image pages found");
+        };
+        Ok(Self { names, count })
+    }
+
+    pub fn count(&self) -> NonZeroUsize {
+        self.count
+    }
+
+    pub fn entry(&self, page: usize) -> &str {
+        self.names
+            .get(page)
+            .or_else(|| self.names.first())
+            .map_or("", String::as_str)
+    }
+
+    /// Index of `name` (exact match, then ASCII case-insensitive, else `0`).
+    pub fn landing(&self, name: &str) -> usize {
+        self.names
+            .iter()
+            .position(|entry| entry == name)
+            .or_else(|| {
+                self.names
+                    .iter()
+                    .position(|entry| entry.eq_ignore_ascii_case(name))
+            })
+            .unwrap_or(0)
+    }
+
+    pub fn dir_sections(&self) -> impl Iterator<Item = &[String]> {
+        self.names
+            .chunk_by(|left, right| entry_dir(left) == entry_dir(right))
+    }
+}
+
+impl Deref for PageNames {
+    type Target = [String];
+
+    fn deref(&self) -> &Self::Target {
+        &self.names
+    }
+}
+
+impl<const N: usize> PartialEq<[&str; N]> for PageNames {
+    fn eq(&self, other: &[&str; N]) -> bool {
+        self.names == other
+    }
+}
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Token<'text> {
@@ -28,21 +107,18 @@ impl PartialOrd for Segment<'_> {
     }
 }
 
-pub fn entry_dir(entry: &str) -> &str {
+fn entry_dir(entry: &str) -> &str {
     split_entry_path(entry).0
 }
 
 pub fn split_entry_display(entry: &str) -> (Option<&str>, &str, &str) {
-    let Some((parent_path, file_name)) =
-        entry.rsplit_once(ARCHIVE_PATH_SEPARATORS)
+    let Some((parent_path, file_name)) = entry
+        .rsplit_once(ARCHIVE_PATH_SEPARATORS)
+        .filter(|&(_, file_name)| !file_name.is_empty())
     else {
         let (stem, extension) = split_file_extension(entry);
         return (None, stem, extension);
     };
-    if file_name.is_empty() {
-        let (stem, extension) = split_file_extension(entry);
-        return (None, stem, extension);
-    }
     let inner_dir = parent_path
         .rsplit(ARCHIVE_PATH_SEPARATORS)
         .next()
@@ -65,7 +141,7 @@ pub fn compare_file_name(left: &str, right: &str) -> Ordering {
 }
 
 /// Keeps each `entry_dir` contiguous for `PageNames::dir_sections`, and
-/// returns `Equal` only for identical strings for `source::duplicate_name`.
+/// returns `Equal` only for identical strings for `archive::unpack::duplicate_name`.
 pub fn compare_archive_entry(left: &str, right: &str) -> Ordering {
     let (left_dir, left_file_name) = split_entry_path(left);
     let (right_dir, right_file_name) = split_entry_path(right);
@@ -116,7 +192,7 @@ fn dir_components(dir: &str) -> impl Iterator<Item = Segment<'_>> {
         .flatten()
 }
 
-fn split_file_extension(file_name: &str) -> (&str, &str) {
+pub fn split_file_extension(file_name: &str) -> (&str, &str) {
     let Some((stem, extension)) = file_name.rsplit_once('.') else {
         return (file_name, "");
     };
@@ -143,12 +219,43 @@ fn split_digit_value(bytes: &[u8]) -> (&[u8], &[u8]) {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "a panic in test code is inconsequential"
+)]
 mod tests {
     use proptest::collection;
     use proptest::prelude::Strategy;
     use proptest::test_runner::TestCaseError;
 
     use super::*;
+
+    #[test]
+    fn page_names_clamps_out_of_bounds_lookup() {
+        let names = PageNames::new(vec![
+            "p1.png".to_owned(),
+            "b/010.png".to_owned(),
+        ])
+        .expect("non-empty list");
+        assert_eq!(names.entry(0), "p1.png");
+        assert_eq!(names.entry(1), "b/010.png");
+        assert_eq!(names.entry(99), "p1.png");
+    }
+
+    #[test]
+    fn landing_resolves_the_image_argument() {
+        let entries = PageNames::new(
+            ["cover.png", "Page2.png", "page2.png", "p3.png"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        )
+        .expect("non-empty list");
+        assert_eq!(entries.landing("Page2.png"), 1);
+        assert_eq!(entries.landing("page2.png"), 2);
+        assert_eq!(entries.landing("page2.PNG"), 1);
+        assert_eq!(entries.landing("missing.png"), 0);
+    }
 
     fn assert_strict_order(
         items: &[&str],
