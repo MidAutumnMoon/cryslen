@@ -233,9 +233,11 @@ impl LoadedBook {
             }
         }
 
-        let view_step =
-            self.reading
-                .reconcile_view(pages.cache_mut(), is_skimming, now);
+        let view_step = self.reading.reconcile_view(
+            pages.cache_mut(),
+            is_skimming,
+            now,
+        );
         if view_step.needs_redraw
             || updated_pages
                 .iter()

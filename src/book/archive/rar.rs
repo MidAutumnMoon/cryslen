@@ -101,9 +101,8 @@ pub fn prepare(
             // once, up to twice the declared dictionary.
             let window_peak =
                 compression_info.dictionary_size.saturating_mul(2);
-            decoder_peak_bytes = decoder_peak_bytes.max(
-                window_peak.saturating_add(RAR5_STAGING_PEAK_BYTES),
-            );
+            decoder_peak_bytes = decoder_peak_bytes
+                .max(window_peak.saturating_add(RAR5_STAGING_PEAK_BYTES));
             continue;
         }
         if let rars::ArchiveMemberRef::Rar15To40(file) = member
@@ -122,8 +121,8 @@ pub fn prepare(
     let needed_bytes = unpacked_bytes.saturating_add(decoder_peak_bytes);
     unpack::check_memory_budget(needed_bytes, reclaimable_bytes)?;
     // Resident pages consume budget outside the decoder workspace.
-    let workspace_limit_bytes =
-        unpack::memory_budget(reclaimable_bytes).map(|(_, budget_bytes)| {
+    let workspace_limit_bytes = unpack::memory_budget(reclaimable_bytes)
+        .map(|(_, budget_bytes)| {
             budget_bytes.saturating_sub(unpacked_bytes)
         });
 
@@ -154,8 +153,9 @@ pub fn prepare(
                     return Ok(rars::ExtractionDecision::Skip);
                 };
                 remaining_pages -= 1;
-                let capacity =
-                    unpack::preallocated_capacity(member.meta.unpacked_size);
+                let capacity = unpack::preallocated_capacity(
+                    member.meta.unpacked_size,
+                );
                 Ok(rars::ExtractionDecision::Extract(Box::new(
                     SlotWriter {
                         slots: Arc::clone(archive_slots),

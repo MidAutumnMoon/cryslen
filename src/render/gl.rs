@@ -115,10 +115,7 @@ impl EmptyVao {
         self.handle
     }
 
-    pub fn new(
-        gl: Arc<Context>,
-        debug_name: &str,
-    ) -> eros::Result<Self> {
+    pub fn new(gl: Arc<Context>, debug_name: &str) -> eros::Result<Self> {
         // SAFETY: Context is current (`Window` invariant).
         let vertex_array =
             unsafe { gl.create_vertex_array() }.map_err(|error| {
@@ -283,10 +280,7 @@ pub struct DrawTarget {
 }
 
 impl DrawTarget {
-    pub fn new(
-        window: (u32, u32),
-        clip_size: (u32, u32),
-    ) -> Option<Self> {
+    pub fn new(window: (u32, u32), clip_size: (u32, u32)) -> Option<Self> {
         let window = (size(window.0), size(window.1));
         let clip = (
             size(clip_size.0).min(window.0),
@@ -319,11 +313,7 @@ pub fn restore_screen_state(gl: &Context, target: DrawTarget) {
     }
 }
 
-pub fn begin_frame(
-    gl: &Context,
-    vao: VertexArray,
-    target: DrawTarget,
-) {
+pub fn begin_frame(gl: &Context, vao: VertexArray, target: DrawTarget) {
     restore_screen_state(gl, target);
     // SAFETY: Context is current and `vao` is owned by `PageRenderer`.
     unsafe {

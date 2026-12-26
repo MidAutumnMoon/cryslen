@@ -84,9 +84,11 @@ pub fn encode_rgba(
     let width = i32::try_from(dims.0)?;
     let height = i32::try_from(dims.1)?;
 
-    let mut config =
-        WebPConfig::new_with_preset(WebPPreset::WEBP_PRESET_DEFAULT, quality)
-            .map_err(|()| eros::error!("webp: config init failed"))?;
+    let mut config = WebPConfig::new_with_preset(
+        WebPPreset::WEBP_PRESET_DEFAULT,
+        quality,
+    )
+    .map_err(|()| eros::error!("webp: config init failed"))?;
     config.method = FAST_ENCODE_METHOD;
     // SAFETY: `config` was initialized by `WebPConfig::new_with_preset`.
     if unsafe { WebPValidateConfig(&raw const config) } == 0 {

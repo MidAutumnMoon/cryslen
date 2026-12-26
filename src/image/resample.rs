@@ -137,7 +137,8 @@ fn downsample_to_rgba8(page: &Image, target: (u32, u32)) -> Vec<u8> {
                                 .ok()
                             })
                             .unwrap_or([0, 0, 0, u8::MAX]);
-                        for (sum, value) in channel_sums.iter_mut().zip(pixel)
+                        for (sum, value) in
+                            channel_sums.iter_mut().zip(pixel)
                         {
                             *sum += u32::from(value);
                         }
@@ -145,8 +146,8 @@ fn downsample_to_rgba8(page: &Image, target: (u32, u32)) -> Vec<u8> {
                 }
                 match transfer {
                     Transfer::Srgb => {
-                        let sample_count =
-                            u32::from(rows.count) * u32::from(columns.count);
+                        let sample_count = u32::from(rows.count)
+                            * u32::from(columns.count);
                         channel_sums
                             .map(|sum| average_u8(sum, sample_count))
                     }
@@ -170,10 +171,15 @@ fn downsample_to_rgba8(page: &Image, target: (u32, u32)) -> Vec<u8> {
                 }
             })
         }
-        (Pixels::Gray { full_range: true, planes }, Transfer::Srgb)
-            if planes.depth == Depth::D8
-                && planes.alpha.is_none()
-                && let Plane::U8(luma) = &planes.planes[0] =>
+        (
+            Pixels::Gray {
+                full_range: true,
+                planes,
+            },
+            Transfer::Srgb,
+        ) if planes.depth == Depth::D8
+            && planes.alpha.is_none()
+            && let Plane::U8(luma) = &planes.planes[0] =>
         {
             downsample_grid(source_dims, target_dims, |rows, columns| {
                 let sum = sum_plane(luma, source_dims.0, rows, columns);
@@ -370,8 +376,8 @@ fn downsample_planar(
         )
     });
     downsample_grid(source_dims, target_dims, |rows, columns| {
-        let luma_unit =
-            average_plane(luma, source_dims.0, rows, columns) / storage_max;
+        let luma_unit = average_plane(luma, source_dims.0, rows, columns)
+            / storage_max;
         let (blue_chroma, red_chroma) = chroma_layout.map_or(
             (0.0, 0.0),
             |(cb, cr, chroma_width, chroma_height, shift_x, shift_y)| {
@@ -551,20 +557,13 @@ mod tests {
     #[test]
     fn downsample_handles_srgb_rgba8_and_gray8_with_integer_rounding() {
         let rgba_pixels = vec![
-            0, 100, 200, 255,
-            10, 100, 201, 255,
-            20, 101, 202, 128,
-            30, 101, 203, 127,
+            0, 100, 200, 255, 10, 100, 201, 255, 20, 101, 202, 128, 30,
+            101, 203, 127,
         ]
         .into_boxed_slice();
-        let rgba_page = Image::rgba(
-            2,
-            2,
-            Format::Png,
-            Transfer::Srgb,
-            rgba_pixels,
-        )
-        .expect("rgba8 page");
+        let rgba_page =
+            Image::rgba(2, 2, Format::Png, Transfer::Srgb, rgba_pixels)
+                .expect("rgba8 page");
         assert_eq!(
             downsample_to_rgba8(&rgba_page, (1, 1)),
             vec![15, 101, 202, 191]

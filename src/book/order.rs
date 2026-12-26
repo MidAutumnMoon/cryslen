@@ -32,9 +32,7 @@ pub fn entry_dir(entry: &str) -> &str {
     split_entry_path(entry).0
 }
 
-pub fn split_entry_display(
-    entry: &str,
-) -> (Option<&str>, &str, &str) {
+pub fn split_entry_display(entry: &str) -> (Option<&str>, &str, &str) {
     let Some((parent_path, file_name)) =
         entry.rsplit_once(ARCHIVE_PATH_SEPARATORS)
     else {

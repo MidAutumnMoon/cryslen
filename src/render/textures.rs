@@ -180,7 +180,8 @@ pub struct SourceUniforms {
 
 impl SourceUniforms {
     pub fn lookup(gl: &Context, program: Program) -> Self {
-        let location = |name: &str| gl::uniform_location(gl, program, name);
+        let location =
+            |name: &str| gl::uniform_location(gl, program, name);
         Self {
             transfer_code: location("u_transfer_code"),
             pixel_layout: location("u_pixel_layout"),
@@ -340,10 +341,7 @@ impl PageTexture {
         }
     }
 
-    pub fn upload_thumb(
-        gl: Arc<Context>,
-        thumb: &ThumbImage,
-    ) -> Self {
+    pub fn upload_thumb(gl: Arc<Context>, thumb: &ThumbImage) -> Self {
         let magnification =
             magnification_filter(thumb.dims, thumb.info.dims);
         let texture =

@@ -183,10 +183,12 @@ impl JumpPrompt {
         is_repeat: bool,
         modifiers: ModifiersState,
     ) -> Option<Self> {
-        (!is_repeat && !has_desktop_modifier(modifiers) && text == Some(":"))
-            .then(|| Self {
-                digits: String::new(),
-            })
+        (!is_repeat
+            && !has_desktop_modifier(modifiers)
+            && text == Some(":"))
+        .then(|| Self {
+            digits: String::new(),
+        })
     }
 
     pub fn digits(&self) -> &str {
@@ -386,8 +388,12 @@ mod tests {
             .is_none()
         );
         assert!(
-            JumpPrompt::try_open(Some("1"), false, ModifiersState::empty())
-                .is_none()
+            JumpPrompt::try_open(
+                Some("1"),
+                false,
+                ModifiersState::empty()
+            )
+            .is_none()
         );
     }
 

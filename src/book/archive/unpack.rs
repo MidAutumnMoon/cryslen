@@ -398,15 +398,15 @@ fn spawn_materialize(
     let spawned =
         Builder::new().name("cy-unpack".into()).spawn(move || {
             let started = Instant::now();
-            let verdict =
-                match unwind::catch_panic("unpack", || body(&thread_slots))
-                {
-                    Ok(()) => Ok(()),
-                    Err(reason) => {
-                        tracing::warn!(%reason, "unpack pass ended early");
-                        Err(Arc::new(reason))
-                    }
-                };
+            let verdict = match unwind::catch_panic("unpack", || {
+                body(&thread_slots)
+            }) {
+                Ok(()) => Ok(()),
+                Err(reason) => {
+                    tracing::warn!(%reason, "unpack pass ended early");
+                    Err(Arc::new(reason))
+                }
+            };
             tracing::debug!(
                 elapsed = ?started.elapsed(),
                 ok = verdict.is_ok(),

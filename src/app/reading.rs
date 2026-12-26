@@ -825,8 +825,15 @@ mod tests {
             cache.insert(page, Role::Page, png((800, 600)), false, ());
             cache.insert(page, Role::Thumb, png((100, 100)), false, ());
         }
-        cache.insert(ON_SCREEN_PAGE, Role::Page, png((800, 600)), false, ());
-        let _step = reading.reconcile_view(&mut cache, false, Instant::now());
+        cache.insert(
+            ON_SCREEN_PAGE,
+            Role::Page,
+            png((800, 600)),
+            false,
+            (),
+        );
+        let _step =
+            reading.reconcile_view(&mut cache, false, Instant::now());
         assert!(
             cache.has(ON_SCREEN_PAGE, Role::Page),
             "on-screen Page retained"

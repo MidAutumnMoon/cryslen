@@ -42,7 +42,10 @@ impl<Item> PageSlots<Item> {
         }
     }
 
-    const fn slot_mut(&mut self, role: Role) -> &mut Option<SlotEntry<Item>> {
+    const fn slot_mut(
+        &mut self,
+        role: Role,
+    ) -> &mut Option<SlotEntry<Item>> {
         match role {
             Role::Thumb => &mut self.thumb,
             Role::Page => &mut self.page,
@@ -197,8 +200,20 @@ mod tests {
     #[test]
     fn insert_keeps_existing_slot() {
         let mut cache = SlotTable::default();
-        assert!(cache.insert(3, Role::Thumb, info((500, 500)), false, "t3"));
-        assert!(cache.insert(3, Role::Page, info((500, 500)), false, "p3"));
+        assert!(cache.insert(
+            3,
+            Role::Thumb,
+            info((500, 500)),
+            false,
+            "t3"
+        ));
+        assert!(cache.insert(
+            3,
+            Role::Page,
+            info((500, 500)),
+            false,
+            "p3"
+        ));
         assert!(!cache.insert(
             3,
             Role::Page,
@@ -217,6 +232,9 @@ mod tests {
         cache.retain(|page, role| !matches!((page, role), (1, _)));
         assert!(cache.has(0, Role::Page));
         assert!(!cache.has_any(1), "empty page entry removed");
-        assert_eq!(cache.page_info(0).expect("page info").dims, (1000, 1000));
+        assert_eq!(
+            cache.page_info(0).expect("page info").dims,
+            (1000, 1000)
+        );
     }
 }

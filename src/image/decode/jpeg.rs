@@ -35,7 +35,8 @@ pub fn decode(bytes: &[u8]) -> eros::Result<Image> {
         .exif()
         .and_then(|exif| Orientation::from_exif_chunk(exif))
         .unwrap_or(Orientation::NoTransforms);
-    let is_grayscale = decoder.input_colorspace() == Some(ColorSpace::Luma);
+    let is_grayscale =
+        decoder.input_colorspace() == Some(ColorSpace::Luma);
     let output_colorspace = if is_grayscale {
         ColorSpace::Luma
     } else {
@@ -92,19 +93,16 @@ mod tests {
         const APP1_ROTATE90: [u8; 36] = [
             0xFF, 0xE1, 0x00, 0x22, // APP1 marker + length (34)
             b'E', b'x', b'i', b'f', 0x00, 0x00, // Exif header
-            b'M', b'M', 0x00, 0x2A, 0x00, 0x00, 0x00, 0x08, // TIFF BE
+            b'M', b'M', 0x00, 0x2A, 0x00, 0x00, 0x00,
+            0x08, // TIFF BE
             0x00, 0x01, // 1 IFD entry
             0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x06,
             0x00, 0x00, // tag 0x0112 (Orientation) = 6 (Rotate90)
             0x00, 0x00, 0x00, 0x00, // next IFD = 0
         ];
 
-        let rgb_jpeg = testkit::tiny_rgb(
-            6,
-            2,
-            [10, 200, 30],
-            ImageFormat::Jpeg,
-        );
+        let rgb_jpeg =
+            testkit::tiny_rgb(6, 2, [10, 200, 30], ImageFormat::Jpeg);
         let mut oriented =
             Vec::with_capacity(rgb_jpeg.len() + APP1_ROTATE90.len());
         oriented.extend_from_slice(
@@ -136,8 +134,8 @@ mod tests {
         DynamicImage::ImageLuma8(gray_image)
             .write_to(&mut Cursor::new(&mut gray_jpeg), ImageFormat::Jpeg)
             .expect("encode gray jpeg");
-        let gray_page = codec::still(&gray_jpeg, "g.jpg")
-            .expect("gray jpeg decodes");
+        let gray_page =
+            codec::still(&gray_jpeg, "g.jpg").expect("gray jpeg decodes");
         assert_eq!(gray_page.format(), Format::Jpeg);
         assert_eq!((gray_page.width(), gray_page.height()), (4, 3));
         assert!(matches!(gray_page.pixels(), Pixels::Gray { .. }));

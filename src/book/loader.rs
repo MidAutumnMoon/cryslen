@@ -438,11 +438,7 @@ impl BookState {
         let thumbs = thumbs?;
         let page =
             self.next_thumb_page(source, thumbs, anchor, direction)?;
-        Some(self.launch(
-            page,
-            JobTier::Thumb,
-            BACKGROUND_DECODE_THREADS,
-        ))
+        Some(self.launch(page, JobTier::Thumb, BACKGROUND_DECODE_THREADS))
     }
 }
 

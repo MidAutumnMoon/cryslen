@@ -92,8 +92,9 @@ fn create_pipeline(gl: Arc<Context>) -> eros::Result<Pipeline> {
         &SOURCE_SAMPLERS,
         "page program",
     )?;
-    let location =
-        |name: &str| gl::uniform_location(&shader.gl, shader.program, name);
+    let location = |name: &str| {
+        gl::uniform_location(&shader.gl, shader.program, name)
+    };
     let quad = QuadUniforms::lookup(&shader.gl, shader.program);
     let source = SourceUniforms::lookup(&shader.gl, shader.program);
     Ok(Pipeline {
@@ -218,8 +219,13 @@ impl PageRenderer {
         let page_texture =
             PageTexture::upload_thumb(Arc::clone(&self.gl), thumb);
         page_texture.label(page, Role::Thumb);
-        self.cache
-            .insert(page, Role::Thumb, thumb.info, false, page_texture);
+        self.cache.insert(
+            page,
+            Role::Thumb,
+            thumb.info,
+            false,
+            page_texture,
+        );
     }
 
     pub fn update_page_frame(

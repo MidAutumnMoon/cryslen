@@ -193,14 +193,12 @@ pub fn compute_visible_slice(
     let source_per_screen_y = f64::from(texture_dims.1) / size.1;
     let support_radius_y = LANCZOS_RADIUS
         .mul_add(source_per_screen_y.max(1.0), SLICE_PAD_TEXELS);
-    let center_y_start = (f64::from(vertical_span.start)
-        + PIXEL_CENTER_OFFSET
-        - origin.1)
-        * source_per_screen_y;
-    let center_y_end = (f64::from(vertical_span.end)
-        - PIXEL_CENTER_OFFSET
-        - origin.1)
-        * source_per_screen_y;
+    let center_y_start =
+        (f64::from(vertical_span.start) + PIXEL_CENTER_OFFSET - origin.1)
+            * source_per_screen_y;
+    let center_y_end =
+        (f64::from(vertical_span.end) - PIXEL_CENTER_OFFSET - origin.1)
+            * source_per_screen_y;
     let texture_height = gl::size(texture_dims.1);
     let source_y_range = clip_span(
         (center_y_start - support_radius_y)

@@ -13,10 +13,7 @@ use crate::image::pixels::Image;
 /// Decode with a concrete decoder so EXIF orientation is readable, then
 /// apply it. Multi-frame GIFs and 8-bit APNGs decode their first animation
 /// frame in one pass.
-pub fn decode(
-    bytes: &[u8],
-    format: Format,
-) -> eros::Result<Image> {
+pub fn decode(bytes: &[u8], format: Format) -> eros::Result<Image> {
     use std::io::Cursor;
 
     use image::DynamicImage;
