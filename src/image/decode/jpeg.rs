@@ -3,7 +3,7 @@
 use crate::image::pixels::Format;
 use crate::image::pixels::Image;
 
-pub fn decode(bytes: &[u8]) -> eros::Result<Image> {
+pub fn decode(bytes: &[u8]) -> anyhow::Result<Image> {
     use image::metadata::Orientation;
     use zune_core::bytestream::ZCursor;
     use zune_core::colorspace::ColorSpace;
@@ -23,11 +23,11 @@ pub fn decode(bytes: &[u8]) -> eros::Result<Image> {
 
     let (raw_width, raw_height) = decoder
         .dimensions()
-        .ok_or_else(|| eros::error!("jpeg: missing dimensions"))?;
+        .ok_or_else(|| anyhow::anyhow!("jpeg: missing dimensions"))?;
     let (Ok(width), Ok(height)) =
         (u32::try_from(raw_width), u32::try_from(raw_height))
     else {
-        eros::bail!("jpeg: bad dimensions");
+        anyhow::bail!("jpeg: bad dimensions");
     };
     pixels::admit_dims(width, height, "jpeg: bad dimensions")?;
 

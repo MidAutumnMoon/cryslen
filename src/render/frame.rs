@@ -73,7 +73,7 @@ struct Pipeline {
     source: SourceUniforms,
 }
 
-fn create_pipeline(gl: Arc<Context>) -> eros::Result<Pipeline> {
+fn create_pipeline(gl: Arc<Context>) -> anyhow::Result<Pipeline> {
     use super::gl::GLSL_BAYER4;
     use super::gl::GLSL_VERSION;
     use super::gl::VERTEX_SHADER_SOURCE;
@@ -117,19 +117,19 @@ pub struct PageRenderer {
 }
 
 impl PageRenderer {
-    pub fn new(gl: Arc<Context>) -> eros::Result<Self> {
+    pub fn new(gl: Arc<Context>) -> anyhow::Result<Self> {
         use crate::image::pixels::THUMB_EDGE;
 
         // SAFETY: MAX_TEXTURE_SIZE is a pure query on the current context.
         let gl_max_edge =
             unsafe { gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) };
         let Ok(max_texture_edge) = u32::try_from(gl_max_edge) else {
-            eros::bail!("GL MAX_TEXTURE_SIZE is not a positive GLint");
+            anyhow::bail!("GL MAX_TEXTURE_SIZE is not a positive GLint");
         };
         if max_texture_edge < THUMB_EDGE {
-            return Err(eros::error!(
+            anyhow::bail!(
                 "GL MAX_TEXTURE_SIZE ({max_texture_edge}) is below THUMB_EDGE ({THUMB_EDGE})",
-            ));
+            );
         }
         let vao = EmptyVao::new(Arc::clone(&gl), "page quad")?;
         let pipeline = create_pipeline(Arc::clone(&gl))?;

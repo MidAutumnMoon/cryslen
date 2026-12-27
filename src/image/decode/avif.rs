@@ -20,7 +20,7 @@ use crate::image::pixels::Subsampling;
 /// is capped.
 const MAX_DAV1D_THREADS: i32 = 4;
 
-pub fn decode(bytes: &[u8], max_threads: usize) -> eros::Result<Image> {
+pub fn decode(bytes: &[u8], max_threads: usize) -> anyhow::Result<Image> {
     use libavif_sys::AVIF_MATRIX_COEFFICIENTS_BT470BG;
     use libavif_sys::AVIF_MATRIX_COEFFICIENTS_BT601;
     use libavif_sys::AVIF_MATRIX_COEFFICIENTS_BT709;
@@ -49,7 +49,7 @@ pub fn decode(bytes: &[u8], max_threads: usize) -> eros::Result<Image> {
         10 => Depth::D10,
         12 => Depth::D12,
         16 => Depth::D16,
-        _ => eros::bail!("avif: bad depth"),
+        _ => anyhow::bail!("avif: bad depth"),
     };
     pixels::admit_dims(width, height, "avif: bad dimensions")?;
     let full_range = frame.yuvRange == AVIF_RANGE_FULL;
@@ -58,7 +58,7 @@ pub fn decode(bytes: &[u8], max_threads: usize) -> eros::Result<Image> {
     let transfer = match u32::from(frame.transferCharacteristics) {
         AVIF_TRANSFER_CHARACTERISTICS_SMPTE2084 => Transfer::Pq,
         AVIF_TRANSFER_CHARACTERISTICS_HLG => {
-            eros::bail!("avif: unsupported HLG transfer");
+            anyhow::bail!("avif: unsupported HLG transfer");
         }
         _ => Transfer::Srgb,
     };
@@ -86,7 +86,7 @@ pub fn decode(bytes: &[u8], max_threads: usize) -> eros::Result<Image> {
         AVIF_PIXEL_FORMAT_YUV444 => Subsampling::Yuv444,
         AVIF_PIXEL_FORMAT_YUV422 => Subsampling::Yuv422,
         AVIF_PIXEL_FORMAT_YUV420 => Subsampling::Yuv420,
-        _ => eros::bail!("avif: unsupported pixel format"),
+        _ => anyhow::bail!("avif: unsupported pixel format"),
     };
     let matrix = match u32::from(frame.matrixCoefficients) {
         AVIF_MATRIX_COEFFICIENTS_IDENTITY => Matrix::Identity,
@@ -96,14 +96,14 @@ pub fn decode(bytes: &[u8], max_threads: usize) -> eros::Result<Image> {
         AVIF_MATRIX_COEFFICIENTS_UNSPECIFIED
         | AVIF_MATRIX_COEFFICIENTS_BT470BG
         | AVIF_MATRIX_COEFFICIENTS_BT601 => Matrix::Bt601,
-        _ => eros::bail!("avif: unsupported matrix coefficients"),
+        _ => anyhow::bail!("avif: unsupported matrix coefficients"),
     };
     // A quarter turn makes 4:2:2 subsample vertically instead of
     // horizontally, which no plane geometry in the model expresses.
     if pixels::orientation_swaps_dims(orientation)
         && subsampling == Subsampling::Yuv422
     {
-        eros::bail!("avif: unsupported rotated 4:2:2");
+        anyhow::bail!("avif: unsupported rotated 4:2:2");
     }
 
     // SAFETY: the guard keeps `frame`'s planes live; `copy_plane` rejects null/short strides.
@@ -174,7 +174,7 @@ fn clamp_threads(max_threads: usize) -> i32 {
         .clamp(1, MAX_DAV1D_THREADS)
 }
 
-fn check(code: avifResult, what: &'static str) -> eros::Result<()> {
+fn check(code: avifResult, what: &'static str) -> anyhow::Result<()> {
     use std::ffi::CStr;
 
     use libavif_sys::AVIF_RESULT_OK;
@@ -188,7 +188,7 @@ fn check(code: avifResult, what: &'static str) -> eros::Result<()> {
     let message_pointer = unsafe { avifResultToString(code) };
     // SAFETY: `message_pointer` points to a static NUL-terminated string.
     let detail = unsafe { CStr::from_ptr(message_pointer) }.display();
-    eros::bail!("{what}: {detail}")
+    anyhow::bail!("{what}: {detail}")
 }
 
 /// # Safety
@@ -198,7 +198,7 @@ fn check(code: avifResult, what: &'static str) -> eros::Result<()> {
 unsafe fn copy_gray_planes(
     frame: &avifImage,
     depth: Depth,
-) -> eros::Result<(Plane, Option<Plane>)> {
+) -> anyhow::Result<(Plane, Option<Plane>)> {
     // SAFETY: caller guarantees `frame`'s luma plane is live.
     let luma = unsafe {
         copy_plane_for_depth(
@@ -234,7 +234,7 @@ unsafe fn copy_yuv_planes(
     frame: &avifImage,
     depth: Depth,
     subsampling: Subsampling,
-) -> eros::Result<([Plane; 3], Option<Plane>)> {
+) -> anyhow::Result<([Plane; 3], Option<Plane>)> {
     // SAFETY: caller guarantees `frame`'s luma and alpha planes are live.
     let (luma, alpha) = unsafe { copy_gray_planes(frame, depth) }?;
     let (_, (chroma_width, chroma_height)) =
@@ -272,7 +272,7 @@ unsafe fn copy_plane_for_depth(
     row_stride: u32,
     width: u32,
     height: u32,
-) -> eros::Result<Plane> {
+) -> anyhow::Result<Plane> {
     if depth.is_wide() {
         // SAFETY: caller guarantees the plane holds `height` live rows at `row_stride`.
         unsafe {
@@ -297,19 +297,19 @@ unsafe fn copy_plane<Sample>(
     row_stride: u32,
     width: u32,
     height: u32,
-) -> eros::Result<Box<[Sample]>>
+) -> anyhow::Result<Box<[Sample]>>
 where
     Sample: Copy + Pod,
 {
     if plane_pointer.is_null() {
-        eros::bail!("avif: missing plane");
+        anyhow::bail!("avif: missing plane");
     }
     let width = width as usize;
     let height = height as usize;
     let row_stride = row_stride as usize;
     let row_bytes = width * size_of::<Sample>();
     if row_stride < row_bytes {
-        eros::bail!("avif: bad stride");
+        anyhow::bail!("avif: bad stride");
     }
     if width == 0 || height == 0 {
         return Ok(Box::new([]));
@@ -380,7 +380,7 @@ struct DecoderGuard<'bytes> {
 }
 
 impl<'bytes> DecoderGuard<'bytes> {
-    fn new(bytes: &'bytes [u8], max_threads: usize) -> eros::Result<Self> {
+    fn new(bytes: &'bytes [u8], max_threads: usize) -> anyhow::Result<Self> {
         use libavif_sys::AVIF_IMAGE_CONTENT_SAMPLE_TRANSFORMS;
         use libavif_sys::AVIF_TRUE;
         use libavif_sys::avifDecoderCreate;
@@ -393,7 +393,7 @@ impl<'bytes> DecoderGuard<'bytes> {
         // SAFETY: allocates an independent decoder instance.
         let decoder = unsafe { avifDecoderCreate() };
         if decoder.is_null() {
-            eros::bail!("avif: decoder create failed");
+            anyhow::bail!("avif: decoder create failed");
         }
         let guard = Self {
             decoder,
@@ -439,12 +439,12 @@ impl<'bytes> DecoderGuard<'bytes> {
         Ok(guard)
     }
 
-    fn image(&self) -> eros::Result<&avifImage> {
+    fn image(&self) -> anyhow::Result<&avifImage> {
         // SAFETY: `self.decoder` stays live while `self` is borrowed and was
         // decoded in `new`.
         let frame = unsafe { (*self.decoder).image };
         if frame.is_null() {
-            eros::bail!("avif: no image");
+            anyhow::bail!("avif: no image");
         }
         // SAFETY: `frame` is non-null and owned by `self.decoder` while `&self`
         // stays live.

@@ -5,7 +5,7 @@ use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
 
-use eros::MsgError;
+use anyhow::Error as AnyhowError;
 use image::metadata::Orientation;
 use strum::FromRepr;
 use strum::IntoStaticStr;
@@ -335,7 +335,7 @@ impl Image {
         width: u32,
         height: u32,
         rgba: Box<[u8]>,
-    ) -> Result<Self, MsgError> {
+    ) -> anyhow::Result<Self> {
         Self::from_parts(
             ImageMeta {
                 width,
@@ -350,18 +350,16 @@ impl Image {
     fn from_parts(
         meta: ImageMeta,
         pixels: Pixels,
-    ) -> Result<Self, MsgError> {
+    ) -> anyhow::Result<Self> {
         const GRAY_PLANE_EXTENT_ERROR: &str = "gray plane extent";
         const YUV_PLANE_EXTENT_ERROR: &str = "yuv plane extent";
 
         let dims = (meta.width, meta.height);
         match &pixels {
             Pixels::Rgba8(bytes) => {
-                validate_rgba_extent(
-                    meta.width,
-                    meta.height,
-                    bytes.len(),
-                )?;
+                if bytes.len() != rgba_byte_len(meta.width, meta.height)? {
+                    anyhow::bail!("rgba extent");
+                }
             }
             Pixels::Gray { planes, .. } => {
                 let expected = expected_plane_bytes(
@@ -430,7 +428,7 @@ impl Image {
         format: Format,
         transfer: Transfer,
         bytes: Box<[u8]>,
-    ) -> Result<Self, MsgError> {
+    ) -> anyhow::Result<Self> {
         Self::from_parts(
             ImageMeta::still(width, height, format, transfer),
             Pixels::Rgba8(bytes),
@@ -444,7 +442,7 @@ impl Image {
         transfer: Transfer,
         full_range: bool,
         planes: PlaneSet<1>,
-    ) -> Result<Self, MsgError> {
+    ) -> anyhow::Result<Self> {
         Self::from_parts(
             ImageMeta::still(width, height, format, transfer),
             Pixels::Gray { full_range, planes },
@@ -458,7 +456,7 @@ impl Image {
         transfer: Transfer,
         spec: YuvSpec,
         planes: PlaneSet<3>,
-    ) -> Result<Self, MsgError> {
+    ) -> anyhow::Result<Self> {
         Self::from_parts(
             ImageMeta::still(width, height, format, transfer),
             Pixels::Yuv { spec, planes },
@@ -471,7 +469,7 @@ impl Image {
         format: Format,
         transfer: Transfer,
         luma: Box<[u8]>,
-    ) -> Result<Self, MsgError> {
+    ) -> anyhow::Result<Self> {
         Self::gray(
             width,
             height,
@@ -493,7 +491,7 @@ impl Image {
         transfer: Transfer,
         depth: Depth,
         luma: Box<[u16]>,
-    ) -> Result<Self, MsgError> {
+    ) -> anyhow::Result<Self> {
         Self::gray(
             width,
             height,
@@ -589,48 +587,33 @@ impl EncodedThumb {
 }
 
 /// Pixel count of `(width, height)` when non-empty and within [`MAX_PIXELS`].
-fn pixel_count(width: u32, height: u32) -> Option<u32> {
-    width
-        .checked_mul(height)
-        .filter(|&count| (1..=MAX_PIXELS).contains(&count))
-}
-
 pub fn admit_dims(
     width: u32,
     height: u32,
     bad_dims_reason: &'static str,
-) -> Result<u32, MsgError> {
-    pixel_count(width, height)
-        .ok_or_else(|| MsgError::from_static(bad_dims_reason))
+) -> anyhow::Result<u32> {
+    width
+        .checked_mul(height)
+        .filter(|&count| (1..=MAX_PIXELS).contains(&count))
+        .ok_or_else(|| AnyhowError::msg(bad_dims_reason))
 }
 
-pub fn rgba_byte_len(width: u32, height: u32) -> Result<usize, MsgError> {
+pub fn rgba_byte_len(width: u32, height: u32) -> anyhow::Result<usize> {
     let pixels = admit_dims(width, height, "bad dimensions")?;
     (pixels as usize)
         .checked_mul(RGBA_BYTES_PER_PIXEL)
-        .ok_or_else(|| MsgError::from_static("bad dimensions"))
-}
-
-fn validate_rgba_extent(
-    width: u32,
-    height: u32,
-    bytes: usize,
-) -> Result<(), MsgError> {
-    if bytes != rgba_byte_len(width, height)? {
-        return Err(MsgError::from_static("rgba extent"));
-    }
-    Ok(())
+        .ok_or_else(|| AnyhowError::msg("bad dimensions"))
 }
 
 fn expected_plane_bytes(
     dims: (u32, u32),
     depth: Depth,
     extent_reason: &'static str,
-) -> Result<usize, MsgError> {
+) -> anyhow::Result<usize> {
     let samples = admit_dims(dims.0, dims.1, "bad dimensions")? as usize;
     samples
         .checked_mul(depth.sample_bytes())
-        .ok_or_else(|| MsgError::from_static(extent_reason))
+        .ok_or_else(|| AnyhowError::msg(extent_reason))
 }
 
 fn validate_plane(
@@ -638,12 +621,12 @@ fn validate_plane(
     depth: Depth,
     expected_bytes: usize,
     extent_reason: &'static str,
-) -> Result<(), MsgError> {
+) -> anyhow::Result<()> {
     if plane.is_wide() != depth.is_wide() {
-        return Err(MsgError::from_static("plane depth mismatch"));
+        anyhow::bail!("plane depth mismatch");
     }
     if plane.byte_len() != expected_bytes {
-        return Err(MsgError::from_static(extent_reason));
+        return Err(AnyhowError::msg(extent_reason));
     }
     Ok(())
 }
@@ -756,6 +739,10 @@ where
 mod tests {
     use super::*;
 
+    fn expect_err_message(result: anyhow::Result<Image>) -> String {
+        result.err().expect("expected image error").to_string()
+    }
+
     #[test]
     fn format_from_name_matches_supported_extensions() {
         assert_eq!(Format::from_name("a.JPG"), Some(Format::Jpeg));
@@ -779,28 +766,26 @@ mod tests {
         )
         .expect("tall or wide strip under MAX_PIXELS constructs");
         assert_eq!(
-            Image::rgba(
+            expect_err_message(Image::rgba(
                 0,
                 10,
                 Format::Png,
                 Transfer::Srgb,
                 Box::default(),
-            )
-            .err(),
-            Some(MsgError::from_static("bad dimensions"))
+            )),
+            "bad dimensions"
         );
         // Over the pixel-count cap must reject the page before any buffer
         // is sized for it.
         assert_eq!(
-            Image::rgba(
+            expect_err_message(Image::rgba(
                 WIDE_EDGE,
                 WIDE_EDGE,
                 Format::Png,
                 Transfer::Srgb,
                 Box::default()
-            )
-            .err(),
-            Some(MsgError::from_static("bad dimensions"))
+            )),
+            "bad dimensions"
         );
     }
 
@@ -834,7 +819,7 @@ mod tests {
         .expect("gray page constructs");
 
         assert_eq!(
-            Image::gray(
+            expect_err_message(Image::gray(
                 32,
                 16,
                 Format::Avif,
@@ -845,12 +830,11 @@ mod tests {
                     planes: [Plane::U16(Box::new([]))],
                     alpha: None,
                 },
-            )
-            .err(),
-            Some(MsgError::from_static("gray plane extent"))
+            )),
+            "gray plane extent"
         );
         assert_eq!(
-            Image::gray(
+            expect_err_message(Image::gray(
                 32,
                 16,
                 Format::Avif,
@@ -863,12 +847,11 @@ mod tests {
                     )],
                     alpha: Some(Plane::U16(vec![0; 5].into_boxed_slice())),
                 },
-            )
-            .err(),
-            Some(MsgError::from_static("gray plane extent"))
+            )),
+            "gray plane extent"
         );
         assert_eq!(
-            Image::gray(
+            expect_err_message(Image::gray(
                 4,
                 2,
                 Format::Avif,
@@ -879,12 +862,11 @@ mod tests {
                     planes: [Plane::U8(vec![0; 4 * 2].into_boxed_slice())],
                     alpha: None,
                 },
-            )
-            .err(),
-            Some(MsgError::from_static("plane depth mismatch"))
+            )),
+            "plane depth mismatch"
         );
         assert_eq!(
-            Image::yuv(
+            expect_err_message(Image::yuv(
                 4,
                 2,
                 Format::Avif,
@@ -903,9 +885,8 @@ mod tests {
                     ],
                     alpha: None,
                 },
-            )
-            .err(),
-            Some(MsgError::from_static("yuv plane extent"))
+            )),
+            "yuv plane extent"
         );
     }
 

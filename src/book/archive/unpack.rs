@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::fmt::Debug;
+use std::fmt::Display;
 use std::fmt::Formatter;
 use std::fs;
 use std::io;
@@ -17,7 +18,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 
-use eros::ErrorUnion;
+use anyhow::Error;
 
 use crate::book::order;
 use crate::book::order::PageNames;
@@ -128,7 +129,7 @@ impl<Reader: Seek + ?Sized> Seek for CancellableRead<'_, Reader> {
     }
 }
 
-type SlotValue = Result<Box<[u8]>, Arc<ErrorUnion>>;
+type SlotValue = Result<Box<[u8]>, Arc<str>>;
 
 pub struct ArchiveSlots {
     slots: Box<[OnceLock<SlotValue>]>,
@@ -186,40 +187,85 @@ impl ArchiveSlots {
         }
     }
 
-    pub fn get(&self, index: usize) -> Result<&[u8], Arc<ErrorUnion>> {
-        self.slots.get(index).map_or_else(
-            || Err(Arc::new(eros::error!("no such page"))),
-            |slot| match slot.wait() {
-                Ok(bytes) => Ok(bytes.as_ref()),
-                Err(error) => Err(Arc::clone(error)),
-            },
-        )
+    pub fn get(&self, index: usize) -> anyhow::Result<&[u8]> {
+        let Some(slot) = self.slots.get(index) else {
+            anyhow::bail!("no such page");
+        };
+        match slot.wait() {
+            Ok(bytes) => Ok(bytes.as_ref()),
+            Err(fault) => Err(Error::msg(Arc::clone(fault))),
+        }
     }
 
-    pub fn fill(&self, index: usize, page: SlotValue) {
-        let added = page.as_ref().map_or(0, |bytes| bytes.len() as u64);
+    pub fn fill(&self, index: usize, bytes: Box<[u8]>) {
+        let added_bytes = bytes.len() as u64;
         if let Some(slot) = self.slots.get(index)
-            && slot.set(page).is_ok()
+            && slot.set(Ok(bytes)).is_ok()
         {
-            if added > 0 {
-                self.resident_bytes.fetch_add(added, Ordering::Relaxed);
+            if added_bytes > 0 {
+                self.resident_bytes
+                    .fetch_add(added_bytes, Ordering::Relaxed);
             }
             self.notify_ready();
         }
+    }
+
+    pub fn fail(&self, index: usize, fault: &dyn Display) {
+        if let Some(slot) = self.slots.get(index)
+            && slot.set(Err(Arc::from(fault.to_string()))).is_ok()
+        {
+            self.notify_ready();
+        }
+    }
+
+    pub fn fill_member(
+        &self,
+        index: usize,
+        member: &mut (impl Read + ?Sized),
+        expected_bytes: u64,
+    ) {
+        use std::time::Duration;
+        use std::time::Instant;
+
+        const SLOW_MEMBER_READ_THRESHOLD: Duration =
+            Duration::from_millis(200);
+
+        let started = Instant::now();
+        let capacity = preallocated_capacity(expected_bytes)
+            .saturating_add(READ_TO_END_PROBE_BYTES);
+        let mut bytes = Vec::with_capacity(capacity);
+        let mut reader = CancellableRead {
+            inner: member,
+            cancel: &self.cancel,
+        };
+        if let Err(error) = reader.read_to_end(&mut bytes) {
+            self.fail(index, &error);
+            return;
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= SLOW_MEMBER_READ_THRESHOLD {
+            tracing::debug!(
+                bytes = bytes.len(),
+                elapsed = ?elapsed,
+                "slow member read"
+            );
+        }
+        self.fill(index, bytes.into_boxed_slice());
     }
 
     pub fn resident_bytes(&self) -> u64 {
         self.resident_bytes.load(Ordering::Relaxed)
     }
 
-    fn finish(&self, verdict: Result<(), Arc<ErrorUnion>>) {
-        let fallback = verdict.err().unwrap_or_else(|| {
-            Arc::new(eros::error!("missing archive entry"))
-        });
+    fn finish(&self, fault: Option<&dyn Display>) {
+        let unfilled_fault: Arc<str> = fault.map_or_else(
+            || Arc::from("missing archive entry"),
+            |fault| Arc::from(fault.to_string()),
+        );
         let mut filled_any = false;
         for slot in &self.slots {
             if slot.get().is_none()
-                && slot.set(Err(Arc::clone(&fallback))).is_ok()
+                && slot.set(Err(Arc::clone(&unfilled_fault))).is_ok()
             {
                 filled_any = true;
             }
@@ -231,13 +277,13 @@ impl ArchiveSlots {
 }
 
 type MaterializeBody =
-    Box<dyn FnOnce(&Arc<ArchiveSlots>) -> eros::Result<()> + Send>;
+    Box<dyn FnOnce(&Arc<ArchiveSlots>) -> anyhow::Result<()> + Send>;
 
 pub struct Materializer(MaterializeBody);
 
 impl Materializer {
     pub fn new(
-        body: impl FnOnce(&Arc<ArchiveSlots>) -> eros::Result<()>
+        body: impl FnOnce(&Arc<ArchiveSlots>) -> anyhow::Result<()>
         + Send
         + 'static,
     ) -> Self {
@@ -268,12 +314,12 @@ pub fn memory_budget(reclaimable_bytes: u64) -> Option<(u64, u64)> {
 pub fn check_memory_budget(
     needed_bytes: u64,
     reclaimable_bytes: u64,
-) -> eros::Result<()> {
+) -> anyhow::Result<()> {
     if let Some((available_bytes, budget_bytes)) =
         memory_budget(reclaimable_bytes)
         && needed_bytes > budget_bytes
     {
-        eros::bail!(
+        anyhow::bail!(
             "archive too big: {needed_bytes} bytes needed, {available_bytes} bytes available"
         );
     }
@@ -322,7 +368,7 @@ pub struct ArchiveListing<Key> {
 
 pub fn validated_listing<Key>(
     mut entries: Vec<ListedEntry<Key>>,
-) -> eros::Result<ArchiveListing<Key>> {
+) -> anyhow::Result<ArchiveListing<Key>> {
     entries.retain(|entry| {
         !entry
             .name
@@ -343,7 +389,7 @@ pub fn validated_listing<Key>(
         .map(|entry| (entry.name, entry.key))
         .unzip();
     if let Some(name) = duplicate_name(&names) {
-        eros::bail!("duplicate entry name: {name}");
+        anyhow::bail!("duplicate entry name: {name}");
     }
     Ok(ArchiveListing {
         names: PageNames::new(names)?,
@@ -360,42 +406,13 @@ pub fn preallocated_capacity(expected_bytes: u64) -> usize {
         .min(MAX_PREALLOCATED_BYTES)
 }
 
-pub fn read_member(
-    member: &mut (impl Read + ?Sized),
-    expected_bytes: u64,
-    cancel: &AtomicBool,
-) -> eros::Result<Box<[u8]>> {
-    use std::time::Duration;
-    use std::time::Instant;
-
-    const SLOW_MEMBER_READ_THRESHOLD: Duration =
-        Duration::from_millis(200);
-
-    let started = Instant::now();
-    let capacity = preallocated_capacity(expected_bytes)
-        .saturating_add(READ_TO_END_PROBE_BYTES);
-    let mut bytes = Vec::with_capacity(capacity);
-    let mut reader = CancellableRead {
-        inner: member,
-        cancel,
-    };
-    reader.read_to_end(&mut bytes)?;
-    let elapsed = started.elapsed();
-    if elapsed >= SLOW_MEMBER_READ_THRESHOLD {
-        tracing::debug!(
-            bytes = bytes.len(),
-            elapsed = ?elapsed,
-            "slow member read"
-        );
-    }
-    Ok(bytes.into_boxed_slice())
-}
-
 /// The thread detaches when its handle drops, so quitting proceeds
 /// immediately; a failed spawn answers every page with the spawn error.
 fn spawn_materialize(
     slots: &Arc<ArchiveSlots>,
-    body: impl FnOnce(&Arc<ArchiveSlots>) -> eros::Result<()> + Send + 'static,
+    body: impl FnOnce(&Arc<ArchiveSlots>) -> anyhow::Result<()>
+    + Send
+    + 'static,
 ) {
     use std::thread::Builder;
     use std::time::Instant;
@@ -408,28 +425,26 @@ fn spawn_materialize(
     let spawned =
         Builder::new().name("cy-unpack".into()).spawn(move || {
             let started = Instant::now();
-            let verdict = match unwind::catch_panic("unpack", || {
-                body(&thread_slots)
-            }) {
-                Ok(()) => Ok(()),
-                Err(reason) => {
-                    tracing::warn!(%reason, "unpack pass ended early");
-                    Err(Arc::new(reason))
-                }
-            };
+            let outcome =
+                unwind::catch_panic("unpack", || body(&thread_slots));
+            if let Err(reason) = &outcome {
+                tracing::warn!(%reason, "unpack pass ended early");
+            }
             tracing::debug!(
                 elapsed = ?started.elapsed(),
-                ok = verdict.is_ok(),
+                ok = outcome.is_ok(),
                 "unpack pass ended"
             );
-            thread_slots.finish(verdict);
+            match &outcome {
+                Ok(()) => thread_slots.finish(None),
+                Err(reason) => thread_slots.finish(Some(reason)),
+            }
             MiMalloc::collect(true);
             MiMalloc::arenas_purge();
         });
     if let Err(error) = spawned {
         tracing::warn!(?error, "could not start the unpack thread");
-        let error: Arc<ErrorUnion> = Arc::new(error.into());
-        slots.finish(Err(error));
+        slots.finish(Some(&error));
     }
 }
 
@@ -445,36 +460,34 @@ mod tests {
 
     use super::*;
 
-    fn failed_page(message: &'static str) -> Arc<ErrorUnion> {
-        use eros::MsgError;
-
-        Arc::new(ErrorUnion::new(MsgError::from_static(message)))
-    }
-
     #[test]
     fn a_failed_pass_answers_only_unfilled_pages() {
         let good: Box<[u8]> = b"a".as_slice().into();
         let good_ptr = good.as_ptr();
-        let bad = failed_page("bad page");
-        let fatal = failed_page("stream broke");
-        let slots = ArchiveSlots::new(3, None);
-        slots.fill(0, Ok(good));
-        slots.fill(1, Err(Arc::clone(&bad)));
-        slots.finish(Err(Arc::clone(&fatal)));
+        let slots = ArchiveSlots::new(4, None);
+        slots.fill(0, good);
+        slots.fail(1, &"bad page");
+        slots.finish(Some(&"stream broke"));
         assert!(
             matches!(slots.get(0), Ok(bytes) if bytes.as_ptr() == good_ptr && bytes.len() == 1)
         );
+        let page_error = slots.get(1).expect_err("slot 1 failed");
+        assert_eq!(page_error.to_string(), "bad page");
+        let first_fatal = slots.get(2).expect_err("slot 2 failed");
+        let second_fatal = slots.get(3).expect_err("slot 3 failed");
+        assert_eq!(first_fatal.to_string(), "stream broke");
         assert!(
-            matches!(slots.get(1), Err(error) if Arc::ptr_eq(&error, &bad))
-        );
-        assert!(
-            matches!(slots.get(2), Err(error) if Arc::ptr_eq(&error, &fatal))
+            first_fatal
+                .downcast_ref::<Arc<str>>()
+                .zip(second_fatal.downcast_ref::<Arc<str>>())
+                .is_some_and(|(left, right)| Arc::ptr_eq(left, right))
         );
 
-        let whole = ArchiveSlots::new(2, None);
-        whole.fill(0, Ok(b"a".as_slice().into()));
-        whole.finish(Ok(()));
-        let missed = whole.get(1).expect_err("missed slot must fail");
+        let completed_pass = ArchiveSlots::new(2, None);
+        completed_pass.fill(0, b"a".as_slice().into());
+        completed_pass.finish(None);
+        let missed =
+            completed_pass.get(1).expect_err("missed slot must fail");
         assert!(missed.to_string().contains("missing archive entry"));
     }
 
@@ -482,7 +495,7 @@ mod tests {
     fn a_panicking_materializer_answers_unfilled_pages() {
         let slots = Arc::new(ArchiveSlots::new(2, None));
         spawn_materialize(&slots, |slots| {
-            slots.fill(0, Ok(b"a".as_slice().into()));
+            slots.fill(0, b"a".as_slice().into());
             panic!("boom");
         });
         assert!(matches!(slots.get(0), Ok(bytes) if bytes == b"a"));
@@ -499,9 +512,9 @@ mod tests {
         let slots = Arc::new(ArchiveSlots::new(2, None));
         let (release_sender, release_receiver) = mpsc::channel();
         spawn_materialize(&slots, move |slots| {
-            slots.fill(0, Ok(b"first".as_slice().into()));
+            slots.fill(0, b"first".as_slice().into());
             release_receiver.recv().expect("gate releases slot 1");
-            slots.fill(1, Ok(b"second".as_slice().into()));
+            slots.fill(1, b"second".as_slice().into());
             Ok(())
         });
 

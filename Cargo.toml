@@ -22,7 +22,7 @@ crossbeam-channel = "0.5"
 rayon = "1"
 strum = { version = "0.28", features = ["derive"] }
 
-eros = { version = "0.8", default-features = false, features = ["backtrace", "location"] }
+anyhow = "1"
 image = { version = "0.25", default-features = false, features = ["png", "gif", "bmp", "tiff"] }
 zune-core = { version = "0.5", default-features = false, features = ["std"] }
 zune-jpeg = "0.5"

@@ -11,8 +11,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use eros::ErrorUnion;
-
 use crate::book::archive::unpack::ArchiveSlots;
 use crate::book::archive::unpack::Materializer;
 use crate::book::order;
@@ -20,8 +18,6 @@ use crate::book::order::Direction;
 use crate::book::order::PageNames;
 use crate::book::thumbs::BookKey;
 use crate::image::pixels::Format;
-
-pub type PageRead<'source> = Result<Cow<'source, [u8]>, Arc<ErrorUnion>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArchiveKind {
@@ -105,14 +101,14 @@ pub struct PreparedBook {
 }
 
 impl PreparedBook {
-    pub fn open(path: &Path) -> eros::Result<Self> {
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
         const NO_RECLAIMABLE_BYTES: u64 = 0;
 
         let normalized = normalize_path(path);
         let metadata = match fs::metadata(&normalized) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == ErrorKind::NotFound => {
-                eros::bail!("not found: {}", normalized.display());
+                anyhow::bail!("not found: {}", normalized.display());
             }
             Err(error) => return Err(error.into()),
         };
@@ -120,7 +116,7 @@ impl PreparedBook {
             return Self::prepare_directory(&normalized, None);
         }
         if !metadata.is_file() {
-            eros::bail!("unsupported source: {}", normalized.display());
+            anyhow::bail!("unsupported source: {}", normalized.display());
         }
         if let Some(kind) = archive_kind(&normalized) {
             return Self::prepare_archive(
@@ -140,7 +136,7 @@ impl PreparedBook {
                 );
             }
         }
-        eros::bail!("unsupported source: {}", normalized.display());
+        anyhow::bail!("unsupported source: {}", normalized.display());
     }
 
     pub fn open_sibling(
@@ -240,7 +236,7 @@ impl PreparedBook {
     fn prepare_directory(
         dir: &Path,
         land_on: Option<String>,
-    ) -> eros::Result<Self> {
+    ) -> anyhow::Result<Self> {
         let mut names: Vec<String> = fs::read_dir(dir)?
             .filter_map(Result::ok)
             .filter_map(|entry| {
@@ -267,7 +263,7 @@ impl PreparedBook {
         path: &Path,
         kind: ArchiveKind,
         reclaimable_bytes: u64,
-    ) -> eros::Result<Self> {
+    ) -> anyhow::Result<Self> {
         use crate::book::archive::rar;
         use crate::book::archive::sevenz;
         use crate::book::archive::zip;
@@ -290,10 +286,10 @@ impl PreparedBook {
     #[cfg(test)]
     pub fn from_materializer(
         names: Vec<String>,
-        body: impl FnOnce(&Arc<ArchiveSlots>) -> eros::Result<()>
+        body: impl FnOnce(&Arc<ArchiveSlots>) -> anyhow::Result<()>
         + Send
         + 'static,
-    ) -> eros::Result<Self> {
+    ) -> anyhow::Result<Self> {
         Ok(Self {
             path: PathBuf::new(),
             land_on: None,
@@ -434,7 +430,7 @@ pub struct Source {
 
 impl Source {
     #[cfg(test)]
-    pub fn open(path: &Path) -> eros::Result<Self> {
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
         Ok(PreparedBook::open(path)?.start(None))
     }
 
@@ -455,15 +451,14 @@ impl Source {
 
     /// The encoded bytes of one page. For an archive, waits until that
     /// page's slot is filled and borrows directly from the slot.
-    pub fn bytes(&self, index: usize) -> PageRead<'_> {
+    pub fn bytes(&self, index: usize) -> anyhow::Result<Cow<'_, [u8]>> {
         let Some(name) = self.names.get(index) else {
-            return Err(Arc::new(eros::error!("no such page")));
+            anyhow::bail!("no such page");
         };
         match &self.backend {
-            Backend::Directory => match fs::read(self.path.join(name)) {
-                Ok(bytes) => Ok(Cow::Owned(bytes)),
-                Err(error) => Err(Arc::new(error.into())),
-            },
+            Backend::Directory => {
+                Ok(Cow::Owned(fs::read(self.path.join(name))?))
+            }
             Backend::Archive(slots) => slots.get(index).map(Cow::Borrowed),
         }
     }
@@ -510,7 +505,7 @@ pub(super) mod tests {
     pub fn unreadable_page(
         source: &Source,
         index: usize,
-    ) -> Arc<ErrorUnion> {
+    ) -> anyhow::Error {
         match source.bytes(index) {
             Err(error) => error,
             Ok(_) => panic!("page {index} succeeded"),
@@ -795,7 +790,7 @@ pub(super) mod tests {
         ) else {
             panic!("path under a regular file must fail as io");
         };
-        assert!(under_file.downcast_inner_ref::<IoError>().is_some());
+        assert!(under_file.downcast_ref::<IoError>().is_some());
     }
 
     #[test]

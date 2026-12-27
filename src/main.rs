@@ -15,7 +15,7 @@ use rustfs_mimalloc::MiMalloc;
 #[global_allocator]
 static ALLOC: MiMalloc = MiMalloc;
 
-fn main() -> eros::Result<()> {
+fn main() -> anyhow::Result<()> {
     use std::env;
     use std::path::Path;
 
@@ -24,7 +24,7 @@ fn main() -> eros::Result<()> {
     let _log_guard = ino_tracing::init_tracing_subscriber();
 
     let Some(argument) = env::args_os().nth(1) else {
-        eros::bail!("usage: cy <dir | archive | image-file>");
+        anyhow::bail!("usage: cy <dir | archive | image-file>");
     };
     App::run(Path::new(&argument))
 }

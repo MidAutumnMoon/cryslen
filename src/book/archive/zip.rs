@@ -2,7 +2,6 @@
 
 use std::fs::File;
 use std::path::Path;
-use std::sync::Arc;
 
 use zip::ZipArchive;
 
@@ -20,7 +19,7 @@ use crate::image::pixels::Format;
 pub fn prepare(
     path: &Path,
     reclaimable_bytes: u64,
-) -> eros::Result<(PageNames, Materializer)> {
+) -> anyhow::Result<(PageNames, Materializer)> {
     let reader =
         SeekBufReader::new(File::open(path)?, ARCHIVE_READ_BUFFER_BYTES);
     let mut zip = ZipArchive::new(reader)?;
@@ -54,19 +53,17 @@ pub fn prepare(
                 if archive_slots.is_canceled() {
                     break;
                 }
-                let page = match zip.by_index(entry_index) {
+                match zip.by_index(entry_index) {
                     Ok(mut entry) => {
                         let expected_bytes = entry.size();
-                        unpack::read_member(
+                        archive_slots.fill_member(
+                            page_index,
                             &mut entry,
                             expected_bytes,
-                            archive_slots.cancel_flag(),
-                        )
-                        .map_err(Arc::new)
+                        );
                     }
-                    Err(error) => Err(Arc::new(error.into())),
-                };
-                archive_slots.fill(page_index, page);
+                    Err(error) => archive_slots.fail(page_index, &error),
+                }
             }
             Ok(())
         }),
@@ -80,7 +77,6 @@ pub fn prepare(
 )]
 mod tests {
     use std::fs;
-    use std::io::ErrorKind;
 
     use tempfile::TempDir;
 
@@ -139,8 +135,6 @@ mod tests {
 
     #[test]
     fn zip_corruption_stays_page_local() {
-        use std::io::Error as IoError;
-
         let dir = TempDir::new().expect("create temp dir");
         let zip_path = dir.path().join("book.cbz");
         let pages: [&[u8]; 3] = [
@@ -182,10 +176,10 @@ mod tests {
         let source = Source::open(&zip_path)
             .expect("the central directory still opens the book");
         let failure = unreadable_page(&source, 1);
-        let read_error = failure
-            .downcast_inner_ref::<IoError>()
-            .expect("a corrupt member settles as an io error");
-        assert_eq!(read_error.kind(), ErrorKind::InvalidData);
+        assert!(
+            failure.to_string().to_ascii_lowercase().contains("checksum"),
+            "expected checksum error, got: {failure}"
+        );
         unreadable_page(&source, 2);
         assert_eq!(readable_page(&source, 0), pages[0]);
     }

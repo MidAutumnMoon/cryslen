@@ -42,7 +42,7 @@ pub fn clamp_to_max_edge(
 }
 
 /// Derive a compact WebP thumbnail (`<= THUMB_EDGE` per axis) from `page`.
-pub fn derive_thumb(page: &Image) -> eros::Result<EncodedThumb> {
+pub fn derive_thumb(page: &Image) -> anyhow::Result<EncodedThumb> {
     use crate::image::decode::webp;
 
     let dims = (page.width(), page.height());
@@ -62,7 +62,7 @@ pub fn derive_thumb(page: &Image) -> eros::Result<EncodedThumb> {
         webp,
     };
     if !encoded.is_valid_size() {
-        eros::bail!("thumb payload exceeds cap");
+        anyhow::bail!("thumb payload exceeds cap");
     }
     Ok(encoded)
 }
@@ -73,7 +73,7 @@ pub fn decode_thumb(
     page_dims: (u32, u32),
     format: Format,
     webp_bytes: &[u8],
-) -> eros::Result<ThumbImage> {
+) -> anyhow::Result<ThumbImage> {
     use crate::image::decode::webp;
 
     pixels::admit_dims(page_dims.0, page_dims.1, "thumb page dimensions")?;

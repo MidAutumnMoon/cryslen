@@ -78,7 +78,7 @@ struct Egui {
 }
 
 impl Egui {
-    fn new(gl: Arc<GlowContext>) -> eros::Result<Self> {
+    fn new(gl: Arc<GlowContext>) -> anyhow::Result<Self> {
         let painter = Painter::new(gl, "", None, true)?;
         let context = EguiContext::default();
         context.add_font_provider(create_font_provider());
@@ -171,7 +171,7 @@ pub struct Window {
 
 impl Window {
     /// Create the window with a desktop OpenGL 3.3 core context.
-    pub fn new(event_loop: &ActiveEventLoop) -> eros::Result<Self> {
+    pub fn new(event_loop: &ActiveEventLoop) -> anyhow::Result<Self> {
         use std::ffi::CString;
 
         use glutin::config::Api as ConfigApi;
@@ -223,7 +223,7 @@ impl Window {
             }?
             .next()
             .ok_or_else(|| {
-                eros::error!(
+                anyhow::anyhow!(
                     "no desktop OpenGL 3.3 core config on this EGL display"
                 )
             })?;
@@ -263,9 +263,9 @@ impl Window {
             SurfaceAttributesBuilder::<WindowSurface>::new().build(
                 raw_window,
                 NonZeroU32::new(width)
-                    .ok_or_else(|| eros::error!("window width is zero"))?,
+                    .ok_or_else(|| anyhow::anyhow!("window width is zero"))?,
                 NonZeroU32::new(height).ok_or_else(|| {
-                    eros::error!("window height is zero")
+                    anyhow::anyhow!("window height is zero")
                 })?,
             );
         // SAFETY: `window` owns `raw_window` and outlives `surface`.
@@ -363,7 +363,7 @@ impl Window {
         clip_size: (u32, u32),
         quads: &[DrawQuad],
         paint_ui: impl FnMut(&EguiContext),
-    ) -> eros::Result<()> {
+    ) -> anyhow::Result<()> {
         use glutin::prelude::GlSurface as _;
 
         let Some(size) = self.sync_surface_size() else {

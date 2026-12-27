@@ -18,7 +18,7 @@ pub fn decode(
     bytes: &[u8],
     max_threads: usize,
     cancel: &AtomicBool,
-) -> eros::Result<Outcome> {
+) -> anyhow::Result<Outcome> {
     use std::slice;
 
     use jxl::api::Event;
@@ -62,18 +62,18 @@ pub fn decode(
         }
         if let Event::NeedMoreInput { size_hint } = event {
             tracing::debug!(size_hint, "truncated jxl header");
-            eros::bail!("jxl: truncated header");
+            anyhow::bail!("jxl: truncated header");
         }
         // A fresh decoder emits BasicInfo or NeedMoreInput before all else.
     }
 
     let info = decoder
         .basic_info()
-        .ok_or_else(|| eros::error!("jxl: missing basic info"))?;
+        .ok_or_else(|| anyhow::anyhow!("jxl: missing basic info"))?;
     let (Ok(width), Ok(height)) =
         (u32::try_from(info.size.0), u32::try_from(info.size.1))
     else {
-        eros::bail!("jxl: bad dimensions");
+        anyhow::bail!("jxl: bad dimensions");
     };
     let pixel_count =
         pixels::admit_dims(width, height, "jxl: bad dimensions")?;
@@ -129,7 +129,7 @@ pub fn decode(
             }
             Event::NeedMoreInput { size_hint } => {
                 tracing::debug!(size_hint, "truncated jxl image");
-                eros::bail!("jxl: truncated image");
+                anyhow::bail!("jxl: truncated image");
             }
             Event::BasicInfo | Event::FrameHeader | Event::Complete => {}
         }

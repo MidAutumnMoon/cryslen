@@ -17,12 +17,12 @@ pub enum Outcome {
 }
 
 #[cfg(test)]
-pub fn still(bytes: &[u8], name: &str) -> eros::Result<Image> {
+pub fn still(bytes: &[u8], name: &str) -> anyhow::Result<Image> {
     const TEST_MAX_THREADS: usize = 2;
     let cancel = AtomicBool::new(false);
     match page(bytes, name, TEST_MAX_THREADS, &cancel)? {
         Outcome::Ready(decoded) => Ok(decoded),
-        Outcome::Canceled => eros::bail!("decode canceled"),
+        Outcome::Canceled => anyhow::bail!("decode canceled"),
     }
 }
 
@@ -33,7 +33,7 @@ pub fn page(
     name: &str,
     max_threads: usize,
     cancel: &AtomicBool,
-) -> eros::Result<Outcome> {
+) -> anyhow::Result<Outcome> {
     use std::sync::atomic::Ordering;
 
     if cancel.load(Ordering::Relaxed) {
@@ -41,7 +41,7 @@ pub fn page(
     }
     let Some(format) = sniff(bytes).or_else(|| Format::from_name(name))
     else {
-        eros::bail!("not an image");
+        anyhow::bail!("not an image");
     };
     let max_threads = max_threads.max(1);
     match format {
@@ -68,10 +68,10 @@ pub fn play(
     bytes: &[u8],
     name: &str,
     on_frame: &mut dyn FnMut(Image, Duration) -> bool,
-) -> eros::Result<()> {
+) -> anyhow::Result<()> {
     let Some(format) = sniff(bytes).or_else(|| Format::from_name(name))
     else {
-        eros::bail!("not an image");
+        anyhow::bail!("not an image");
     };
     match format {
         Format::Gif | Format::Png => raster::play(bytes, format, on_frame),

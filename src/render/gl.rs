@@ -115,11 +115,11 @@ impl EmptyVao {
         self.handle
     }
 
-    pub fn new(gl: Arc<Context>, debug_name: &str) -> eros::Result<Self> {
+    pub fn new(gl: Arc<Context>, debug_name: &str) -> anyhow::Result<Self> {
         // SAFETY: Context is current (`Window` invariant).
         let vertex_array =
             unsafe { gl.create_vertex_array() }.map_err(|error| {
-                eros::error!(
+                anyhow::anyhow!(
                     "GL vertex array object creation failed: {error}"
                 )
             })?;
@@ -163,11 +163,11 @@ fn compile_shader<'context>(
     gl: &'context Context,
     shader_stage: u32,
     sources: &[&str],
-) -> eros::Result<ShaderGuard<'context>> {
+) -> anyhow::Result<ShaderGuard<'context>> {
     // SAFETY: Caller ensures the GL context is current on the render thread.
     let shader =
         unsafe { gl.create_shader(shader_stage) }.map_err(|error| {
-            eros::error!("GL shader object creation failed: {error}")
+            anyhow::anyhow!("GL shader object creation failed: {error}")
         })?;
     let guard = ShaderGuard { gl, shader };
     let source = sources.concat();
@@ -177,9 +177,7 @@ fn compile_shader<'context>(
         gl.compile_shader(guard.shader);
         if !gl.get_shader_compile_status(guard.shader) {
             let info_log = gl.get_shader_info_log(guard.shader);
-            return Err(eros::error!(
-                "GL shader compile failed: {info_log}"
-            ));
+            anyhow::bail!("GL shader compile failed: {info_log}");
         }
     }
     Ok(guard)
@@ -219,10 +217,10 @@ pub fn link(
     fragment_sources: &[&str],
     samplers: &[(i32, &str)],
     debug_name: &str,
-) -> eros::Result<ShaderPipeline> {
+) -> anyhow::Result<ShaderPipeline> {
     // SAFETY: Context is current.
     let program = unsafe { gl.create_program() }.map_err(|error| {
-        eros::error!("GL program object creation failed: {error}")
+        anyhow::anyhow!("GL program object creation failed: {error}")
     })?;
     let gl_program = ShaderPipeline { gl, program };
     {
@@ -248,9 +246,9 @@ pub fn link(
             if !gl_program.gl.get_program_link_status(gl_program.program) {
                 let info_log =
                     gl_program.gl.get_program_info_log(gl_program.program);
-                return Err(eros::error!(
+                anyhow::bail!(
                     "GL program link failed ({debug_name}): {info_log}"
-                ));
+                );
             }
         }
     }

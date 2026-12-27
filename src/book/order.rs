@@ -31,9 +31,9 @@ pub struct PageNames {
 }
 
 impl PageNames {
-    pub fn new(names: Vec<String>) -> eros::Result<Self> {
+    pub fn new(names: Vec<String>) -> anyhow::Result<Self> {
         let Some(count) = NonZeroUsize::new(names.len()) else {
-            eros::bail!("no image pages found");
+            anyhow::bail!("no image pages found");
         };
         Ok(Self { names, count })
     }

@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::Arc;
 
 use sevenz_rust2::Archive;
 use sevenz_rust2::BlockDecoder;
@@ -24,7 +23,7 @@ use crate::image::pixels::Format;
 pub fn prepare(
     path: &Path,
     reclaimable_bytes: u64,
-) -> eros::Result<(PageNames, Materializer)> {
+) -> anyhow::Result<(PageNames, Materializer)> {
     const BLOCK_DECODER_THREADS: u32 = 1;
 
     let mut reader =
@@ -63,7 +62,7 @@ pub fn prepare(
         names,
         Materializer::new(move |archive_slots| {
             for page_index in plan.empty_pages {
-                archive_slots.fill(page_index, Ok(Box::new([])));
+                archive_slots.fill(page_index, Box::new([]));
             }
             let unpack_password = Password::empty();
             for planned in plan.blocks {
@@ -90,14 +89,10 @@ pub fn prepare(
                         .then(|| page_by_name.get(&entry.name).copied())
                         .flatten();
                     if let Some(index) = page_index {
-                        archive_slots.fill(
+                        archive_slots.fill_member(
                             index,
-                            unpack::read_member(
-                                data,
-                                entry.size(),
-                                archive_slots.cancel_flag(),
-                            )
-                            .map_err(Arc::new),
+                            data,
+                            entry.size(),
                         );
                         remaining_pages =
                             remaining_pages.saturating_sub(1);

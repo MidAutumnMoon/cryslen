@@ -225,7 +225,7 @@ struct HorizontalProgram {
 }
 
 impl HorizontalProgram {
-    fn create(gl: Arc<Context>) -> eros::Result<Self> {
+    fn create(gl: Arc<Context>) -> anyhow::Result<Self> {
         use super::gl::FULLSCREEN_VERTEX_SHADER_SOURCE;
         use super::textures::GLSL_SOURCE_HEADER;
         use super::textures::SOURCE_SAMPLERS;
@@ -304,7 +304,7 @@ struct VerticalProgram {
 }
 
 impl VerticalProgram {
-    fn create(gl: Arc<Context>) -> eros::Result<Self> {
+    fn create(gl: Arc<Context>) -> anyhow::Result<Self> {
         use super::gl::GLSL_BAYER4;
         use super::gl::VERTEX_SHADER_SOURCE;
 
@@ -362,13 +362,13 @@ impl Resampler {
     pub fn new(
         gl: Arc<Context>,
         max_texture_edge: i32,
-    ) -> eros::Result<Self> {
+    ) -> anyhow::Result<Self> {
         let horizontal = HorizontalProgram::create(Arc::clone(&gl))?;
         let vertical = VerticalProgram::create(Arc::clone(&gl))?;
         // SAFETY: Context is current.
         let scratch_framebuffer = unsafe { gl.create_framebuffer() }
             .map_err(|error| {
-                eros::error!("GL framebuffer creation failed: {error}")
+                anyhow::anyhow!("GL framebuffer creation failed: {error}")
             })?;
         gl::label(
             &gl,

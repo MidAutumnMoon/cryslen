@@ -27,7 +27,7 @@ const WEBP_FORMAT_LOSSY: i32 = 1;
 pub(super) fn decode(
     bytes: &[u8],
     max_threads: usize,
-) -> eros::Result<Image> {
+) -> anyhow::Result<Image> {
     let (features, dims) = read_features(bytes)?;
     let orientation = exif_orientation(bytes);
     let use_threads = max_threads > 1;
@@ -45,11 +45,11 @@ pub(super) fn decode(
     decode_rgba(bytes, dims, orientation, use_threads)
 }
 
-fn rgba_stride(width: u32) -> eros::Result<i32> {
+fn rgba_stride(width: u32) -> anyhow::Result<i32> {
     let bytes_per_pixel = u32::try_from(pixels::RGBA_BYTES_PER_PIXEL)?;
     let stride = width
         .checked_mul(bytes_per_pixel)
-        .ok_or_else(|| eros::error!("webp: stride overflows u32"))?;
+        .ok_or_else(|| anyhow::anyhow!("webp: stride overflows u32"))?;
     Ok(i32::try_from(stride)?)
 }
 
@@ -57,7 +57,7 @@ pub fn encode_rgba(
     dims: (u32, u32),
     rgba: &[u8],
     quality: f32,
-) -> eros::Result<Vec<u8>> {
+) -> anyhow::Result<Vec<u8>> {
     use std::mem::DropGuard;
     use std::mem::MaybeUninit;
     use std::slice;
@@ -78,7 +78,7 @@ pub fn encode_rgba(
 
     let expected_bytes = pixels::rgba_byte_len(dims.0, dims.1)?;
     if rgba.len() != expected_bytes {
-        eros::bail!("webp: unexpected rgba buffer size");
+        anyhow::bail!("webp: unexpected rgba buffer size");
     }
     let stride = rgba_stride(dims.0)?;
     let width = i32::try_from(dims.0)?;
@@ -88,11 +88,11 @@ pub fn encode_rgba(
         WebPPreset::WEBP_PRESET_DEFAULT,
         quality,
     )
-    .map_err(|()| eros::error!("webp: config init failed"))?;
+    .map_err(|()| anyhow::anyhow!("webp: config init failed"))?;
     config.method = FAST_ENCODE_METHOD;
     // SAFETY: `config` was initialized by `WebPConfig::new_with_preset`.
     if unsafe { WebPValidateConfig(&raw const config) } == 0 {
-        eros::bail!("webp: invalid encode config");
+        anyhow::bail!("webp: invalid encode config");
     }
 
     let mut uninit_writer = MaybeUninit::<WebPMemoryWriter>::uninit();
@@ -114,7 +114,7 @@ pub fn encode_rgba(
     // Drop `picture` before `writer` because `picture.custom_ptr` points to `writer`.
     let mut picture = DropGuard::new(
         WebPPicture::new()
-            .map_err(|()| eros::error!("webp: picture init failed"))?,
+            .map_err(|()| anyhow::anyhow!("webp: picture init failed"))?,
         |mut picture| {
             // SAFETY: initialized by `WebPPicture::new` and freed once.
             unsafe {
@@ -129,7 +129,7 @@ pub fn encode_rgba(
         WebPPictureImportRGBA(&raw mut *picture, rgba.as_ptr(), stride)
     } == 0
     {
-        eros::bail!("webp: picture import failed");
+        anyhow::bail!("webp: picture import failed");
     }
     picture.writer = Some(WebPMemoryWrite);
     picture.custom_ptr = (&raw mut *writer).cast();
@@ -138,13 +138,13 @@ pub fn encode_rgba(
     let encoded_ok =
         unsafe { WebPEncode(&raw const config, &raw mut *picture) } != 0;
     if !encoded_ok || writer.mem.is_null() || writer.size == 0 {
-        eros::bail!("webp: encode failed");
+        anyhow::bail!("webp: encode failed");
     }
     // SAFETY: `WebPEncode` succeeded with a non-null buffer of `writer.size` bytes.
     Ok(unsafe { slice::from_raw_parts(writer.mem, writer.size) }.to_vec())
 }
 
-fn dims(bytes: &[u8]) -> eros::Result<(u32, u32)> {
+fn dims(bytes: &[u8]) -> anyhow::Result<(u32, u32)> {
     use libwebp_sys::WebPGetInfo;
 
     let mut raw_width = 0_i32;
@@ -159,15 +159,15 @@ fn dims(bytes: &[u8]) -> eros::Result<(u32, u32)> {
         )
     };
     if header_ok == 0 {
-        eros::bail!("webp: invalid header");
+        anyhow::bail!("webp: invalid header");
     }
     let (Ok(width), Ok(height)) =
         (u32::try_from(raw_width), u32::try_from(raw_height))
     else {
-        eros::bail!("webp: bad dimensions");
+        anyhow::bail!("webp: bad dimensions");
     };
     if width == 0 || height == 0 {
-        eros::bail!("webp: bad dimensions");
+        anyhow::bail!("webp: bad dimensions");
     }
     Ok((width, height))
 }
@@ -175,12 +175,12 @@ fn dims(bytes: &[u8]) -> eros::Result<(u32, u32)> {
 pub fn decode_rgba_bounded(
     bytes: &[u8],
     max_edge: u32,
-) -> eros::Result<((u32, u32), Vec<u8>)> {
+) -> anyhow::Result<((u32, u32), Vec<u8>)> {
     use libwebp_sys::WebPDecodeRGBAInto;
 
     let (width, height) = dims(bytes)?;
     if width > max_edge || height > max_edge {
-        eros::bail!("webp: dimensions exceed limit");
+        anyhow::bail!("webp: dimensions exceed limit");
     }
 
     let byte_len = pixels::rgba_byte_len(width, height)?;
@@ -197,14 +197,14 @@ pub fn decode_rgba_bounded(
         )
     };
     if decoded_pointer.is_null() {
-        eros::bail!("webp: decode failed");
+        anyhow::bail!("webp: decode failed");
     }
     Ok(((width, height), rgba))
 }
 
 fn read_features(
     bytes: &[u8],
-) -> eros::Result<(WebPBitstreamFeatures, (u32, u32))> {
+) -> anyhow::Result<(WebPBitstreamFeatures, (u32, u32))> {
     use libwebp_sys::WebPGetFeatures;
 
     let mut features = WebPBitstreamFeatures {
@@ -224,7 +224,7 @@ fn read_features(
         u32::try_from(features.width),
         u32::try_from(features.height),
     ) else {
-        eros::bail!("webp: bad dimensions");
+        anyhow::bail!("webp: bad dimensions");
     };
     pixels::admit_dims(width, height, "webp: bad dimensions")?;
     Ok((features, (width, height)))
@@ -235,7 +235,7 @@ fn init_external_config(
     dims: (u32, u32),
     colorspace: WEBP_CSP_MODE,
     use_threads: bool,
-) -> eros::Result<()> {
+) -> anyhow::Result<()> {
     let config = &mut guard.0;
     config.options.use_threads = i32::from(use_threads);
     config.output.colorspace = colorspace;
@@ -250,7 +250,7 @@ fn decode_yuv(
     dims: (u32, u32),
     orientation: Orientation,
     use_threads: bool,
-) -> eros::Result<Image> {
+) -> anyhow::Result<Image> {
     use libwebp_sys::WebPDecode;
     use libwebp_sys::WebPYUVABuffer;
 
@@ -329,7 +329,7 @@ fn decode_rgba(
     dims: (u32, u32),
     orientation: Orientation,
     use_threads: bool,
-) -> eros::Result<Image> {
+) -> anyhow::Result<Image> {
     use libwebp_sys::WebPDecode;
     use libwebp_sys::WebPRGBABuffer;
 
@@ -365,7 +365,7 @@ fn finish_rgba(
     rgba: Box<[u8]>,
     dims: (u32, u32),
     orientation: Orientation,
-) -> eros::Result<Image> {
+) -> anyhow::Result<Image> {
     use crate::image::pixels::Transfer;
 
     Ok(
@@ -381,7 +381,7 @@ fn finish_rgba(
 pub(super) fn play(
     bytes: &[u8],
     on_frame: &mut dyn FnMut(Image, Duration) -> bool,
-) -> eros::Result<()> {
+) -> anyhow::Result<()> {
     let (features, _) = read_features(bytes)?;
     if features.has_animation == 0 {
         return Ok(());
@@ -416,10 +416,10 @@ fn decode_animated_first_frame(
     bytes: &[u8],
     orientation: Orientation,
     use_threads: bool,
-) -> eros::Result<Image> {
+) -> anyhow::Result<Image> {
     let mut decoder = AnimDecoderGuard::open(bytes, use_threads)?;
     if !decoder.has_more_frames() {
-        eros::bail!("missing animation frame");
+        anyhow::bail!("missing animation frame");
     }
     let (rgba, _timestamp_ms) = decoder.next_frame()?;
     Ok(finish_rgba(rgba, decoder.dims, orientation)?
@@ -429,10 +429,10 @@ fn decode_animated_first_frame(
 struct DecoderConfigGuard(WebPDecoderConfig);
 
 impl DecoderConfigGuard {
-    fn new() -> eros::Result<Self> {
+    fn new() -> anyhow::Result<Self> {
         WebPDecoderConfig::new()
             .map(Self)
-            .map_err(|()| eros::error!("webp: decoder config init failed"))
+            .map_err(|()| anyhow::anyhow!("webp: decoder config init failed"))
     }
 }
 
@@ -456,7 +456,7 @@ struct AnimDecoderGuard<'bytes> {
 }
 
 impl<'bytes> AnimDecoderGuard<'bytes> {
-    fn open(bytes: &'bytes [u8], use_threads: bool) -> eros::Result<Self> {
+    fn open(bytes: &'bytes [u8], use_threads: bool) -> anyhow::Result<Self> {
         use std::mem::MaybeUninit;
 
         use libwebp_sys::WebPAnimDecoderGetInfo;
@@ -471,7 +471,7 @@ impl<'bytes> AnimDecoderGuard<'bytes> {
         let init_ok =
             unsafe { WebPAnimDecoderOptionsInit(options.as_mut_ptr()) };
         if init_ok == 0 {
-            eros::bail!("webp: anim options init failed");
+            anyhow::bail!("webp: anim options init failed");
         }
         // SAFETY: `WebPAnimDecoderOptionsInit` succeeded.
         let mut options = unsafe { options.assume_init() };
@@ -487,7 +487,7 @@ impl<'bytes> AnimDecoderGuard<'bytes> {
             WebPAnimDecoderNew(&raw const data, &raw const options)
         };
         if decoder.is_null() {
-            eros::bail!("webp: anim decoder init failed");
+            anyhow::bail!("webp: anim decoder init failed");
         }
         let mut guard = Self {
             decoder,
@@ -503,7 +503,7 @@ impl<'bytes> AnimDecoderGuard<'bytes> {
             WebPAnimDecoderGetInfo(guard.decoder, &raw mut info)
         };
         if info_ok == 0 {
-            eros::bail!("webp: anim info unavailable");
+            anyhow::bail!("webp: anim info unavailable");
         }
         guard.dims = (info.canvas_width, info.canvas_height);
         guard.frame_count = info.frame_count;
@@ -519,7 +519,7 @@ impl<'bytes> AnimDecoderGuard<'bytes> {
         unsafe { WebPAnimDecoderHasMoreFrames(self.decoder) != 0 }
     }
 
-    fn next_frame(&mut self) -> eros::Result<(Box<[u8]>, i32)> {
+    fn next_frame(&mut self) -> anyhow::Result<(Box<[u8]>, i32)> {
         use std::slice;
 
         use libwebp_sys::WebPAnimDecoderGetNext;
@@ -535,7 +535,7 @@ impl<'bytes> AnimDecoderGuard<'bytes> {
             )
         };
         if got_frame == 0 || frame_pointer.is_null() {
-            eros::bail!("webp: missing animation frame");
+            anyhow::bail!("webp: missing animation frame");
         }
         // SAFETY: `WebPAnimDecoderGetNext` returned `self.frame_byte_len` RGBA bytes
         // owned by `self.decoder` while it remains live.
@@ -569,29 +569,29 @@ impl Drop for AnimDecoderGuard<'_> {
 fn check_status(
     status: VP8StatusCode,
     what: &'static str,
-) -> eros::Result<()> {
+) -> anyhow::Result<()> {
     match status {
         VP8StatusCode::VP8_STATUS_OK => Ok(()),
         VP8StatusCode::VP8_STATUS_OUT_OF_MEMORY => {
-            eros::bail!("{what}: out of memory")
+            anyhow::bail!("{what}: out of memory")
         }
         VP8StatusCode::VP8_STATUS_INVALID_PARAM => {
-            eros::bail!("{what}: invalid parameter")
+            anyhow::bail!("{what}: invalid parameter")
         }
         VP8StatusCode::VP8_STATUS_BITSTREAM_ERROR => {
-            eros::bail!("{what}: corrupt bitstream")
+            anyhow::bail!("{what}: corrupt bitstream")
         }
         VP8StatusCode::VP8_STATUS_UNSUPPORTED_FEATURE => {
-            eros::bail!("{what}: unsupported feature")
+            anyhow::bail!("{what}: unsupported feature")
         }
         VP8StatusCode::VP8_STATUS_SUSPENDED => {
-            eros::bail!("{what}: suspended")
+            anyhow::bail!("{what}: suspended")
         }
         VP8StatusCode::VP8_STATUS_USER_ABORT => {
-            eros::bail!("{what}: aborted")
+            anyhow::bail!("{what}: aborted")
         }
         VP8StatusCode::VP8_STATUS_NOT_ENOUGH_DATA => {
-            eros::bail!("{what}: truncated data")
+            anyhow::bail!("{what}: truncated data")
         }
     }
 }

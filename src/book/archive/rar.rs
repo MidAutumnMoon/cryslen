@@ -6,8 +6,6 @@ use std::mem;
 use std::path::Path;
 use std::sync::Arc;
 
-use eros::ErrorUnion;
-
 use super::unpack;
 use super::unpack::ArchiveListing;
 use super::unpack::ArchiveSlots;
@@ -32,8 +30,7 @@ impl io::Write for SlotWriter {
 
     fn flush(&mut self) -> io::Result<()> {
         let bytes = mem::take(&mut self.bytes);
-        self.slots
-            .fill(self.page_index, Ok(bytes.into_boxed_slice()));
+        self.slots.fill(self.page_index, bytes.into_boxed_slice());
         Ok(())
     }
 }
@@ -44,7 +41,7 @@ impl io::Write for SlotWriter {
 pub fn prepare(
     path: &Path,
     reclaimable_bytes: u64,
-) -> eros::Result<(PageNames, Materializer)> {
+) -> anyhow::Result<(PageNames, Materializer)> {
     /// Packed read-ahead, filter scratch and block staging held beside a
     /// RAR5/7 history window during a sequential read.
     const RAR5_STAGING_PEAK_BYTES: u64 = 40 * 1024 * 1024;
@@ -173,9 +170,7 @@ pub fn prepare(
                     if let Some(&page_index) =
                         page_by_raw_name.get(member.meta.name_bytes())
                     {
-                        let error: ErrorUnion = error.clone().into();
-                        archive_slots
-                            .fill(page_index, Err(Arc::new(error)));
+                        archive_slots.fail(page_index, error);
                     }
                     Ok(rars::ExtractionErrorAction::Continue)
                 },

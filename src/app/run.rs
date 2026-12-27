@@ -275,11 +275,11 @@ pub struct App {
     pointer: PointerState,
     skimming_turn_keys: HashSet<KeyCode>,
     needs_redraw: bool,
-    fatal_error: Option<eros::ErrorUnion>,
+    fatal_error: Option<anyhow::Error>,
 }
 
 impl App {
-    pub fn run(path: &Path) -> eros::Result<()> {
+    pub fn run(path: &Path) -> anyhow::Result<()> {
         use winit::event_loop::EventLoop;
 
         let opening_label = OpeningLabel::from_path(path);
@@ -312,7 +312,7 @@ impl App {
 
     fn fail(
         &mut self,
-        error: eros::ErrorUnion,
+        error: anyhow::Error,
         event_loop: &ActiveEventLoop,
     ) {
         self.fatal_error = Some(error);
@@ -531,7 +531,7 @@ impl App {
         );
     }
 
-    fn draw_frame(&mut self) -> eros::Result<()> {
+    fn draw_frame(&mut self) -> anyhow::Result<()> {
         const SLOW_FRAME_THRESHOLD: Duration = Duration::from_millis(50);
 
         if self.window.is_none() {

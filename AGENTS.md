@@ -7,7 +7,7 @@ cryslen is an image viewer, authored by MidAutumnMoon and licensed under GPL-3.0
 ## Repo conventions
 
 - Nix devShell: Run cargo commands in `nix develop` devShell. Otherwise build will break.
-- Error handling Use [`eros`](https://docs.rs/eros/latest/eros/). Avoid `unwrap()` and `panic` outside tests.
+- Error handling Use [`anyhow`](https://docs.rs/anyhow/latest/anyhow/). Avoid `unwrap()` and `panic` outside tests.
 - Use [`indoc`](https://docs.rs/indoc/) for multi-line strings.
 - Use `tracing` for logging.
 

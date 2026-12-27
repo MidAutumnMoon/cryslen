@@ -13,7 +13,7 @@ use crate::image::pixels::Image;
 /// Decode with a concrete decoder so EXIF orientation is readable, then
 /// apply it. Multi-frame GIFs and 8-bit APNGs decode their first animation
 /// frame in one pass.
-pub fn decode(bytes: &[u8], format: Format) -> eros::Result<Image> {
+pub fn decode(bytes: &[u8], format: Format) -> anyhow::Result<Image> {
     use std::io::Cursor;
 
     use image::DynamicImage;
@@ -30,7 +30,7 @@ pub fn decode(bytes: &[u8], format: Format) -> eros::Result<Image> {
     {
         let first = frames
             .next()
-            .ok_or_else(|| eros::error!("missing animation frame"))??;
+            .ok_or_else(|| anyhow::anyhow!("missing animation frame"))??;
         let animated = matches!(frames.next(), Some(Ok(_)));
         return frame_to_image(first, format, orientation)
             .map(|image| image.with_animated(animated));
@@ -42,7 +42,7 @@ pub fn decode(bytes: &[u8], format: Format) -> eros::Result<Image> {
         Format::Bmp => ImageFormat::Bmp,
         Format::Tiff => ImageFormat::Tiff,
         Format::Jpeg | Format::Avif | Format::Jxl | Format::Webp => {
-            eros::bail!("unsupported internal dispatch");
+            anyhow::bail!("unsupported internal dispatch");
         }
     };
     let reader =
@@ -63,7 +63,6 @@ pub fn decode(bytes: &[u8], format: Format) -> eros::Result<Image> {
             Transfer::Srgb,
             gray.into_raw().into_boxed_slice(),
         )
-        .map_err(Into::into)
     } else if let DynamicImage::ImageLuma16(gray) = oriented {
         Image::gray_u16(
             gray.width(),
@@ -73,7 +72,6 @@ pub fn decode(bytes: &[u8], format: Format) -> eros::Result<Image> {
             Depth::D16,
             gray.into_raw().into_boxed_slice(),
         )
-        .map_err(Into::into)
     } else {
         let rgba = oriented.into_rgba8();
         Image::rgba(
@@ -83,11 +81,10 @@ pub fn decode(bytes: &[u8], format: Format) -> eros::Result<Image> {
             Transfer::Srgb,
             rgba.into_raw().into_boxed_slice(),
         )
-        .map_err(Into::into)
     }
 }
 
-fn animation_limits(dims: (u32, u32)) -> eros::Result<Limits> {
+fn animation_limits(dims: (u32, u32)) -> anyhow::Result<Limits> {
     use crate::image::pixels;
     use crate::image::pixels::MAX_PIXELS;
     use crate::image::pixels::RGBA_BYTES_PER_PIXEL;
@@ -108,7 +105,7 @@ fn animation_limits(dims: (u32, u32)) -> eros::Result<Limits> {
 
 fn open_gif_frames(
     bytes: &[u8],
-) -> eros::Result<(Frames<'_>, Orientation)> {
+) -> anyhow::Result<(Frames<'_>, Orientation)> {
     use std::io::Cursor;
 
     use image::AnimationDecoder as _;
@@ -123,7 +120,7 @@ fn open_gif_frames(
 
 fn try_open_apng_frames(
     bytes: &[u8],
-) -> eros::Result<Option<(Frames<'_>, Orientation)>> {
+) -> anyhow::Result<Option<(Frames<'_>, Orientation)>> {
     use std::io::Cursor;
 
     use image::AnimationDecoder as _;
@@ -165,7 +162,7 @@ fn frame_to_image(
     frame: image::Frame,
     format: Format,
     orientation: Orientation,
-) -> eros::Result<Image> {
+) -> anyhow::Result<Image> {
     use crate::image::pixels::Transfer;
 
     let buffer = frame.into_buffer();
@@ -178,7 +175,7 @@ fn frame_to_image(
 fn try_open_animation_frames(
     bytes: &[u8],
     format: Format,
-) -> eros::Result<Option<(Frames<'_>, Orientation)>> {
+) -> anyhow::Result<Option<(Frames<'_>, Orientation)>> {
     match format {
         Format::Gif => open_gif_frames(bytes).map(Some),
         Format::Png => try_open_apng_frames(bytes),
@@ -200,7 +197,7 @@ pub fn play(
     bytes: &[u8],
     format: Format,
     on_frame: &mut dyn FnMut(Image, Duration) -> bool,
-) -> eros::Result<()> {
+) -> anyhow::Result<()> {
     loop {
         let Some((frames, orientation)) =
             try_open_animation_frames(bytes, format)?

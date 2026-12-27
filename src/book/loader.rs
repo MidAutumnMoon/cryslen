@@ -57,7 +57,7 @@ impl DecodePool {
     pub fn new(
         max_texture_edge: u32,
         wake: Arc<dyn Fn() + Send + Sync>,
-    ) -> eros::Result<Self> {
+    ) -> anyhow::Result<Self> {
         use rayon::ThreadPoolBuilder;
 
         use super::unwind;
@@ -1088,14 +1088,12 @@ mod tests {
             PreparedBook::from_materializer(names, move |slots| {
                 slots.fill(
                     0,
-                    Ok(testkit::tiny_png(16, 16, [10, 20, 30, 255])
-                        .into()),
+                    testkit::tiny_png(16, 16, [10, 20, 30, 255]).into(),
                 );
                 let _released = release_receiver.recv();
                 slots.fill(
                     1,
-                    Ok(testkit::tiny_png(12, 12, [40, 50, 60, 255])
-                        .into()),
+                    testkit::tiny_png(12, 12, [40, 50, 60, 255]).into(),
                 );
                 Ok(())
             })
