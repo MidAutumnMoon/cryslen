@@ -3,6 +3,7 @@
 //! [`Source::bytes`] waits on the requested page's slot.
 
 use std::borrow::Cow;
+use std::ffi::OsStr;
 use std::fs;
 use std::fs::DirEntry;
 use std::io::ErrorKind;
@@ -71,6 +72,10 @@ fn entry_kind(entry: &DirEntry) -> Option<EntryKind> {
     }
 }
 
+fn is_hidden(name: &OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b".")
+}
+
 fn parent_directory(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -124,7 +129,9 @@ impl PreparedBook {
                 NO_RECLAIMABLE_BYTES,
             );
         }
-        if let Some(name) = normalized.file_name() {
+        if let Some(name) = normalized.file_name()
+            && !is_hidden(name)
+        {
             let name = name.to_string_lossy();
             if Format::from_name(&name).is_some() {
                 return Self::prepare_directory(
@@ -166,6 +173,9 @@ impl PreparedBook {
             .filter_map(Result::ok)
             .filter_map(|entry| {
                 let file_name = entry.file_name();
+                if is_hidden(&file_name) {
+                    return None;
+                }
                 let archive_kind = match entry_kind(&entry)? {
                     EntryKind::Directory => None,
                     EntryKind::File => {
@@ -234,7 +244,11 @@ impl PreparedBook {
         let mut names: Vec<String> = fs::read_dir(dir)?
             .filter_map(Result::ok)
             .filter_map(|entry| {
-                let name = entry.file_name().into_string().ok()?;
+                let file_name = entry.file_name();
+                if is_hidden(&file_name) {
+                    return None;
+                }
+                let name = file_name.into_string().ok()?;
                 Format::from_name(&name)?;
                 (entry_kind(&entry) == Some(EntryKind::File))
                     .then_some(name)
@@ -530,6 +544,7 @@ pub(super) mod tests {
             ("cover.PNG", b"page-cover".as_slice()),
             ("CG01.png", b"page-cg01".as_slice()),
             ("notes.txt", b"not a page".as_slice()),
+            (".hidden.png", b"hidden".as_slice()),
         ] {
             fs::write(dir.path().join(name), body).expect("write entry");
         }
@@ -603,6 +618,8 @@ pub(super) mod tests {
         let vol3_link = shelf.join("vol3-link");
 
         write_book_dir(&vol1);
+        write_book_dir(&shelf.join(".hidden-vol"));
+        write_stored_zip(&shelf.join(".hidden.cbz"), "01.png", b"img");
         write_stored_zip(&vol1_cbz, "01.png", b"img");
         write_book_dir(&vol1_2_1);
         write_book_dir(&vol1_10);
@@ -671,6 +688,8 @@ pub(super) mod tests {
         let dir = TempDir::new().expect("create temp dir");
         fs::write(dir.path().join("page.png"), b"x")
             .expect("write page.png");
+        fs::write(dir.path().join(".secret.png"), b"x")
+            .expect("write .secret.png");
         write_stored_zip(&dir.path().join("book.cbz"), "01.png", b"zip");
         fs::write(dir.path().join("notes.txt"), b"not a page")
             .expect("write notes.txt");
@@ -760,6 +779,7 @@ pub(super) mod tests {
             (dir.path().join("broken.png"), "not found"),
             (empty_dir, "no image pages found"),
             (dir.path().join("notes.txt"), "unsupported source"),
+            (dir.path().join(".secret.png"), "unsupported source"),
         ] {
             let Err(error) = PreparedBook::open(&input) else {
                 panic!("{}: invalid input must refuse", input.display());

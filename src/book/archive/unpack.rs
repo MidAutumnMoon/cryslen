@@ -323,6 +323,12 @@ pub struct ArchiveListing<Key> {
 pub fn validated_listing<Key>(
     mut entries: Vec<ListedEntry<Key>>,
 ) -> eros::Result<ArchiveListing<Key>> {
+    entries.retain(|entry| {
+        !entry
+            .name
+            .split(['/', '\\'])
+            .any(|segment| segment.starts_with('.') && segment != ".")
+    });
     // Header sizes are claims; saturating addition keeps the sum within
     // the guard even for a liar archive.
     let unpacked_bytes: u64 = entries
@@ -526,6 +532,26 @@ mod tests {
         let error = validated_listing(entries)
             .expect_err("duplicates must refuse");
         assert!(error.to_string().contains("a.png"));
+    }
+
+    #[test]
+    fn validated_listing_ignores_hidden_entries() {
+        let entry = |name: &str, unpacked_bytes: u64, key: usize| {
+            ListedEntry {
+                name: name.to_owned(),
+                unpacked_bytes,
+                key,
+            }
+        };
+        let listing = validated_listing(vec![
+            entry("./01.png", 10, 0),
+            entry(".hidden/01.png", 100, 1),
+            entry("ch1\\.01.png", 100, 2),
+        ])
+        .expect("hidden entries are filtered before validation");
+        assert_eq!(listing.names, ["./01.png"]);
+        assert_eq!(listing.keys, [0]);
+        assert_eq!(listing.unpacked_bytes, 10);
     }
 
     #[test]

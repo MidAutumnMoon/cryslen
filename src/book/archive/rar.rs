@@ -57,17 +57,15 @@ pub fn prepare(
     let archive = rars::ArchiveReader::read_path(path)?;
     let mut entries = Vec::new();
     let mut max_page_bytes = 0_u64;
-    // Solid chains still decode non-page members to carry history;
-    // their declared sizes bound that work.
-    let mut skipped_member_bytes = 0_u64;
+    let mut total_payload_bytes = 0_u64;
     for member in archive.members() {
         if !member.meta.has_payload() {
             continue;
         }
+        total_payload_bytes =
+            total_payload_bytes.saturating_add(member.meta.unpacked_size);
         let name = String::from_utf8_lossy(&member.meta.name).into_owned();
         if Format::from_name(&name).is_none() {
-            skipped_member_bytes = skipped_member_bytes
-                .saturating_add(member.meta.unpacked_size);
             continue;
         }
         max_page_bytes = max_page_bytes.max(member.meta.unpacked_size);
@@ -82,6 +80,10 @@ pub fn prepare(
         keys: raw_names,
         unpacked_bytes,
     } = unpack::validated_listing(entries)?;
+    // Solid chains still decode non-page and hidden members to carry
+    // history; their declared sizes bound that work.
+    let skipped_member_bytes =
+        total_payload_bytes.saturating_sub(unpacked_bytes);
     let page_by_raw_name: HashMap<Vec<u8>, usize> = raw_names
         .into_iter()
         .enumerate()
