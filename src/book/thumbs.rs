@@ -605,8 +605,7 @@ mod tests {
         let (thumb_a, expected_a) = sample_thumb(16, 12);
         let (thumb_b, _) = sample_thumb(24, 10);
 
-        let pack =
-            store.open_book([0x33; 16], 4).expect("book pack");
+        let pack = store.open_book([0x33; 16], 4).expect("book pack");
         pack.record(0, thumb_a);
         pack.record(2, thumb_b.clone());
         pack.record(0, thumb_b);
@@ -627,15 +626,13 @@ mod tests {
         let middle_key = [0x22; 16];
 
         let peer_store = ThumbStore::open_at(&root).expect("peer store");
-        let middle_pack = peer_store
-            .open_book(middle_key, 4)
-            .expect("middle pack");
+        let middle_pack =
+            peer_store.open_book(middle_key, 4).expect("middle pack");
         middle_pack.record(1, thumb_b);
         drop(middle_pack);
 
-        let reopened = store
-            .open_book(middle_key, 4)
-            .expect("reopened pack");
+        let reopened =
+            store.open_book(middle_key, 4).expect("reopened pack");
         assert!(reopened.has(1));
         assert!(!reopened.has(0));
         assert_eq!(reopened.load(1), Some(expected_b));
@@ -729,9 +726,8 @@ mod tests {
             .expect("corrupt db");
         let recovered_store =
             ThumbStore::open_at(&root).expect("recovered store");
-        let recovered = recovered_store
-            .open_book(key, 4)
-            .expect("recovered pack");
+        let recovered =
+            recovered_store.open_book(key, 4).expect("recovered pack");
         assert!(!recovered.has(0));
         recovered.record(0, thumb_b);
         recovered.flush();

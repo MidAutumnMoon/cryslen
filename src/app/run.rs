@@ -717,13 +717,15 @@ impl App {
                 }
             }
             Action::SwitchBook(direction) => {
-                let Some(prepared) = self.book.as_deref().and_then(|book| {
-                    PreparedBook::open_sibling(
-                        book.source.path(),
-                        direction,
-                        book.source.archive_resident_bytes(),
-                    )
-                }) else {
+                let Some(prepared) =
+                    self.book.as_deref().and_then(|book| {
+                        PreparedBook::open_sibling(
+                            book.source.path(),
+                            direction,
+                            book.source.archive_resident_bytes(),
+                        )
+                    })
+                else {
                     return;
                 };
                 tracing::debug!(path = %prepared.path().display(), "book switch");

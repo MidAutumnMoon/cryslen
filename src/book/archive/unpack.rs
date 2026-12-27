@@ -19,8 +19,8 @@ use std::sync::atomic::Ordering;
 
 use eros::ErrorUnion;
 
-use crate::book::order::PageNames;
 use crate::book::order;
+use crate::book::order::PageNames;
 
 pub const ARCHIVE_READ_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_PREALLOCATED_BYTES: usize = 16 * 1024 * 1024;
@@ -536,13 +536,12 @@ mod tests {
 
     #[test]
     fn validated_listing_ignores_hidden_entries() {
-        let entry = |name: &str, unpacked_bytes: u64, key: usize| {
-            ListedEntry {
+        let entry =
+            |name: &str, unpacked_bytes: u64, key: usize| ListedEntry {
                 name: name.to_owned(),
                 unpacked_bytes,
                 key,
-            }
-        };
+            };
         let listing = validated_listing(vec![
             entry("./01.png", 10, 0),
             entry(".hidden/01.png", 100, 1),

@@ -1154,9 +1154,8 @@ mod tests {
         let source = Arc::new(prepared.start(None));
         let cache_dir = TempDir::new().expect("cache dir");
         let store = ThumbStore::open_at(cache_dir.path()).expect("store");
-        let thumbs = Arc::new(
-            store.open_book([7; 16], 6).expect("book thumbs"),
-        );
+        let thumbs =
+            Arc::new(store.open_book([7; 16], 6).expect("book thumbs"));
         let (event_sender, _) = crossbeam_channel::unbounded();
         let cpu_threads = testkit::nz(12);
         let mut book = ActiveBook::new(

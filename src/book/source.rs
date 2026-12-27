@@ -199,9 +199,9 @@ impl PreparedBook {
                 })
                 .then_with(|| left.file_name.cmp(&right.file_name))
         });
-        let position = entries
-            .iter()
-            .position(|entry| entry.file_name.as_os_str() == current_name)?;
+        let position = entries.iter().position(|entry| {
+            entry.file_name.as_os_str() == current_name
+        })?;
         let open_candidate = |entry: &SiblingEntry| {
             let path = parent.join(&entry.file_name);
             let result = entry.archive_kind.map_or_else(
@@ -623,8 +623,7 @@ pub(super) mod tests {
         write_stored_zip(&vol1_cbz, "01.png", b"img");
         write_book_dir(&vol1_2_1);
         write_book_dir(&vol1_10);
-        fs::create_dir_all(shelf.join("vol2-empty"))
-            .expect("mkdir empty");
+        fs::create_dir_all(shelf.join("vol2-empty")).expect("mkdir empty");
         unix_fs::symlink(
             targets.join("missing.cbz"),
             shelf.join("vol2-broken.cbz"),
