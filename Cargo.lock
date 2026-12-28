@@ -62,7 +62,7 @@ dependencies = [
  "ndk-context",
  "ndk-sys",
  "num_enum",
- "thiserror 2.0.25",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -1038,7 +1038,7 @@ dependencies = [
  "jni-sys 0.4.1",
  "log",
  "simd_cesu8",
- "thiserror 2.0.25",
+ "thiserror 2.0.27",
  "windows-link 0.100.0",
 ]
 
@@ -1118,7 +1118,7 @@ dependencies = [
  "jxl_transforms",
  "num-derive",
  "num-traits",
- "thiserror 2.0.25",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -1896,9 +1896,9 @@ dependencies = [
 
 [[package]]
 name = "pxfm"
-version = "0.2.4"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "26c301690eb006f320690710c034b16ae9951e083276b5c0adc6dce26be3d1ae"
+checksum = "740e594f0899d249fa3a476bb2bdb6e1854ab64aa7729113a19b16db138a0a1c"
 
 [[package]]
 name = "quick-error"
@@ -2401,11 +2401,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.25"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42bb9719759669f24337b13e09da6726d9cf6c1528d801f7a751f62760f25107"
+checksum = "ea02127266918ef4da7ab8c4599b7fbd21e7bc6627fc2454b9834b3a17cfb7c6"
 dependencies = [
- "thiserror-impl 2.0.25",
+ "thiserror-impl 2.0.27",
 ]
 
 [[package]]
@@ -2421,13 +2421,14 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.25"
+version = "2.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed5b08946cafb02db38585bb7ef0bc58b735a1ae0eff9a12e13e67ed3f10fe98"
+checksum = "8affb847cf9e2042115052c2c7103652ebffd3a83225849e2434b0266e7a0e1f"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.12",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -2594,7 +2595,7 @@ dependencies = [
  "peniko",
  "png",
  "smallvec",
- "thiserror 2.0.25",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
