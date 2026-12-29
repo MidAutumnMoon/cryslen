@@ -30,6 +30,20 @@ const MINIFY_SCALE_TOLERANCE: f64 = 1e-3;
 const SLICE_PAD_TEXELS: f64 = 1.0;
 const LANCZOS_RADIUS: f64 = 3.0;
 const SCRATCH_SAMPLER_UNIT: i32 = 0;
+const MAX_SCRATCH_BYTES: u64 = 128 * 1024 * 1024;
+/// Bytes per texel in the `RGBA16F` horizontal scratch target (4 channels × 2 bytes).
+const SCRATCH_BYTES_PER_TEXEL: u64 = 4 * 2;
+const MAX_SCRATCH_TEXELS: u64 =
+    MAX_SCRATCH_BYTES >> SCRATCH_BYTES_PER_TEXEL.ilog2();
+
+const FULLSCREEN_VERTEX_SHADER_SOURCE: &str = indoc! {"
+    #version 330 core
+
+    void main() {
+        vec2 corner = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
+        gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
+    }
+"};
 
 const GLSL_LANCZOS3: &str = indoc! {"
     const float LANCZOS_RADIUS = 3.0;
@@ -132,22 +146,28 @@ const VERTICAL_BODY: &str = indoc! {"
 "};
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct VisibleSlice {
-    pub origin_x_px: i32,
-    pub width_px: i32,
-    pub source_y_range: Range<i32>,
-    pub source_per_screen: (f64, f64),
+struct VisibleSlice {
+    origin_x_px: i32,
+    width_px: i32,
+    source_y_range: Range<i32>,
+    source_per_screen: (f64, f64),
 }
 
 impl VisibleSlice {
     fn source_row_count(&self) -> i32 {
         self.source_y_range.end - self.source_y_range.start
     }
+}
 
-    pub fn is_minified(&self) -> bool {
-        self.source_per_screen.0 > 1.0 + MINIFY_SCALE_TOLERANCE
-            || self.source_per_screen.1 > 1.0 + MINIFY_SCALE_TOLERANCE
-    }
+fn is_minified(source_per_screen: (f64, f64)) -> bool {
+    source_per_screen.0 > 1.0 + MINIFY_SCALE_TOLERANCE
+        || source_per_screen.1 > 1.0 + MINIFY_SCALE_TOLERANCE
+}
+
+pub enum MinifyOutcome {
+    OffScreen,
+    Drawn,
+    DrawDirect { source_per_screen: (f64, f64) },
 }
 
 #[expect(
@@ -165,7 +185,7 @@ fn clip_span(start: f64, end: f64, limit: i32) -> Option<Range<i32>> {
         .then_some(clamped_start as i32..clamped_end as i32)
 }
 
-pub fn compute_visible_slice(
+fn compute_visible_slice(
     origin: (f64, f64),
     size: (f64, f64),
     clip_size: (i32, i32),
@@ -226,7 +246,6 @@ struct HorizontalProgram {
 
 impl HorizontalProgram {
     fn create(gl: Arc<Context>) -> anyhow::Result<Self> {
-        use super::gl::FULLSCREEN_VERTEX_SHADER_SOURCE;
         use super::textures::GLSL_SOURCE_HEADER;
         use super::textures::SOURCE_SAMPLERS;
 
@@ -348,7 +367,8 @@ pub struct Resampler {
 
 impl Drop for Resampler {
     fn drop(&mut self) {
-        // SAFETY: Context is current (`Window` drop order); `self` owns `scratch` and `scratch_framebuffer`.
+        // SAFETY: `PageRenderer` drops while `Window`'s context is current;
+        // `self` owns `scratch` and `scratch_framebuffer`.
         unsafe {
             if let Some(scratch) = self.scratch {
                 self.gl.delete_texture(scratch.texture);
@@ -386,48 +406,68 @@ impl Resampler {
         })
     }
 
+    fn detach_and_delete_scratch(&self, texture: Texture) {
+        // SAFETY: Caller has `self.scratch_framebuffer` bound on the current context.
+        unsafe {
+            self.gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                None,
+                BASE_MIP_LEVEL,
+            );
+            self.gl.delete_texture(texture);
+        }
+    }
+
+    pub fn release_scratch(&mut self) {
+        let Some(scratch) = self.scratch.take() else {
+            return;
+        };
+        // SAFETY: Context is current; `self` owns `scratch_framebuffer` and `scratch.texture`.
+        unsafe {
+            self.gl.bind_framebuffer(
+                glow::FRAMEBUFFER,
+                Some(self.scratch_framebuffer),
+            );
+        }
+        self.detach_and_delete_scratch(scratch.texture);
+        // SAFETY: Context is current; restore default framebuffer.
+        unsafe {
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+    }
+
     /// Leaves `self.scratch_framebuffer` bound on success; restores `FRAMEBUFFER = 0` on failure.
     fn bind_scratch_framebuffer(
         &mut self,
         dims: (i32, i32),
     ) -> Option<Texture> {
-        if dims.0 <= 0
-            || dims.1 <= 0
-            || dims.0 > self.max_texture_edge
-            || dims.1 > self.max_texture_edge
-        {
-            return None;
-        }
         let current_capacity =
             self.scratch.map_or((0, 0), |scratch| scratch.capacity);
-        let next_capacity = (
-            grow_scratch_axis(
-                current_capacity.0,
-                dims.0,
-                self.max_texture_edge,
-            ),
-            grow_scratch_axis(
-                current_capacity.1,
-                dims.1,
-                self.max_texture_edge,
-            ),
-        );
+        let next_capacity = plan_scratch_capacity(
+            current_capacity,
+            dims,
+            self.max_texture_edge,
+        )?;
         // SAFETY: Context is current; `self.scratch_framebuffer` and any `scratch.texture` are live.
         unsafe {
             self.gl.bind_framebuffer(
                 glow::FRAMEBUFFER,
                 Some(self.scratch_framebuffer),
             );
-            if let Some(scratch) = self.scratch
-                && next_capacity == scratch.capacity
-            {
-                return Some(scratch.texture);
-            }
-            let texture = allocate_scratch_texture(
-                &self.gl,
-                self.scratch.map(|scratch| scratch.texture),
-                next_capacity,
-            );
+        }
+        if let Some(scratch) = self.scratch
+            && next_capacity == scratch.capacity
+        {
+            return Some(scratch.texture);
+        }
+        if let Some(previous) = self.scratch.take() {
+            self.detach_and_delete_scratch(previous.texture);
+        }
+        let texture = allocate_scratch_texture(&self.gl, next_capacity);
+        // SAFETY: Context is current; `self.scratch_framebuffer` is bound and `texture` is live.
+        let status = unsafe {
             self.gl.framebuffer_texture_2d(
                 glow::FRAMEBUFFER,
                 glow::COLOR_ATTACHMENT0,
@@ -436,50 +476,58 @@ impl Resampler {
                 BASE_MIP_LEVEL,
             );
             self.gl.draw_buffers(&[glow::COLOR_ATTACHMENT0]);
-            let status =
-                self.gl.check_framebuffer_status(glow::FRAMEBUFFER);
-            if status != glow::FRAMEBUFFER_COMPLETE {
-                tracing::debug!(
-                    status,
-                    ?dims,
-                    "lanczos scratch framebuffer incomplete; falling back"
-                );
-                self.gl.framebuffer_texture_2d(
-                    glow::FRAMEBUFFER,
-                    glow::COLOR_ATTACHMENT0,
-                    glow::TEXTURE_2D,
-                    None,
-                    BASE_MIP_LEVEL,
-                );
+            self.gl.check_framebuffer_status(glow::FRAMEBUFFER)
+        };
+        if status != glow::FRAMEBUFFER_COMPLETE {
+            tracing::debug!(
+                status,
+                ?dims,
+                "lanczos scratch framebuffer incomplete; falling back"
+            );
+            self.detach_and_delete_scratch(texture);
+            // SAFETY: Context is current; restore default framebuffer.
+            unsafe {
                 self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-                self.gl.delete_texture(texture);
-                self.scratch = None;
-                return None;
             }
-            self.scratch = Some(ScratchTarget {
-                texture,
-                capacity: next_capacity,
-            });
-            Some(texture)
+            return None;
         }
+        self.scratch = Some(ScratchTarget {
+            texture,
+            capacity: next_capacity,
+        });
+        Some(texture)
     }
 
-    pub fn draw_minified(
+    pub fn try_minify(
         &mut self,
         target: DrawTarget,
         stubs: &SharedStubs,
         source: &PageTexture,
         origin: (f64, f64),
         size: (f64, f64),
-        slice: &VisibleSlice,
-    ) -> bool {
+    ) -> MinifyOutcome {
         const ONE_TEXEL_PER_STEP: (f64, f64) = (1.0, 1.0);
 
+        let Some(slice) = compute_visible_slice(
+            origin,
+            size,
+            target.clip,
+            source.dims(),
+        ) else {
+            return MinifyOutcome::OffScreen;
+        };
+        if !is_minified(slice.source_per_screen) {
+            return MinifyOutcome::DrawDirect {
+                source_per_screen: slice.source_per_screen,
+            };
+        }
         let scratch_dims = (slice.width_px, slice.source_row_count());
         let Some(scratch_texture) =
             self.bind_scratch_framebuffer(scratch_dims)
         else {
-            return false;
+            return MinifyOutcome::DrawDirect {
+                source_per_screen: slice.source_per_screen,
+            };
         };
 
         // Scratch rows carry signed lobes outside viewport bounds.
@@ -488,7 +536,7 @@ impl Resampler {
             self.gl.disable(glow::SCISSOR_TEST);
             self.gl.disable(glow::BLEND);
             self.gl.viewport(0, 0, scratch_dims.0, scratch_dims.1);
-            self.horizontal.bind(slice, source.dims(), origin.0);
+            self.horizontal.bind(&slice, source.dims(), origin.0);
             self.horizontal.source.bind(
                 &self.gl,
                 source,
@@ -534,8 +582,49 @@ impl Resampler {
                 .bind_texture(glow::TEXTURE_2D, Some(scratch_texture));
         }
         gl::draw_quad(&self.gl);
-        true
+        MinifyOutcome::Drawn
     }
+}
+
+fn fits_scratch_budget(dims: (i32, i32)) -> bool {
+    if dims.0 <= 0 || dims.1 <= 0 {
+        return false;
+    }
+    u64::from(dims.0.cast_unsigned())
+        .checked_mul(u64::from(dims.1.cast_unsigned()))
+        .is_some_and(|texels| texels <= MAX_SCRATCH_TEXELS)
+}
+
+fn plan_scratch_capacity(
+    current: (i32, i32),
+    needed: (i32, i32),
+    max_edge: i32,
+) -> Option<(i32, i32)> {
+    if needed.0 <= 0
+        || needed.1 <= 0
+        || needed.0 > max_edge
+        || needed.1 > max_edge
+    {
+        return None;
+    }
+    if needed.0 <= current.0 && needed.1 <= current.1 {
+        return Some(current);
+    }
+    let expanded = (
+        grow_scratch_axis(current.0, needed.0, max_edge),
+        grow_scratch_axis(current.1, needed.1, max_edge),
+    );
+    if fits_scratch_budget(expanded) {
+        return Some(expanded);
+    }
+    let rounded_needed = (
+        grow_scratch_axis(0, needed.0, max_edge),
+        grow_scratch_axis(0, needed.1, max_edge),
+    );
+    if fits_scratch_budget(rounded_needed) {
+        return Some(rounded_needed);
+    }
+    fits_scratch_budget(needed).then_some(needed)
 }
 
 fn grow_scratch_axis(current: i32, needed: i32, max_edge: i32) -> i32 {
@@ -551,25 +640,19 @@ fn grow_scratch_axis(current: i32, needed: i32, max_edge: i32) -> i32 {
         .map_or(max_edge, |capacity| capacity.min(max_edge))
 }
 
-fn allocate_scratch_texture(
-    gl: &Context,
-    existing: Option<Texture>,
-    dims: (i32, i32),
-) -> Texture {
+fn allocate_scratch_texture(gl: &Context, dims: (i32, i32)) -> Texture {
     use super::gl::NO_BORDER;
     use egui_glow::glow::PixelUnpackData;
 
-    // SAFETY: Context is current; caller keeps `dims` within `1..=max_texture_edge`.
+    let texture = gl::create_2d_texture(
+        gl,
+        glow::NEAREST,
+        glow::NEAREST,
+        Some("lanczos scratch"),
+    );
+    // SAFETY: Context is current; `create_2d_texture` leaves `texture` bound
+    // and caller keeps `dims` within `1..=max_texture_edge`.
     unsafe {
-        let texture = existing.unwrap_or_else(|| {
-            gl::create_2d_texture(
-                gl,
-                glow::NEAREST,
-                glow::NEAREST,
-                Some("lanczos scratch"),
-            )
-        });
-        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
         gl.tex_image_2d(
             glow::TEXTURE_2D,
             BASE_MIP_LEVEL,
@@ -581,8 +664,8 @@ fn allocate_scratch_texture(
             glow::FLOAT,
             PixelUnpackData::Slice(None),
         );
-        texture
     }
+    texture
 }
 
 #[cfg(test)]
@@ -594,6 +677,44 @@ mod tests {
     use proptest::prelude::Strategy;
 
     use super::*;
+
+    #[test]
+    fn scratch_capacity_bounds_outer_product_and_budget() {
+        let max_edge = 16_384;
+        assert_eq!(
+            plan_scratch_capacity((0, 0), (1200, 1800), max_edge),
+            Some((1536, 2048))
+        );
+        assert_eq!(
+            plan_scratch_capacity((1536, 2048), (1800, 1200), max_edge),
+            Some((2048, 2048))
+        );
+        assert_eq!(
+            plan_scratch_capacity((2048, 2048), (1000, 1000), max_edge),
+            Some((2048, 2048))
+        );
+        assert_eq!(
+            plan_scratch_capacity((512, 16_384), (3840, 2000), max_edge),
+            Some((4096, 2048))
+        );
+        // 4096 * 4096 = 16M texels (exact 128 MiB budget); rounding 4097 up exceeds it.
+        assert_eq!(
+            plan_scratch_capacity((0, 0), (4097, 4095), max_edge),
+            Some((4097, 4095))
+        );
+        assert_eq!(
+            plan_scratch_capacity((0, 0), (4097, 4097), max_edge),
+            None
+        );
+        assert_eq!(
+            plan_scratch_capacity((0, 0), (16_385, 512), max_edge),
+            None
+        );
+        assert_eq!(
+            plan_scratch_capacity((0, 0), (0, 512), max_edge),
+            None
+        );
+    }
 
     #[test]
     fn visible_slice_clips_viewport_and_pads_source_rows() {
@@ -608,7 +729,7 @@ mod tests {
         assert_eq!(panned.width_px, 1280);
         assert!((900..=994).contains(&panned.source_y_range.start));
         assert!((3007..=3100).contains(&panned.source_y_range.end));
-        assert!(panned.is_minified());
+        assert!(is_minified(panned.source_per_screen));
 
         let exact = compute_visible_slice(
             (0.0, 0.0),
@@ -617,7 +738,7 @@ mod tests {
             (1805, 2560),
         )
         .expect("1:1 slice");
-        assert!(!exact.is_minified());
+        assert!(!is_minified(exact.source_per_screen));
         assert!(
             compute_visible_slice(
                 (2600.0, 0.0),

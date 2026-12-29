@@ -147,11 +147,9 @@ impl LoadedBook {
                                 %fault,
                                 "texture upload refused"
                             );
-                            if !pages.cache().has(page, Role::Page) {
-                                self.reading
-                                    .record_fault(page, fault.to_string());
-                                needs_redraw = true;
-                            }
+                            self.reading
+                                .record_fault(page, fault.to_string());
+                            needs_redraw = true;
                         }
                     }
                 }
@@ -261,78 +259,74 @@ impl OpeningLabel {
     }
 }
 
-pub struct App {
-    initial_path: Option<PathBuf>,
+struct Session {
+    // Drop order: workers stop (`book`, `decoder`) and thumb DB closes
+    // before GL objects (`pages`) drop while `window`'s context is current.
+    book: Option<Box<LoadedBook>>,
+    decoder: DecodePool,
+    thumb_store: Option<ThumbStore>,
+    pages: PageRenderer,
+    window: Window,
     opening_label: OpeningLabel,
     wake: Arc<dyn Fn() + Send + Sync>,
-    window: Option<Window>,
-    decoder: Option<DecodePool>,
-    thumb_store: Option<ThumbStore>,
-    book: Option<Box<LoadedBook>>,
     open_fault: Option<String>,
-    viewport: Viewport,
     modifiers: ModifiersState,
     pointer: PointerState,
     skimming_turn_keys: HashSet<KeyCode>,
     needs_redraw: bool,
-    fatal_error: Option<anyhow::Error>,
 }
 
-impl App {
-    pub fn run(path: &Path) -> anyhow::Result<()> {
-        use winit::event_loop::EventLoop;
-
-        let opening_label = OpeningLabel::from_path(path);
-        let event_loop = EventLoop::<Wake>::with_user_event().build()?;
-        let proxy = event_loop.create_proxy();
-        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if proxy.send_event(Wake).is_err() {
-                tracing::trace!("event loop closed");
-            }
-        });
-        let mut app = Self {
-            initial_path: Some(path.to_path_buf()),
-            opening_label,
-            wake,
-            window: None,
-            decoder: None,
-            thumb_store: None,
+impl Session {
+    fn open(
+        event_loop: &ActiveEventLoop,
+        path: &Path,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> anyhow::Result<Self> {
+        let window = Window::new(event_loop)?;
+        let pages = PageRenderer::new(window.gl())?;
+        let decoder =
+            DecodePool::new(pages.max_texture_edge(), Arc::clone(&wake))?;
+        let thumb_store = ThumbStore::open();
+        let mut session = Self {
             book: None,
+            decoder,
+            thumb_store,
+            pages,
+            window,
+            opening_label: OpeningLabel::from_path(path),
+            wake,
             open_fault: None,
-            viewport: Viewport::default(),
             modifiers: ModifiersState::empty(),
             pointer: PointerState::default(),
             skimming_turn_keys: HashSet::new(),
-            needs_redraw: false,
-            fatal_error: None,
+            needs_redraw: true,
         };
-        event_loop.run_app(&mut app)?;
-        app.fatal_error.map_or(Ok(()), Err)
+        match PreparedBook::open(path) {
+            Ok(prepared) => session.adopt_book(prepared),
+            Err(fault) => {
+                tracing::warn!(%fault, path = %path.display(), "book open failed");
+                session.open_fault = Some(fault.to_string());
+            }
+        }
+        Ok(session)
     }
 
-    fn fail(
-        &mut self,
-        error: anyhow::Error,
-        event_loop: &ActiveEventLoop,
-    ) {
-        self.fatal_error = Some(error);
-        event_loop.exit();
+    fn shutdown(mut self) {
+        if let Some(mut book) = self.book.take() {
+            book.playback.stop_and_join();
+        }
+        self.decoder.stop_and_join();
     }
 
     fn adopt_book(&mut self, prepared: PreparedBook) {
-        let (Some(window), Some(decoder)) =
-            (self.window.as_mut(), self.decoder.as_mut())
-        else {
-            return;
-        };
-        let max_texture_edge = window.max_texture_edge();
+        let max_texture_edge = self.pages.max_texture_edge();
         let book_thumbs = self.thumb_store.as_ref().and_then(|store| {
             store.open_book(prepared.thumb_key()?, prepared.names().len())
         });
         let previous_view = self.book.take().map(|previous| {
             (previous.reading.mode(), previous.reading.fit_mode())
         });
-        window.pages_mut().cache_mut().clear();
+        self.pages.clear();
         let default_mode = if prepared.is_archive() {
             ReadingMode::Manga
         } else {
@@ -351,7 +345,7 @@ impl App {
             fit_mode,
         );
         let thumb_handle = book_thumbs.map(Arc::new);
-        let source = decoder.open_book(
+        let source = self.decoder.open_book(
             prepared,
             thumb_handle.clone(),
             initial_plan,
@@ -382,9 +376,7 @@ impl App {
     }
 
     fn is_fullscreen(&self) -> bool {
-        self.window
-            .as_ref()
-            .is_some_and(|window| window.winit().fullscreen().is_some())
+        self.window.winit().fullscreen().is_some()
     }
 
     fn is_jumping(&self) -> bool {
@@ -401,23 +393,16 @@ impl App {
                 .is_some()
     }
 
-    fn sync_viewport(&mut self) {
-        let Some(window) = self.window.as_ref() else {
-            return;
-        };
-        let size = window.winit().inner_size();
+    fn viewport(&self) -> Viewport {
+        let size = self.window.winit().inner_size();
         if size.width == 0 || size.height == 0 {
-            return;
+            return Viewport::default();
         }
-        let next = chrome::page_viewport(
+        chrome::page_viewport(
             (size.width, size.height),
-            window.winit().scale_factor(),
+            self.window.winit().scale_factor(),
             self.show_status_bar(),
-        );
-        if next != self.viewport {
-            self.viewport = next;
-            self.needs_redraw = true;
-        }
+        )
     }
 
     fn set_dragging(&mut self, dragging: bool) {
@@ -427,19 +412,20 @@ impl App {
             return;
         }
         self.pointer.dragging = dragging;
-        if let Some(window) = self.window.as_ref() {
-            let icon = if dragging {
-                CursorIcon::Move
-            } else {
-                CursorIcon::Default
-            };
-            window.winit().set_cursor(icon);
-        }
+        let icon = if dragging {
+            CursorIcon::Move
+        } else {
+            CursorIcon::Default
+        };
+        self.window.winit().set_cursor(icon);
     }
 
-    fn cursor_in_viewport(&self) -> Option<(f64, f64)> {
+    fn browsing_cursor(&self) -> Option<(f64, f64)> {
+        if self.is_jumping() {
+            return None;
+        }
         let cursor = self.pointer.position?;
-        let (width, height) = self.viewport.size();
+        let (width, height) = self.viewport().size();
         (width > 0
             && height > 0
             && cursor.0 >= 0.0
@@ -449,40 +435,17 @@ impl App {
         .then_some(cursor)
     }
 
-    fn browsing_cursor(&self) -> Option<(f64, f64)> {
-        (!self.is_jumping())
-            .then(|| self.cursor_in_viewport())
-            .flatten()
-    }
-
     fn zoom_at(&mut self, factor: f64, cursor: (f64, f64)) {
-        let Some(window) = self.window.as_ref() else {
-            return;
-        };
+        let viewport = self.viewport();
         let Some(book) = self.book.as_deref_mut() else {
             return;
         };
         if book.reading.zoom(
             factor,
             cursor,
-            self.viewport,
-            window.pages().cache(),
+            viewport,
+            self.pages.cache(),
         ) {
-            self.needs_redraw = true;
-        }
-    }
-
-    fn pan_by(&mut self, delta: (f64, f64)) {
-        let Some(window) = self.window.as_ref() else {
-            return;
-        };
-        let Some(book) = self.book.as_deref_mut() else {
-            return;
-        };
-        if book
-            .reading
-            .pan(delta, self.viewport, window.pages().cache())
-        {
             self.needs_redraw = true;
         }
     }
@@ -490,41 +453,23 @@ impl App {
     fn reconcile(&mut self, event_loop: &ActiveEventLoop) {
         use winit::event_loop::ControlFlow;
 
-        if self.window.is_none() {
-            return;
-        }
-        self.sync_viewport();
         let now = Instant::now();
-        let Self {
-            book,
-            window,
-            decoder,
-            skimming_turn_keys,
-            needs_redraw,
-            ..
-        } = self;
-        let (Some(window), Some(decoder)) =
-            (window.as_mut(), decoder.as_ref())
-        else {
-            return;
-        };
-        let is_skimming = !skimming_turn_keys.is_empty();
-
-        let deadline = book.as_mut().and_then(|loaded_book| {
+        let is_skimming = !self.skimming_turn_keys.is_empty();
+        let deadline = self.book.as_mut().and_then(|loaded_book| {
             let step = loaded_book.reconcile(
-                decoder,
-                window.pages_mut(),
+                &self.decoder,
+                &mut self.pages,
                 is_skimming,
                 now,
             );
             if step.needs_redraw {
-                *needs_redraw = true;
+                self.needs_redraw = true;
             }
             step.next_deadline
         });
 
-        if *needs_redraw {
-            window.winit().request_redraw();
+        if self.needs_redraw {
+            self.window.winit().request_redraw();
         }
         event_loop.set_control_flow(
             deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil),
@@ -534,25 +479,25 @@ impl App {
     fn draw_frame(&mut self) -> anyhow::Result<()> {
         const SLOW_FRAME_THRESHOLD: Duration = Duration::from_millis(50);
 
-        if self.window.is_none() {
-            return Ok(());
-        }
         self.needs_redraw = false;
-        self.sync_viewport();
         let show_status_bar = self.show_status_bar();
         let frame_started = Instant::now();
         let Self {
             book,
             opening_label,
+            pages,
             window,
-            viewport,
             open_fault,
             ..
         } = self;
-        let Some(window) = window.as_mut() else {
+        let Some(frame) = window.begin_frame() else {
             return Ok(());
         };
-        let cache = window.pages().cache();
+        let viewport = chrome::page_viewport(
+            frame.size(),
+            frame.scale_factor(),
+            show_status_bar,
+        );
         let (quads, status) = book.as_deref().map_or_else(
             || {
                 (
@@ -562,14 +507,17 @@ impl App {
             },
             |loaded_book| {
                 loaded_book.resolve_frame(
-                    *viewport,
+                    viewport,
                     open_fault.as_deref(),
-                    cache,
+                    pages.cache(),
                 )
             },
         );
-        window.present(viewport.size(), &quads, |egui_ctx| {
-            chrome::paint(egui_ctx, &status, show_status_bar);
+        if !quads.is_empty() {
+            pages.draw(frame.size(), viewport.size(), &quads);
+        }
+        frame.finish(|egui_context| {
+            chrome::paint(egui_context, &status, show_status_bar);
         })?;
         if let Some(loaded_book) = book.as_deref_mut() {
             loaded_book.playback.on_frame_presented();
@@ -643,10 +591,10 @@ impl App {
                 else {
                     return;
                 };
-                if key.repeat && !matches!(action, Action::Turn(_)) {
-                    return;
-                }
-                if key.repeat && matches!(action, Action::Turn(_)) {
+                if key.repeat {
+                    if !matches!(action, Action::Turn(_)) {
+                        return;
+                    }
                     self.skimming_turn_keys.insert(code);
                 }
                 self.dispatch(action, key.repeat, event_loop);
@@ -667,54 +615,27 @@ impl App {
         event_loop: &ActiveEventLoop,
     ) {
         match action {
-            Action::Quit => event_loop.exit(),
+            Action::Quit => {
+                event_loop.exit();
+                return;
+            }
             Action::Escape => {
                 if self.is_fullscreen() {
-                    if let Some(window) = self.window.as_ref() {
-                        window.winit().set_fullscreen(None);
-                    }
+                    self.window.winit().set_fullscreen(None);
                     self.needs_redraw = true;
                 } else {
                     event_loop.exit();
                 }
+                return;
             }
             Action::ToggleFullscreen => {
                 use winit::window::Fullscreen;
 
-                if let Some(window) = self.window.as_ref() {
-                    let fullscreen_target = (!self.is_fullscreen())
-                        .then_some(Fullscreen::Borderless(None));
-                    window.winit().set_fullscreen(fullscreen_target);
-                }
+                let fullscreen_target = (!self.is_fullscreen())
+                    .then_some(Fullscreen::Borderless(None));
+                self.window.winit().set_fullscreen(fullscreen_target);
                 self.needs_redraw = true;
-            }
-            Action::SelectFit(fit_mode) => {
-                if let Some(book) = self.book.as_deref_mut() {
-                    self.open_fault = None;
-                    book.reading.select_fit(fit_mode);
-                    self.needs_redraw = true;
-                }
-            }
-            Action::SelectMode(mode) => {
-                if let Some(book) = self.book.as_deref_mut() {
-                    self.open_fault = None;
-                    book.reading.select_mode(mode);
-                    self.needs_redraw = true;
-                }
-            }
-            Action::First => {
-                if let Some(book) = self.book.as_deref_mut() {
-                    self.open_fault = None;
-                    book.reading.jump_to_first(Instant::now());
-                    self.needs_redraw = true;
-                }
-            }
-            Action::Last => {
-                if let Some(book) = self.book.as_deref_mut() {
-                    self.open_fault = None;
-                    book.reading.jump_to_last(Instant::now());
-                    self.needs_redraw = true;
-                }
+                return;
             }
             Action::SwitchBook(direction) => {
                 let Some(prepared) =
@@ -730,103 +651,61 @@ impl App {
                 };
                 tracing::debug!(path = %prepared.path().display(), "book switch");
                 self.adopt_book(prepared);
+                return;
             }
-            Action::Turn(turn) => {
-                let Some(book) = self.book.as_deref_mut() else {
-                    return;
-                };
-                self.open_fault = None;
-                let direction = turn.direction(book.reading.mode());
-                if book.reading.turn(direction, is_repeat, Instant::now())
-                {
-                    self.needs_redraw = true;
-                }
-            }
+            Action::SelectFit(_)
+            | Action::SelectMode(_)
+            | Action::First
+            | Action::Last
+            | Action::Turn(_) => {}
         }
-    }
-}
-
-impl ApplicationHandler<Wake> for App {
-    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_some() {
+        let Some(book) = self.book.as_deref_mut() else {
+            return;
+        };
+        if let Action::Turn(turn) = action {
+            if self.open_fault.take().is_some() {
+                self.needs_redraw = true;
+            }
+            let direction = turn.direction(book.reading.mode());
+            if book.reading.turn(direction, is_repeat, Instant::now()) {
+                self.needs_redraw = true;
+            }
             return;
         }
-        let window = match Window::new(event_loop) {
-            Ok(window) => window,
-            Err(error) => {
-                self.fail(error, event_loop);
-                return;
-            }
-        };
-        let decoder = match DecodePool::new(
-            window.max_texture_edge(),
-            Arc::clone(&self.wake),
-        ) {
-            Ok(decoder) => decoder,
-            Err(error) => {
-                self.fail(error, event_loop);
-                return;
-            }
-        };
-        self.thumb_store = ThumbStore::open();
-        self.decoder = Some(decoder);
-        self.window = Some(window);
+        self.open_fault = None;
         self.needs_redraw = true;
-        if let Some(path) = self.initial_path.take() {
-            match PreparedBook::open(&path) {
-                Ok(prepared) => self.adopt_book(prepared),
-                Err(fault) => {
-                    tracing::warn!(%fault, path = %path.display(), "book open failed");
-                    self.open_fault = Some(fault.to_string());
-                    self.needs_redraw = true;
-                }
+        match action {
+            Action::SelectFit(fit_mode) => {
+                book.reading.select_fit(fit_mode);
             }
+            Action::SelectMode(mode) => book.reading.select_mode(mode),
+            Action::First => book.reading.jump_to_first(Instant::now()),
+            Action::Last => book.reading.jump_to_last(Instant::now()),
+            Action::Quit
+            | Action::Escape
+            | Action::ToggleFullscreen
+            | Action::SwitchBook(_)
+            | Action::Turn(_) => {}
         }
-    }
-
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: Wake) {
-    }
-
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        self.reconcile(event_loop);
-    }
-
-    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(mut book) = self.book.take() {
-            book.playback.stop_and_join();
-        }
-        if let Some(decoder) = self.decoder.take() {
-            decoder.stop_and_join();
-        }
-        self.thumb_store = None;
-        self.window = None;
     }
 
     #[expect(
         clippy::wildcard_enum_match_arm,
         reason = "winit's unhandled WindowEvent variants need no work"
     )]
-    fn window_event(
+    fn on_window_event(
         &mut self,
-        event_loop: &ActiveEventLoop,
-        _id: WindowId,
         event: WindowEvent,
-    ) {
+        event_loop: &ActiveEventLoop,
+    ) -> anyhow::Result<()> {
         use winit::event::MouseButton;
 
         match event {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => {
                 event_loop.exit();
             }
-            WindowEvent::Resized(_) => {
-                if let Some(window) = &mut self.window {
-                    let _size = window.sync_surface_size();
-                }
-                self.sync_viewport();
-                self.needs_redraw = true;
-            }
-            WindowEvent::ScaleFactorChanged { .. } => {
-                self.sync_viewport();
+            WindowEvent::Resized(_)
+            | WindowEvent::ScaleFactorChanged { .. } => {
                 self.needs_redraw = true;
             }
             WindowEvent::ModifiersChanged(modifiers) => {
@@ -846,10 +725,18 @@ impl ApplicationHandler<Wake> for App {
                     && self.pointer.dragging
                     && !self.is_jumping()
                 {
-                    self.pan_by((
-                        current.0 - previous.0,
-                        current.1 - previous.1,
-                    ));
+                    let delta =
+                        (current.0 - previous.0, current.1 - previous.1);
+                    let viewport = self.viewport();
+                    if let Some(book) = self.book.as_deref_mut()
+                        && book.reading.pan(
+                            delta,
+                            viewport,
+                            self.pages.cache(),
+                        )
+                    {
+                        self.needs_redraw = true;
+                    }
                 }
             }
             WindowEvent::CursorLeft { .. } => {
@@ -872,12 +759,10 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::MouseWheel { delta, .. } => {
                 use crate::app::input;
 
-                if let Some(cursor) = self.browsing_cursor()
-                    && let Some(window) = self.window.as_ref()
-                {
+                if let Some(cursor) = self.browsing_cursor() {
                     let factor = input::wheel_zoom_factor(
                         delta,
-                        window.winit().scale_factor(),
+                        self.window.winit().scale_factor(),
                     );
                     self.zoom_at(factor, cursor);
                 }
@@ -893,11 +778,98 @@ impl ApplicationHandler<Wake> for App {
                 self.modifiers = ModifiersState::empty();
             }
             WindowEvent::RedrawRequested => {
-                if let Err(error) = self.draw_frame() {
-                    self.fail(error, event_loop);
-                }
+                self.draw_frame()?;
             }
             _ => {}
+        }
+        Ok(())
+    }
+}
+
+pub struct App {
+    initial_path: Option<PathBuf>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    session: Option<Session>,
+    fatal_error: Option<anyhow::Error>,
+}
+
+impl App {
+    pub fn run(path: &Path) -> anyhow::Result<()> {
+        use winit::event_loop::EventLoop;
+
+        let event_loop = EventLoop::<Wake>::with_user_event().build()?;
+        let proxy = event_loop.create_proxy();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if proxy.send_event(Wake).is_err() {
+                tracing::trace!("event loop closed");
+            }
+        });
+        let mut app = Self {
+            initial_path: Some(path.to_path_buf()),
+            wake,
+            session: None,
+            fatal_error: None,
+        };
+        event_loop.run_app(&mut app)?;
+        app.fatal_error.map_or(Ok(()), Err)
+    }
+
+    fn fail(
+        &mut self,
+        error: anyhow::Error,
+        event_loop: &ActiveEventLoop,
+    ) {
+        self.fatal_error = Some(error);
+        event_loop.exit();
+    }
+}
+
+impl ApplicationHandler<Wake> for App {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.session.is_some() {
+            return;
+        }
+        let Some(path) = self.initial_path.take() else {
+            return;
+        };
+        match Session::open(event_loop, &path, Arc::clone(&self.wake)) {
+            Ok(session) => self.session = Some(session),
+            Err(error) => self.fail(error, event_loop),
+        }
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: Wake) {
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(session) = self.session.as_mut() {
+            session.reconcile(event_loop);
+        }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(session) = self.session.take() {
+            session.shutdown();
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _id: WindowId,
+        event: WindowEvent,
+    ) {
+        let Some(session) = self.session.as_mut() else {
+            if matches!(
+                event,
+                WindowEvent::CloseRequested | WindowEvent::Destroyed
+            ) {
+                event_loop.exit();
+            }
+            return;
+        };
+        if let Err(error) = session.on_window_event(event, event_loop) {
+            self.fail(error, event_loop);
         }
     }
 }

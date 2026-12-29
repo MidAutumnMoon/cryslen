@@ -144,7 +144,8 @@ impl SharedStubs {
 
 impl Drop for SharedStubs {
     fn drop(&mut self) {
-        // SAFETY: Context is current (`Window` drop order) and `self` owns both stub textures.
+        // SAFETY: Context is current (`PageRenderer` drops before `Window`'s
+        // context) and `self` owns both stub textures.
         unsafe {
             self.gl.delete_texture(self.opaque_alpha);
             self.gl.delete_texture(self.neutral_chroma);
@@ -409,9 +410,9 @@ impl PageTexture {
 
 impl Drop for PageTexture {
     fn drop(&mut self) {
-        // SAFETY: `Window` drops `PageRenderer` while the context is still
-        // current and alive, and `self` owns these texture handles uniquely
-        // (`None` slots point to shared stubs owned by `PageRenderer`).
+        // SAFETY: `Session` drops `PageRenderer` while `Window`'s context is
+        // still current and alive, and `self` owns these texture handles
+        // uniquely (`None` slots point to shared stubs owned by `PageRenderer`).
         unsafe {
             match &self.layout {
                 PixelLayout::Rgba { texture } => {

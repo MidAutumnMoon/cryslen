@@ -11,6 +11,7 @@ use egui_glow::glow;
 use egui_glow::glow::Context;
 use egui_glow::glow::HasContext as _;
 use egui_glow::glow::UniformLocation;
+use egui_glow::glow::VertexArray;
 use indoc::indoc;
 
 use super::cache::Role;
@@ -18,9 +19,9 @@ use super::cache::SlotEntry;
 use super::cache::SlotTable;
 use super::gl;
 use super::gl::DrawTarget;
-use super::gl::EmptyVao;
 use super::gl::QuadUniforms;
 use super::gl::ShaderPipeline;
+use super::lanczos::MinifyOutcome;
 use super::lanczos::Resampler;
 use super::textures::PageTexture;
 use super::textures::SharedStubs;
@@ -73,47 +74,91 @@ struct Pipeline {
     source: SourceUniforms,
 }
 
-fn create_pipeline(gl: Arc<Context>) -> anyhow::Result<Pipeline> {
-    use super::gl::GLSL_BAYER4;
-    use super::gl::GLSL_VERSION;
-    use super::gl::VERTEX_SHADER_SOURCE;
-    use super::textures::GLSL_SOURCE_HEADER;
-    use super::textures::SOURCE_SAMPLERS;
+impl Pipeline {
+    fn new(gl: Arc<Context>) -> anyhow::Result<Self> {
+        use super::gl::GLSL_BAYER4;
+        use super::gl::GLSL_VERSION;
+        use super::gl::VERTEX_SHADER_SOURCE;
+        use super::textures::GLSL_SOURCE_HEADER;
+        use super::textures::SOURCE_SAMPLERS;
 
-    let shader = gl::link(
-        gl,
-        VERTEX_SHADER_SOURCE,
-        &[
-            GLSL_VERSION,
-            GLSL_SOURCE_HEADER,
-            GLSL_BAYER4,
-            PAGE_FRAGMENT_BODY,
-        ],
-        &SOURCE_SAMPLERS,
-        "page program",
-    )?;
-    let location = |name: &str| {
-        gl::uniform_location(&shader.gl, shader.program, name)
-    };
-    let quad = QuadUniforms::lookup(&shader.gl, shader.program);
-    let source = SourceUniforms::lookup(&shader.gl, shader.program);
-    Ok(Pipeline {
-        quad,
-        page_uv_per_screen_px: location("u_page_uv_per_screen_px"),
-        dither: location("u_dither"),
-        source,
-        shader,
-    })
+        let shader = gl::link(
+            gl,
+            VERTEX_SHADER_SOURCE,
+            &[
+                GLSL_VERSION,
+                GLSL_SOURCE_HEADER,
+                GLSL_BAYER4,
+                PAGE_FRAGMENT_BODY,
+            ],
+            &SOURCE_SAMPLERS,
+            "page program",
+        )?;
+        let location = |name: &str| {
+            gl::uniform_location(&shader.gl, shader.program, name)
+        };
+        let quad = QuadUniforms::lookup(&shader.gl, shader.program);
+        let source = SourceUniforms::lookup(&shader.gl, shader.program);
+        Ok(Self {
+            quad,
+            page_uv_per_screen_px: location("u_page_uv_per_screen_px"),
+            dither: location("u_dither"),
+            source,
+            shader,
+        })
+    }
+
+    fn draw(
+        &self,
+        stubs: &SharedStubs,
+        target: DrawTarget,
+        page_texture: &PageTexture,
+        quad: DrawQuad,
+        source_per_screen_px: (f64, f64),
+    ) {
+        let gl = &self.shader.gl;
+        // SAFETY: Context is current; `self` and `page_texture` own live objects
+        // and `PageRenderer::draw` bound the empty VAO.
+        unsafe {
+            gl.use_program(Some(self.shader.program));
+            self.quad.bind(gl, target.window, quad.origin, quad.size);
+            gl.uniform_2_f32(
+                Some(&self.page_uv_per_screen_px),
+                gl::coord(1.0 / quad.size.0),
+                gl::coord(1.0 / quad.size.1),
+            );
+            gl.uniform_1_i32(
+                Some(&self.dither),
+                i32::from(page_texture.needs_dither()),
+            );
+            self.source.bind(
+                gl,
+                page_texture,
+                stubs,
+                source_per_screen_px,
+            );
+        }
+        gl::draw_quad(gl);
+    }
 }
 
 pub struct PageRenderer {
     gl: Arc<Context>,
-    vao: EmptyVao,
+    vao: VertexArray,
     pipeline: Pipeline,
     resampler: Resampler,
     stubs: SharedStubs,
     cache: SlotTable<PageTexture>,
     max_texture_edge: u32,
+}
+
+impl Drop for PageRenderer {
+    fn drop(&mut self) {
+        // SAFETY: Context is current (`Session` drop order) and `self` owns `vao`.
+        unsafe {
+            self.gl.delete_vertex_array(self.vao);
+        }
+    }
 }
 
 impl PageRenderer {
@@ -131,10 +176,18 @@ impl PageRenderer {
                 "GL MAX_TEXTURE_SIZE ({max_texture_edge}) is below THUMB_EDGE ({THUMB_EDGE})",
             );
         }
-        let vao = EmptyVao::new(Arc::clone(&gl), "page quad")?;
-        let pipeline = create_pipeline(Arc::clone(&gl))?;
+        let pipeline = Pipeline::new(Arc::clone(&gl))?;
         let resampler = Resampler::new(Arc::clone(&gl), gl_max_edge)?;
         let stubs = SharedStubs::new(Arc::clone(&gl));
+        // Keep VAO creation as the last fallible step so `vao` cannot leak
+        // without `PageRenderer::drop` running.
+        // SAFETY: Context is current.
+        let vao = unsafe { gl.create_vertex_array() }.map_err(|error| {
+            anyhow::anyhow!(
+                "GL vertex array object creation failed: {error}"
+            )
+        })?;
+        gl::label(&gl, glow::VERTEX_ARRAY, vao.0.get(), "page quad");
         Ok(Self {
             gl,
             vao,
@@ -156,6 +209,11 @@ impl PageRenderer {
 
     pub const fn cache_mut(&mut self) -> &mut SlotTable<PageTexture> {
         &mut self.cache
+    }
+
+    pub fn clear(&mut self) {
+        self.cache.clear();
+        self.resampler.release_scratch();
     }
 
     /// Upload `image` as `page`'s `Role::Page`; returns `false` if already present.
@@ -260,43 +318,34 @@ impl PageRenderer {
         clip_size: (u32, u32),
         quads: &[DrawQuad],
     ) {
-        use super::lanczos;
-
         let Some(target) = DrawTarget::new(window_size, clip_size) else {
             return;
         };
-        gl::begin_frame(&self.gl, self.vao.handle(), target);
+        gl::restore_screen_state(&self.gl, target);
+        // SAFETY: Context is current and `self.vao` is owned by `PageRenderer`.
+        unsafe {
+            self.gl.bind_vertex_array(Some(self.vao));
+        }
         for quad in quads {
             let Some(page_texture) = self.cache.best_slot(quad.page)
             else {
                 continue;
             };
-            let Some(slice) = lanczos::compute_visible_slice(
-                quad.origin,
-                quad.size,
-                target.clip,
-                page_texture.dims(),
-            ) else {
-                continue;
-            };
-            let drew_minified = slice.is_minified()
-                && self.resampler.draw_minified(
+            if let MinifyOutcome::DrawDirect { source_per_screen } =
+                self.resampler.try_minify(
                     target,
                     &self.stubs,
                     page_texture,
                     quad.origin,
                     quad.size,
-                    &slice,
-                );
-            if !drew_minified {
-                draw_page(
-                    &self.gl,
-                    &self.pipeline,
+                )
+            {
+                self.pipeline.draw(
                     &self.stubs,
                     target,
                     page_texture,
                     *quad,
-                    slice.source_per_screen,
+                    source_per_screen,
                 );
             }
         }
@@ -308,39 +357,4 @@ impl PageRenderer {
             self.gl.active_texture(glow::TEXTURE0);
         }
     }
-}
-
-fn draw_page(
-    gl: &Context,
-    pipeline: &Pipeline,
-    stubs: &SharedStubs,
-    target: DrawTarget,
-    page_texture: &PageTexture,
-    quad: DrawQuad,
-    source_per_screen_px: (f64, f64),
-) {
-    // SAFETY: Context is current; `pipeline` and `page_texture` own live objects
-    // and `begin_frame` bound the empty VAO.
-    unsafe {
-        gl.use_program(Some(pipeline.shader.program));
-        pipeline
-            .quad
-            .bind(gl, target.window, quad.origin, quad.size);
-        gl.uniform_2_f32(
-            Some(&pipeline.page_uv_per_screen_px),
-            gl::coord(1.0 / quad.size.0),
-            gl::coord(1.0 / quad.size.1),
-        );
-        gl.uniform_1_i32(
-            Some(&pipeline.dither),
-            i32::from(page_texture.needs_dither()),
-        );
-        pipeline.source.bind(
-            gl,
-            page_texture,
-            stubs,
-            source_per_screen_px,
-        );
-    }
-    gl::draw_quad(gl);
 }

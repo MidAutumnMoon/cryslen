@@ -1,5 +1,5 @@
-//! Wayland window, EGL context, egui host, and page texture store.
-//! Drops `egui` and `pages` while `context` is current, then GL/surface/winit.
+//! Wayland window, EGL context, and egui host.
+//! Drops `painter` while `context` is current, then GL/surface/winit.
 
 use core::num::NonZeroU32;
 use std::sync::Arc;
@@ -7,9 +7,8 @@ use std::sync::Arc;
 use egui::Color32;
 use egui::Context as EguiContext;
 use egui::FontProvider;
-use egui::TexturesDelta;
-use egui::epaint::ClippedShape;
 use egui_glow::Painter;
+use egui_glow::ShaderVersion;
 #[cfg(debug_assertions)]
 use egui_glow::glow;
 use egui_glow::glow::Context as GlowContext;
@@ -23,9 +22,6 @@ use winit::event_loop::ActiveEventLoop;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window as WinitWindow;
 
-use crate::render::frame::DrawQuad;
-use crate::render::frame::PageRenderer;
-
 /// Initial window size, logical px.
 const INITIAL_WINDOW_WIDTH: f64 = 1000.0;
 const INITIAL_WINDOW_HEIGHT: f64 = 750.0;
@@ -36,7 +32,9 @@ const WINDOW_TITLE: &str = "cryslen";
 const OPENGL_MAJOR_VERSION: u8 = 3;
 const OPENGL_MINOR_VERSION: u8 = 3;
 const TRANSLUCENT_CONFIG_ALPHA_BITS: u8 = 8;
-const OPAQUE_CONFIG_ALPHA_BITS: u8 = 0;
+const MIN_CONFIG_ALPHA_BITS: u8 = 0;
+const CONFIG_DEPTH_BITS: u8 = 0;
+const CONFIG_STENCIL_BITS: u8 = 0;
 
 const OPAQUE_BACKGROUND_COLOR: Color32 = Color32::from_rgb(20, 20, 23);
 const TRANSLUCENT_BACKGROUND_ALPHA: u8 = 179;
@@ -66,50 +64,46 @@ fn create_font_provider() -> Arc<dyn FontProvider> {
     })
 }
 
-struct EguiFrame {
-    shapes: Vec<ClippedShape>,
-    textures_delta: TexturesDelta,
-    pixels_per_point: f32,
+#[must_use = "call finish() to paint egui and swap buffers"]
+pub struct Frame<'window> {
+    window: &'window mut Window,
+    size: PhysicalSize<u32>,
+    scale_factor: f64,
 }
 
-struct Egui {
-    context: EguiContext,
-    painter: Painter,
-}
-
-impl Egui {
-    fn new(gl: Arc<GlowContext>) -> anyhow::Result<Self> {
-        let painter = Painter::new(gl, "", None, true)?;
-        let context = EguiContext::default();
-        context.add_font_provider(create_font_provider());
-        Ok(Self { context, painter })
+impl Frame<'_> {
+    pub const fn size(&self) -> (u32, u32) {
+        (self.size.width, self.size.height)
     }
 
-    fn layout(
-        &self,
-        size: PhysicalSize<u32>,
-        scale_factor: f64,
+    pub const fn scale_factor(&self) -> f64 {
+        self.scale_factor
+    }
+
+    pub fn finish(
+        self,
         paint_ui: impl FnMut(&EguiContext),
-    ) -> EguiFrame {
+    ) -> anyhow::Result<()> {
         use egui::Pos2;
         use egui::RawInput;
         use egui::Rect;
         use egui::ViewportId;
+        use glutin::prelude::GlSurface as _;
 
         #[expect(
             clippy::cast_possible_truncation,
             reason = "egui pixels_per_point is f32"
         )]
-        let pixels_per_point = scale_factor as f32;
-        let logical_size = size.to_logical::<f32>(scale_factor);
+        let pixels_per_point = self.scale_factor as f32;
+        let logical_size =
+            self.size.to_logical::<f32>(self.scale_factor);
         let screen = Rect::from_min_size(
             Pos2::ZERO,
             egui::vec2(logical_size.width, logical_size.height),
         );
-        let screen_rect = screen.is_positive().then_some(screen);
         let mut input = RawInput {
-            screen_rect,
-            max_texture_side: Some(self.painter.max_texture_side()),
+            screen_rect: screen.is_positive().then_some(screen),
+            max_texture_side: Some(self.window.painter.max_texture_side()),
             ..Default::default()
         };
         input
@@ -117,56 +111,50 @@ impl Egui {
             .entry(ViewportId::ROOT)
             .or_default()
             .native_pixels_per_point = Some(pixels_per_point);
-        let output = self.context.run_pass(input, paint_ui);
-        EguiFrame {
-            shapes: output.shapes,
-            textures_delta: output.textures_delta,
-            pixels_per_point: output.pixels_per_point,
-        }
-    }
-
-    fn clear(&self, size: PhysicalSize<u32>, color: [f32; 4]) {
-        self.painter.clear([size.width, size.height], color);
-    }
-
-    fn paint(&mut self, size: PhysicalSize<u32>, mut frame: EguiFrame) {
+        let mut output =
+            self.window.egui_context.run_pass(input, paint_ui);
         let clipped_primitives = self
-            .context
-            .tessellate(frame.shapes, frame.pixels_per_point);
-        self.painter.paint_and_update_textures(
-            [size.width, size.height],
-            frame.pixels_per_point,
+            .window
+            .egui_context
+            .tessellate(output.shapes, output.pixels_per_point);
+        self.window.painter.paint_and_update_textures(
+            [self.size.width, self.size.height],
+            output.pixels_per_point,
             &clipped_primitives,
-            &mut frame.textures_delta,
+            &mut output.textures_delta,
         );
+        self.window.winit.pre_present_notify();
+        self.window.surface.swap_buffers(&self.window.context)?;
+        Ok(())
     }
 }
 
-impl Drop for Egui {
-    fn drop(&mut self) {
-        // egui_glow reports leaked resources if destroy never runs.
-        self.painter.destroy();
-    }
-}
-
-/// Window, EGL context, egui host, and page texture store. vsync is
-/// `DontWait`, so the app calls `present()` to draw and swap buffers.
+/// Window, EGL context, and egui host. vsync is `DontWait`; call
+/// `begin_frame()` and `Frame::finish()` to draw and swap buffers.
 pub struct Window {
-    // Drop order: `egui` and `pages` while `context` is current, `context`
-    // before `surface`, `surface` before `winit`, and `_display` last.
-    egui: Egui,
-    pages: PageRenderer,
-    _gl: Arc<GlowContext>,
+    // Drop order: `painter` destroyed in `Drop` while `context` is current,
+    // `gl` before `context` (unsets debug callback), `context` before
+    // `surface`, `surface` before `winit`, and `_display` last.
+    egui_context: EguiContext,
+    painter: Painter,
+    gl: Arc<GlowContext>,
     context: PossiblyCurrentContext,
     surface: Surface<WindowSurface>,
     winit: WinitWindow,
     _display: OwnedDisplayHandle,
-    /// Alpha config matched. The fallback may still carry alpha bits; the
-    /// opaque hint and clear hide them.
-    translucent: bool,
+    /// Premultiplied framebuffer clear color (Wayland ARGB convention).
+    /// Opaque fallback ignores any alpha bits carried by the matched config.
+    clear_color: [f32; 4],
     /// Size the surface was last resized to. Creation counts as the
     /// first resize.
-    resized_to: (u32, u32),
+    resized_to: (NonZeroU32, NonZeroU32),
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        // egui_glow reports leaked resources if destroy never runs.
+        self.painter.destroy();
+    }
 }
 
 impl Window {
@@ -176,6 +164,7 @@ impl Window {
 
         use glutin::config::Api as ConfigApi;
         use glutin::config::ConfigTemplateBuilder;
+        use glutin::config::GlConfig as _;
         use glutin::context::ContextApi;
         use glutin::context::ContextAttributesBuilder;
         use glutin::context::GlProfile;
@@ -193,6 +182,9 @@ impl Window {
         use winit::raw_window_handle::HasWindowHandle as _;
         use winit::window::WindowAttributes;
 
+        const EGUI_SHADER_PREFIX: &str = "";
+        const EGUI_DITHERING: bool = true;
+
         let display = event_loop.owned_display_handle();
         let raw_display = display.display_handle()?.as_raw();
         // SAFETY: `display` outlives `gl_display` locally and `_display` drops
@@ -202,33 +194,31 @@ impl Window {
         }?;
         // Prefer a config with alpha so the desktop shows through; a machine
         // without one runs opaque.
-        let translucent_template = ConfigTemplateBuilder::new()
+        let config_template = ConfigTemplateBuilder::new()
             .with_api(ConfigApi::OPENGL)
-            .with_alpha_size(TRANSLUCENT_CONFIG_ALPHA_BITS)
+            .with_alpha_size(MIN_CONFIG_ALPHA_BITS)
+            .with_depth_size(CONFIG_DEPTH_BITS)
+            .with_stencil_size(CONFIG_STENCIL_BITS)
             .build();
-        // SAFETY: `translucent_template` sets no raw window handle.
-        let mut configs =
-            unsafe { gl_display.find_configs(translucent_template) }?;
-        let (gl_config, translucent) = if let Some(config) = configs.next()
+        let mut opaque_fallback = None;
+        let mut translucent_config = None;
+        // SAFETY: `config_template` sets no raw window handle.
+        for config in unsafe { gl_display.find_configs(config_template) }?
         {
-            (config, true)
-        } else {
-            let opaque_template = ConfigTemplateBuilder::new()
-                .with_api(ConfigApi::OPENGL)
-                .with_alpha_size(OPAQUE_CONFIG_ALPHA_BITS)
-                .build();
-            // SAFETY: `opaque_template` sets no raw window handle.
-            let config = unsafe {
-                gl_display.find_configs(opaque_template)
-            }?
-            .next()
+            if config.alpha_size() >= TRANSLUCENT_CONFIG_ALPHA_BITS {
+                translucent_config = Some(config);
+                break;
+            }
+            opaque_fallback.get_or_insert(config);
+        }
+        let (gl_config, translucent) = translucent_config
+            .map(|config| (config, true))
+            .or_else(|| opaque_fallback.map(|config| (config, false)))
             .ok_or_else(|| {
                 anyhow::anyhow!(
-                    "no desktop OpenGL 3.3 core config on this EGL display"
+                    "no desktop OpenGL config on this EGL display"
                 )
             })?;
-            (config, false)
-        };
 
         let window_attributes = WindowAttributes::default()
             .with_name(WAYLAND_APP_ID, WAYLAND_APP_ID)
@@ -240,11 +230,7 @@ impl Window {
             .with_title(WINDOW_TITLE)
             .with_transparent(translucent);
 
-        let window = glutin_winit::finalize_window(
-            event_loop,
-            window_attributes,
-            &gl_config,
-        )?;
+        let window = event_loop.create_window(window_attributes)?;
         let raw_window = window.window_handle()?.as_raw();
         let context_attributes = ContextAttributesBuilder::new()
             .with_context_api(ContextApi::OpenGl(Some(Version::new(
@@ -258,16 +244,14 @@ impl Window {
             gl_display.create_context(&gl_config, &context_attributes)
         }?;
 
-        let (width, height): (u32, u32) = window.inner_size().into();
+        let inner_size = window.inner_size();
+        let width = NonZeroU32::new(inner_size.width)
+            .ok_or_else(|| anyhow::anyhow!("window width is zero"))?;
+        let height = NonZeroU32::new(inner_size.height)
+            .ok_or_else(|| anyhow::anyhow!("window height is zero"))?;
         let surface_attributes =
-            SurfaceAttributesBuilder::<WindowSurface>::new().build(
-                raw_window,
-                NonZeroU32::new(width)
-                    .ok_or_else(|| anyhow::anyhow!("window width is zero"))?,
-                NonZeroU32::new(height).ok_or_else(|| {
-                    anyhow::anyhow!("window height is zero")
-                })?,
-            );
+            SurfaceAttributesBuilder::<WindowSurface>::new()
+                .build(raw_window, width, height);
         // SAFETY: `window` owns `raw_window` and outlives `surface`.
         let surface = unsafe {
             gl_display
@@ -317,95 +301,59 @@ impl Window {
             }
         }
         let gl = Arc::new(gl);
-        let pages = PageRenderer::new(Arc::clone(&gl))?;
-        let egui = Egui::new(Arc::clone(&gl))?;
+        let egui_context = EguiContext::default();
+        egui_context.add_font_provider(create_font_provider());
+        let clear_color = if translucent {
+            TRANSLUCENT_BACKGROUND_COLOR
+        } else {
+            OPAQUE_BACKGROUND_COLOR
+        }
+        .to_normalized_gamma_f32();
+        // Keep `Painter::new` as the last fallible step so `painter` cannot
+        // leak without `Window::drop` running.
+        let painter = Painter::new(
+            Arc::clone(&gl),
+            EGUI_SHADER_PREFIX,
+            Some(ShaderVersion::Gl140),
+            EGUI_DITHERING,
+        )?;
         Ok(Self {
-            egui,
-            pages,
-            _gl: gl,
+            egui_context,
+            painter,
+            gl,
             context,
             surface,
             winit: window,
             _display: display,
-            translucent,
+            clear_color,
             resized_to: (width, height),
         })
     }
 
-    pub const fn max_texture_edge(&self) -> u32 {
-        self.pages.max_texture_edge()
-    }
-
-    pub const fn pages(&self) -> &PageRenderer {
-        &self.pages
-    }
-
-    pub const fn pages_mut(&mut self) -> &mut PageRenderer {
-        &mut self.pages
+    pub fn gl(&self) -> Arc<GlowContext> {
+        Arc::clone(&self.gl)
     }
 
     pub const fn winit(&self) -> &WinitWindow {
         &self.winit
     }
 
-    /// Sync the EGL surface to the window's inner size; returns `None` if minimized.
-    pub fn sync_surface_size(&mut self) -> Option<PhysicalSize<u32>> {
+    pub fn begin_frame(&mut self) -> Option<Frame<'_>> {
+        use glutin::prelude::GlSurface as _;
+
         let size = self.winit.inner_size();
-        if size.width == 0 || size.height == 0 {
-            return None;
+        let width = NonZeroU32::new(size.width)?;
+        let height = NonZeroU32::new(size.height)?;
+        if (width, height) != self.resized_to {
+            self.surface.resize(&self.context, width, height);
+            self.resized_to = (width, height);
         }
-        self.resize_surface(size);
-        Some(size)
-    }
-
-    pub fn present(
-        &mut self,
-        clip_size: (u32, u32),
-        quads: &[DrawQuad],
-        paint_ui: impl FnMut(&EguiContext),
-    ) -> anyhow::Result<()> {
-        use glutin::prelude::GlSurface as _;
-
-        let Some(size) = self.sync_surface_size() else {
-            return Ok(());
-        };
+        self.painter.clear([size.width, size.height], self.clear_color);
         let scale_factor = self.winit.scale_factor();
-        let frame = self.egui.layout(size, scale_factor, paint_ui);
-        self.egui.clear(size, clear_color(self.translucent));
-        if !quads.is_empty() {
-            self.pages.draw((size.width, size.height), clip_size, quads);
-        }
-        self.egui.paint(size, frame);
-        self.winit.pre_present_notify();
-        self.surface.swap_buffers(&self.context)?;
-        Ok(())
+        Some(Frame {
+            window: self,
+            size,
+            scale_factor,
+        })
     }
-
-    /// Resize the surface when the window size changed since the last
-    /// call. A zero size (minimized) and an unchanged size are no-ops.
-    fn resize_surface(&mut self, size: PhysicalSize<u32>) {
-        use glutin::prelude::GlSurface as _;
-
-        let (Some(width), Some(height)) =
-            (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
-        else {
-            return;
-        };
-        if (size.width, size.height) == self.resized_to {
-            return;
-        }
-        self.surface.resize(&self.context, width, height);
-        self.resized_to = (size.width, size.height);
-    }
-}
-
-/// Framebuffer clear color, premultiplied because Wayland composites
-/// ARGB buffers that way.
-fn clear_color(translucent: bool) -> [f32; 4] {
-    let color = if translucent {
-        TRANSLUCENT_BACKGROUND_COLOR
-    } else {
-        OPAQUE_BACKGROUND_COLOR
-    };
-    color.to_normalized_gamma_f32()
 }

@@ -1,4 +1,4 @@
-//! Generic GL plumbing: shader compilation, empty VAO, frame state, and base GLSL.
+//! Generic GL plumbing: shader compilation, frame state, and base GLSL.
 
 #![expect(
     clippy::multiple_unsafe_ops_per_block,
@@ -14,7 +14,6 @@ use egui_glow::glow::Program;
 use egui_glow::glow::Shader;
 use egui_glow::glow::Texture;
 use egui_glow::glow::UniformLocation;
-use egui_glow::glow::VertexArray;
 use indoc::indoc;
 
 const QUAD_VERTEX_COUNT: i32 = 4;
@@ -43,15 +42,6 @@ pub const VERTEX_SHADER_SOURCE: &str = indoc! {"
         gl_Position = vec4(screen_px.x / u_window_size_px.x * 2.0 - 1.0,
                            1.0 - screen_px.y / u_window_size_px.y * 2.0,
                            0.0, 1.0);
-    }
-"};
-
-pub const FULLSCREEN_VERTEX_SHADER_SOURCE: &str = indoc! {"
-    #version 330 core
-
-    void main() {
-        vec2 corner = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
-        gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
     }
 "};
 
@@ -105,45 +95,6 @@ pub fn label(
     }
 }
 
-pub struct EmptyVao {
-    gl: Arc<Context>,
-    handle: VertexArray,
-}
-
-impl EmptyVao {
-    pub const fn handle(&self) -> VertexArray {
-        self.handle
-    }
-
-    pub fn new(gl: Arc<Context>, debug_name: &str) -> anyhow::Result<Self> {
-        // SAFETY: Context is current (`Window` invariant).
-        let vertex_array =
-            unsafe { gl.create_vertex_array() }.map_err(|error| {
-                anyhow::anyhow!(
-                    "GL vertex array object creation failed: {error}"
-                )
-            })?;
-        label(&gl, glow::VERTEX_ARRAY, vertex_array.0.get(), debug_name);
-        // SAFETY: Context is current and `vertex_array` was just created.
-        unsafe {
-            gl.bind_vertex_array(Some(vertex_array));
-        }
-        Ok(Self {
-            gl,
-            handle: vertex_array,
-        })
-    }
-}
-
-impl Drop for EmptyVao {
-    fn drop(&mut self) {
-        // SAFETY: Context is current (`Window` drop order) and `self` owns `handle`.
-        unsafe {
-            self.gl.delete_vertex_array(self.handle);
-        }
-    }
-}
-
 struct ShaderGuard<'context> {
     gl: &'context Context,
     shader: Shader,
@@ -190,7 +141,8 @@ pub struct ShaderPipeline {
 
 impl Drop for ShaderPipeline {
     fn drop(&mut self) {
-        // SAFETY: Context is current (`Window` drop order) and `self` owns `program`.
+        // SAFETY: Context is current (`PageRenderer` drops before `Window`'s
+        // context) and `self` owns `program`.
         unsafe {
             self.gl.delete_program(self.program);
         }
@@ -308,14 +260,6 @@ pub fn restore_screen_state(gl: &Context, target: DrawTarget) {
             glow::ONE,
             glow::ONE_MINUS_SRC_ALPHA,
         );
-    }
-}
-
-pub fn begin_frame(gl: &Context, vao: VertexArray, target: DrawTarget) {
-    restore_screen_state(gl, target);
-    // SAFETY: Context is current and `vao` is owned by `PageRenderer`.
-    unsafe {
-        gl.bind_vertex_array(Some(vao));
     }
 }
 
