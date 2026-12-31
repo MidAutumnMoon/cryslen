@@ -118,19 +118,10 @@ pub struct ViewStep {
 }
 
 struct WaitState {
+    target: PageGroup,
     since: Instant,
     loading_shown: bool,
     hold_logged: bool,
-}
-
-impl WaitState {
-    const fn start(now: Instant) -> Self {
-        Self {
-            since: now,
-            loading_shown: false,
-            hold_logged: false,
-        }
-    }
 }
 
 pub struct Reading {
@@ -165,7 +156,7 @@ impl Reading {
             direction: Direction::Forward,
             shown: None,
             faults: BTreeMap::new(),
-            wait: Some(WaitState::start(Instant::now())),
+            wait: None,
             last_work_plan: WorkPlan::default(),
         };
         reading.target = reading.group_for(target_page);
@@ -241,12 +232,7 @@ impl Reading {
         self.faults.insert(page, fault);
     }
 
-    pub fn turn(
-        &mut self,
-        direction: Direction,
-        is_repeat: bool,
-        now: Instant,
-    ) -> bool {
+    pub fn turn(&mut self, direction: Direction, is_repeat: bool) -> bool {
         let next = self.step_group(self.target, direction).unwrap_or_else(
             || match direction {
                 Direction::Forward => PageGroup::Single(0),
@@ -255,6 +241,9 @@ impl Reading {
                 }
             },
         );
+        if next == self.target {
+            return false;
+        }
         if is_repeat {
             let Some(shown) = self.shown else {
                 return false;
@@ -265,51 +254,30 @@ impl Reading {
                 return false;
             }
         }
-        self.move_target(next, direction, now);
+        self.target = next;
+        self.direction = direction;
+        tracing::debug!(index = next.first(), ?direction, "turn");
         true
     }
 
-    pub fn jump_to_first(&mut self, now: Instant) {
-        self.move_target(PageGroup::Single(0), Direction::Forward, now);
-    }
-
-    pub fn jump_to_last(&mut self, now: Instant) {
-        self.move_target(
-            self.group_for(self.page_count.get() - 1),
-            Direction::Backward,
-            now,
-        );
-    }
-
-    pub fn jump_to_page(
-        &mut self,
-        page_number: NonZeroUsize,
-        now: Instant,
-    ) {
-        let next = self.group_for(page_number.get() - 1);
-        if next == self.target {
-            return;
-        }
-        let direction = if next.first() > self.target.first() {
+    pub fn jump_to_page(&mut self, page_number: NonZeroUsize) -> bool {
+        let target = self.group_for(page_number.get() - 1);
+        let direction = if target.first() == 0 {
+            Direction::Forward
+        } else if target.last() + 1 == self.page_count.get() {
+            Direction::Backward
+        } else if target.first() >= self.target.first() {
             Direction::Forward
         } else {
             Direction::Backward
         };
-        self.move_target(next, direction, now);
-    }
-
-    fn move_target(
-        &mut self,
-        target: PageGroup,
-        direction: Direction,
-        now: Instant,
-    ) {
+        if target == self.target && direction == self.direction {
+            return false;
+        }
         self.target = target;
         self.direction = direction;
         tracing::debug!(index = target.first(), ?direction, "turn");
-        if self.shown != Some(target) {
-            self.wait = Some(WaitState::start(now));
-        }
+        true
     }
 
     pub fn set_mode(&mut self, mode: ReadingMode) -> bool {
@@ -328,23 +296,17 @@ impl Reading {
         is_skimming: bool,
         cache: &SlotTable<Item>,
     ) -> Vec<usize> {
-        let next_group = is_skimming
-            .then(|| self.step_group(self.target, self.direction))
-            .flatten();
-        let mut pages = Vec::new();
-        for group in [Some(self.target), next_group].into_iter().flatten()
-        {
-            for page in group.seats(self.mode).into_iter().flatten() {
-                if self.is_faulted(page)
-                    || cache.has_any(page)
-                    || pages.contains(&page)
-                {
-                    continue;
-                }
-                pages.push(page);
-            }
-        }
-        pages
+        [
+            Some(self.target),
+            is_skimming
+                .then(|| self.step_group(self.target, self.direction))
+                .flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(|group| group.seats(self.mode).into_iter().flatten())
+        .filter(|&page| !self.is_faulted(page) && !cache.has_any(page))
+        .collect()
     }
 
     pub fn reconcile_view<Item>(
@@ -353,8 +315,8 @@ impl Reading {
         is_skimming: bool,
         now: Instant,
     ) -> ViewStep {
-        let (shown_changed, thumb_deadline) =
-            self.resolve_shown(now, is_skimming, cache);
+        let (needs_redraw, next_deadline) =
+            self.reconcile_shown(now, is_skimming, cache);
         cache.retain(|page, role| self.retains(page, role));
 
         let plan = self.build_work(is_skimming, cache);
@@ -368,16 +330,12 @@ impl Reading {
             self.last_work_plan.clone_from(&plan);
             plan
         });
-        let (loading_changed, loading_deadline) = self.update_wait(now);
         let playback_pages = self.playback_targets(is_skimming, cache);
         ViewStep {
             next_plan,
             playback_pages,
-            needs_redraw: shown_changed || loading_changed,
-            next_deadline: [thumb_deadline, loading_deadline]
-                .into_iter()
-                .flatten()
-                .min(),
+            needs_redraw,
+            next_deadline,
         }
     }
 
@@ -407,70 +365,76 @@ impl Reading {
         })
     }
 
-    fn resolve_shown<Item>(
+    fn reconcile_shown<Item>(
         &mut self,
         now: Instant,
         is_skimming: bool,
         cache: &SlotTable<Item>,
     ) -> (bool, Option<Instant>) {
-        let can_show = |candidate: usize, allow_thumb: bool| {
-            if self.is_faulted(candidate) {
-                return true;
-            }
-            if allow_thumb {
-                cache.has_any(candidate)
-            } else {
-                cache.has(candidate, Role::Page)
-            }
+        let previous_loading = self.show_loading();
+        let target = self.target;
+        if self.shown == Some(target) {
+            self.wait = None;
+            return (previous_loading, None);
+        }
+        let has_full = target.pages().all(|page| {
+            self.is_faulted(page) || cache.has(page, Role::Page)
+        });
+        let has_preview = !has_full
+            && target
+                .pages()
+                .all(|page| self.is_faulted(page) || cache.has_any(page));
+        let wait = match &mut self.wait {
+            Some(wait) if wait.target == target => wait,
+            slot => slot.insert(WaitState {
+                target,
+                since: now,
+                loading_shown: false,
+                hold_logged: false,
+            }),
         };
-        let (shown, deadline) =
-            if self.target.pages().all(|page| can_show(page, false)) {
-                (Some(self.target), None)
-            } else if self.target.pages().all(|page| can_show(page, true))
-            {
-                let grace_elapsed =
-                    self.wait.as_ref().is_none_or(|wait| {
-                        now.saturating_duration_since(wait.since)
-                            >= THUMB_FALLBACK_GRACE
-                    });
-                if self.shown.is_none() || is_skimming || grace_elapsed {
-                    (Some(self.target), None)
-                } else {
-                    (
-                        self.shown,
-                        self.wait
-                            .as_ref()
-                            .map(|wait| wait.since + THUMB_FALLBACK_GRACE),
-                    )
-                }
-            } else {
-                (self.shown, None)
-            };
-        let previous_shown = self.shown;
-        let shown_changed = shown != previous_shown;
-        if shown_changed {
-            let seats = shown.map(|group| {
-                group.seats(self.mode).map(|seat| {
-                    seat.map_or("empty", |page| {
-                        cache.best_role(page).map_or("none", Into::into)
-                    })
+        let waited = now.saturating_duration_since(wait.since);
+        let can_show = has_full
+            || (has_preview
+                && (self.shown.is_none()
+                    || is_skimming
+                    || waited >= THUMB_FALLBACK_GRACE));
+        if can_show {
+            let seats = target.seats(self.mode).map(|seat| {
+                seat.map_or("empty", |page| {
+                    cache.best_role(page).map_or("none", Into::into)
                 })
             });
-            let turn_elapsed = self
-                .wait
-                .as_ref()
-                .map(|wait| now.saturating_duration_since(wait.since));
             tracing::debug!(
-                from = ?previous_shown,
-                to = ?shown,
+                from = ?self.shown,
+                to = ?target,
                 is_skimming,
                 ?seats,
-                took = ?turn_elapsed,
+                took = ?waited,
                 "shown"
             );
+            self.shown = Some(target);
+            self.wait = None;
+            return (true, None);
         }
-        self.shown = shown;
-        (shown_changed, deadline)
+        let thumb_deadline =
+            has_preview.then_some(wait.since + THUMB_FALLBACK_GRACE);
+        if waited >= HOLD_LOG_THRESHOLD && !wait.hold_logged {
+            tracing::info!(
+                ?target,
+                shown = ?self.shown,
+                ?waited,
+                "holding for a page"
+            );
+            wait.hold_logged = true;
+        }
+        wait.loading_shown = waited >= WAIT_INDICATOR_GRACE;
+        let loading_deadline = (!wait.loading_shown)
+            .then_some(wait.since + WAIT_INDICATOR_GRACE);
+        (
+            wait.loading_shown != previous_loading,
+            [thumb_deadline, loading_deadline].into_iter().flatten().min(),
+        )
     }
 
     fn build_work<Item>(
@@ -546,32 +510,6 @@ impl Reading {
             lookahead,
             thumb_anchor: Some((target.first(), self.direction)),
         }
-    }
-
-    fn update_wait(&mut self, now: Instant) -> (bool, Option<Instant>) {
-        let target = self.target;
-        let previous_loading = self.show_loading();
-        let loading_deadline = if self.shown == Some(target) {
-            self.wait = None;
-            None
-        } else {
-            let wait =
-                self.wait.get_or_insert_with(|| WaitState::start(now));
-            let waited = now.saturating_duration_since(wait.since);
-            if waited >= HOLD_LOG_THRESHOLD && !wait.hold_logged {
-                tracing::info!(
-                    ?target,
-                    shown = ?self.shown,
-                    ?waited,
-                    "holding for a page"
-                );
-                wait.hold_logged = true;
-            }
-            wait.loading_shown = waited >= WAIT_INDICATOR_GRACE;
-            (!wait.loading_shown)
-                .then_some(wait.since + WAIT_INDICATOR_GRACE)
-        };
-        (self.show_loading() != previous_loading, loading_deadline)
     }
 
     fn playback_targets<Item>(
@@ -676,57 +614,58 @@ mod tests {
     #[test]
     fn thumb_presentation_respects_grace_for_taps_and_shows_immediately_on_repeat()
      {
-        let mode = ReadingMode::Normal;
-        let (mut reading, _) = reading_with_pages(10, None, mode);
+        let (mut reading, _) =
+            reading_with_pages(10, None, ReadingMode::Normal);
         let mut cache = SlotTable::default();
         cache.insert(0, Role::Page, png((100, 100)), false, ());
         cache.insert(1, Role::Thumb, png((100, 100)), false, ());
+        cache.insert(2, Role::Thumb, png((100, 100)), false, ());
         reading.shown = Some(PageGroup::Single(0));
 
         let start = Instant::now();
-        assert!(reading.turn(Direction::Forward, false, start));
+        assert!(reading.turn(Direction::Forward, false));
 
-        let (changed, deadline) =
-            reading.resolve_shown(start, false, &cache);
-        assert!(!changed);
+        let held_step = reading.reconcile_view(&mut cache, false, start);
+        assert!(!held_step.needs_redraw);
         assert_eq!(reading.shown(), Some(PageGroup::Single(0)));
-        assert_eq!(deadline, Some(start + THUMB_FALLBACK_GRACE));
-        assert_ne!(reading.shown(), Some(reading.target));
+        assert_eq!(
+            held_step.next_deadline,
+            Some(start + THUMB_FALLBACK_GRACE)
+        );
 
-        let (changed_while_skimming, deadline_while_skimming) =
-            reading.resolve_shown(start, true, &cache);
-        assert!(changed_while_skimming);
+        let after_grace = start + THUMB_FALLBACK_GRACE;
+        let grace_step =
+            reading.reconcile_view(&mut cache, false, after_grace);
+        assert!(grace_step.needs_redraw);
         assert_eq!(reading.shown(), Some(PageGroup::Single(1)));
-        assert_eq!(deadline_while_skimming, None);
+        assert_eq!(grace_step.next_deadline, None);
 
-        reading.shown = Some(PageGroup::Single(0));
-        let (changed_after_grace, deadline_after_grace) = reading
-            .resolve_shown(start + THUMB_FALLBACK_GRACE, false, &cache);
-        assert!(changed_after_grace);
-        assert_eq!(reading.shown(), Some(PageGroup::Single(1)));
-        assert_eq!(deadline_after_grace, None);
+        assert!(reading.turn(Direction::Forward, false));
+        let skim_step =
+            reading.reconcile_view(&mut cache, true, after_grace);
+        assert!(skim_step.needs_redraw);
+        assert_eq!(reading.shown(), Some(PageGroup::Single(2)));
+        assert_eq!(skim_step.next_deadline, None);
     }
 
     #[test]
     fn repeat_turn_waits_for_shown_when_one_turn_ahead() {
-        let mode = ReadingMode::Manga;
-        let now = Instant::now();
         let (mut reading, _) =
-            reading_with_pages(10, Some("001.png"), mode);
+            reading_with_pages(10, Some("001.png"), ReadingMode::Manga);
 
-        assert!(!reading.turn(Direction::Forward, true, now));
+        assert!(!reading.turn(Direction::Forward, true));
         assert_eq!(reading.target.first(), 1);
 
-        assert!(reading.turn(Direction::Forward, false, now));
+        assert!(reading.turn(Direction::Forward, false));
         assert_eq!(reading.target.first(), 3);
 
         reading.shown = Some(reading.target);
-        assert!(reading.turn(Direction::Forward, true, now));
+        assert!(reading.turn(Direction::Forward, true));
         assert_eq!(reading.target.first(), 5);
-        assert!(!reading.turn(Direction::Forward, true, now));
+        assert!(!reading.turn(Direction::Forward, true));
         assert_eq!(reading.target.first(), 5);
 
-        assert!(reading.turn(Direction::Backward, true, now));
+        assert!(reading.turn(Direction::Backward, true));
         assert_eq!(reading.target.first(), 3);
     }
 
@@ -842,7 +781,7 @@ mod tests {
         let (mut reading, _) =
             reading_with_pages(120, Some(&landing), ReadingMode::Normal);
         reading.shown = Some(PageGroup::Single(ON_SCREEN_PAGE));
-        assert!(reading.turn(Direction::Backward, false, Instant::now()));
+        assert!(reading.turn(Direction::Backward, false));
 
         let mut cache = SlotTable::default();
         for page in [PAST_THUMB_PAGE, PAGE_EDGE_PAGE, PAST_PAGE_WINDOW] {

@@ -546,8 +546,7 @@ impl Session {
                         JumpOutcome::Committed(target_page) => {
                             book.jump = None;
                             self.open_fault = None;
-                            book.reading
-                                .jump_to_page(target_page, Instant::now());
+                            book.reading.jump_to_page(target_page);
                             self.needs_redraw = true;
                         }
                     }
@@ -645,7 +644,7 @@ impl Session {
             Action::Turn(turn) => {
                 self.update_book(|reading, _| {
                     let direction = turn.direction(reading.mode());
-                    reading.turn(direction, is_repeat, Instant::now())
+                    reading.turn(direction, is_repeat)
                 });
             }
             Action::SelectZoomMode(mode) => {
@@ -665,15 +664,15 @@ impl Session {
                 });
             }
             Action::First => {
+                use std::num::NonZeroUsize;
+
                 self.update_book(|reading, _| {
-                    reading.jump_to_first(Instant::now());
-                    true
+                    reading.jump_to_page(NonZeroUsize::MIN)
                 });
             }
             Action::Last => {
                 self.update_book(|reading, _| {
-                    reading.jump_to_last(Instant::now());
-                    true
+                    reading.jump_to_page(reading.page_count())
                 });
             }
         }
@@ -884,6 +883,8 @@ mod tests {
 
     #[test]
     fn status_line_covers_unloaded_waiting_format_and_faults() {
+        use std::num::NonZeroUsize;
+
         use crate::app::reading::PageGroup;
         use crate::book::order::Direction;
         use crate::image::pixels::PageInfo;
@@ -921,7 +922,9 @@ mod tests {
         );
         let now = Instant::now();
         let _initial_step = reading.reconcile_view(&mut cache, false, now);
-        assert!(reading.turn(Direction::Forward, false, now));
+        assert!(reading.turn(Direction::Forward, false));
+        let _start_wait =
+            reading.reconcile_view(&mut cache, false, now);
         let _wait_step = reading.reconcile_view(
             &mut cache,
             false,
@@ -949,7 +952,7 @@ mod tests {
         assert_eq!(slow_turn.book, Some("vol_03.cbz"));
         assert_eq!(slow_turn.entry, "ch1/000.png");
 
-        reading.jump_to_first(now);
+        reading.jump_to_page(NonZeroUsize::MIN);
         reading.record_fault(0, String::from("bad page"));
         let jump = JumpPrompt::from_digits("3");
         let faulted = reading_status_line(

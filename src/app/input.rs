@@ -215,8 +215,11 @@ impl JumpPrompt {
             return JumpOutcome::Ignored;
         };
         if key_code == KeyCode::Backspace {
-            self.digits.pop();
-            return JumpOutcome::Edited;
+            return if self.digits.pop().is_some() {
+                JumpOutcome::Edited
+            } else {
+                JumpOutcome::Ignored
+            };
         }
         if is_repeat {
             return JumpOutcome::Ignored;
