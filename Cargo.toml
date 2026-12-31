@@ -10,35 +10,63 @@ name = "cy"
 path = "src/main.rs"
 
 [dependencies]
+anyhow = "1"
 bytemuck = "1"
+crossbeam-channel = "0.5"
 egui = { version = "0.38", default-features = false }
 egui_glow = { version = "0.38", default-features = false }
 egui_system_font_provider = "0.38"
-glutin = { version = "0.32", default-features = false, features = ["egl", "wayland"] }
-winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland"] }
-
-crossbeam-channel = "0.5"
-rayon = "1"
-strum = { version = "0.28", features = ["derive"] }
-
-anyhow = "1"
-image = { version = "0.25", default-features = false, features = ["png", "gif", "bmp", "tiff"] }
-zune-core = { version = "0.5", default-features = false, features = ["std"] }
-zune-jpeg = "0.5"
+glutin = {
+    version = "0.32",
+    default-features = false,
+    features = ["egl", "wayland"],
+}
+image = {
+    version = "0.25",
+    default-features = false,
+    features = ["png", "gif", "bmp", "tiff"],
+}
 indoc = "2"
-parking_lot = "0.13"
-redb = "5"
-zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-sevenz-rust2 = { version = "0.30", default-features = false, features = ["bzip2"] }
-rars = { version = "0.13", default-features = false }
-libavif-sys = { version = "0.18", default-features = false, features = ["codec-dav1d"] }
-libwebp-sys = "0.14"
-jxl = "0.8"
-
-tracing = "0.1"
 ino_tracing = "1"
-rustfs-mimalloc = { version = "0.8.0", features = ["override", "no_profile"] }
+jxl = "0.8"
+libavif-sys = {
+    version = "0.18",
+    default-features = false,
+    features = ["codec-dav1d"],
+}
+libwebp-sys = "0.14"
+parking_lot = "0.13"
+rars = { version = "0.13", default-features = false }
+rayon = "1"
+redb = "5"
+rustfs-mimalloc = {
+    version = "0.8.0",
+    features = ["override", "no_profile"],
+}
+sevenz-rust2 = {
+    version = "0.30",
+    default-features = false,
+    features = ["bzip2"],
+}
+strum = { version = "0.28", features = ["derive"] }
+tracing = "0.1"
+winit = {
+    version = "0.30",
+    default-features = false,
+    features = ["rwh_06", "wayland"],
+}
 xxhash-rust = { version = "0.8.19", features = ["xxh3"] }
+zip = {
+    version = "9",
+    default-features = false,
+    features = ["deflate-flate2-zlib-rs"],
+}
+zune-core = {
+    version = "0.5",
+    default-features = false,
+    features = ["std"],
+}
+zune-jpeg = "0.5"
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
