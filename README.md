@@ -56,7 +56,7 @@ CARGO_PROFILE_RELEASE_LTO=thin
 
 |![cryslen left side](https://raw.githubusercontent.com/MidAutumnMoon/cryslen/refs/heads/main/assets/screenshot-2026-11%20redesign/bottom.avif)|
 |-|
-|From left to right: <br/><br/>• current/total <br/> • parent/filename <br/> • dimension <br/> • fit mode and zoom level <br/> • Mode indicator <br/><br/>Reading progress at the bottom|
+|From left to right: <br/><br/>• current/total <br/> • parent/filename <br/> • dimension <br/> • zoom mode and level <br/> • Mode indicator <br/><br/>Reading progress at the bottom|
 
 |![cryslen page jump popup](https://raw.githubusercontent.com/MidAutumnMoon/cryslen/refs/heads/main/assets/screenshot-2026-11%20redesign/jump.avif)|
 |-|
@@ -71,7 +71,7 @@ CARGO_PROFILE_RELEASE_LTO=thin
 - `←/→` switch pages
 - `space`/`shift+space` forward/backward by reading order
 - `:` brings up a popup for typing page number to jump to (like vim)
-- `home`/`end` first/last spread
+- `home`/`end` first/last page
 - `n`/`m`/`c` normal, manga, comic mode (first letter of each mode)
 - `f` toggle fullscreen
 - `mouse wheel` zoom

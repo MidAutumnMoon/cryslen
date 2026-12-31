@@ -15,6 +15,8 @@ use winit::keyboard::ModifiersState;
 use winit::keyboard::PhysicalKey;
 use winit::window::WindowId;
 
+use crate::app::camera::Camera;
+use crate::app::camera::ZoomMode;
 use crate::app::chrome;
 use crate::app::chrome::JumpStatus;
 use crate::app::chrome::ReadingStatus;
@@ -22,11 +24,8 @@ use crate::app::chrome::StatusLine;
 use crate::app::input::Action;
 use crate::app::input::JumpOutcome;
 use crate::app::input::JumpPrompt;
-use crate::app::input::PointerState;
-use crate::app::layout::FitMode;
-use crate::app::layout::ReadingMode;
-use crate::app::layout::Viewport;
 use crate::app::reading::Reading;
+use crate::app::reading::ReadingMode;
 use crate::book::loader::DecodePool;
 use crate::book::loader::PageEvent;
 use crate::book::order::PageNames;
@@ -39,24 +38,18 @@ use crate::book::thumbs::ThumbStore;
 use crate::image::pixels::Format;
 use crate::render::cache::Role;
 use crate::render::cache::SlotTable;
-use crate::render::frame::DrawQuad;
 use crate::render::frame::PageRenderer;
 use crate::render::window::Window;
 
 #[derive(Debug, Clone, Copy)]
 struct Wake;
 
-struct BookStep {
-    needs_redraw: bool,
-    next_deadline: Option<Instant>,
-}
-
 fn reading_status_line<'text, Item>(
     reading: &'text Reading,
     book_name: Option<&'text str>,
     page_names: &'text PageNames,
     jump: Option<&'text JumpPrompt>,
-    zoom_scale: f64,
+    (zoom_mode, zoom_scale): (Option<ZoomMode>, f64),
     open_fault: Option<&'text str>,
     cache: &SlotTable<Item>,
 ) -> StatusLine<'text> {
@@ -71,7 +64,7 @@ fn reading_status_line<'text, Item>(
         })
     };
     let named_page = page_fault.map_or_else(
-        || status_page.map_or(on_screen.first, |(page, _)| page),
+        || status_page.map_or_else(|| on_screen.first(), |(page, _)| page),
         |(page, _)| page,
     );
     let entry = page_names.entry(named_page);
@@ -93,11 +86,11 @@ fn reading_status_line<'text, Item>(
     StatusLine {
         reading: Some(ReadingStatus {
             page_count,
-            spread: on_screen,
+            pages: on_screen,
             mode: reading.mode(),
             page_dims,
             actual_format,
-            active_fit: reading.active_fit(),
+            zoom_mode,
             zoom_scale,
             jump,
         }),
@@ -124,7 +117,7 @@ impl LoadedBook {
         pages: &mut PageRenderer,
         is_skimming: bool,
         now: Instant,
-    ) -> BookStep {
+    ) -> (bool, Option<Instant>) {
         let mut needs_redraw = false;
         let mut updated_pages = Vec::new();
         pages
@@ -198,30 +191,7 @@ impl LoadedBook {
         }) {
             needs_redraw = true;
         }
-        BookStep {
-            needs_redraw,
-            next_deadline: view_step.next_deadline,
-        }
-    }
-
-    fn resolve_frame<'text, Item>(
-        &'text self,
-        viewport: Viewport,
-        open_fault: Option<&'text str>,
-        cache: &SlotTable<Item>,
-    ) -> (Vec<DrawQuad>, StatusLine<'text>) {
-        let (zoom_scale, quads) =
-            self.reading.resolve_frame(viewport, cache);
-        let status = reading_status_line(
-            &self.reading,
-            self.book_name.as_deref(),
-            self.source.names(),
-            self.jump.as_ref(),
-            zoom_scale,
-            open_fault,
-            cache,
-        );
-        (quads, status)
+        (needs_redraw, view_step.next_deadline)
     }
 }
 
@@ -271,7 +241,9 @@ struct Session {
     wake: Arc<dyn Fn() + Send + Sync>,
     open_fault: Option<String>,
     modifiers: ModifiersState,
-    pointer: PointerState,
+    camera: Camera,
+    cursor: Option<(f64, f64)>,
+    dragging: bool,
     skimming_turn_keys: HashSet<KeyCode>,
     needs_redraw: bool,
 }
@@ -297,7 +269,9 @@ impl Session {
             wake,
             open_fault: None,
             modifiers: ModifiersState::empty(),
-            pointer: PointerState::default(),
+            camera: Camera::default(),
+            cursor: None,
+            dragging: false,
             skimming_turn_keys: HashSet::new(),
             needs_redraw: true,
         };
@@ -323,17 +297,17 @@ impl Session {
         let book_thumbs = self.thumb_store.as_ref().and_then(|store| {
             store.open_book(prepared.thumb_key()?, prepared.names().len())
         });
-        let previous_view = self.book.take().map(|previous| {
-            (previous.reading.mode(), previous.reading.fit_mode())
-        });
+        let mode = self.book.take().map_or_else(
+            || {
+                if prepared.is_archive() {
+                    ReadingMode::Manga
+                } else {
+                    ReadingMode::Normal
+                }
+            },
+            |previous| previous.reading.mode(),
+        );
         self.pages.clear();
-        let default_mode = if prepared.is_archive() {
-            ReadingMode::Manga
-        } else {
-            ReadingMode::Normal
-        };
-        let (mode, fit_mode) = previous_view
-            .unwrap_or_else(|| (default_mode, FitMode::default()));
         let book_name = prepared
             .path()
             .file_name()
@@ -342,7 +316,6 @@ impl Session {
             prepared.names(),
             prepared.land_on(),
             mode,
-            fit_mode,
         );
         let thumb_handle = book_thumbs.map(Arc::new);
         let source = self.decoder.open_book(
@@ -370,6 +343,7 @@ impl Session {
         };
         self.open_fault = None;
         self.skimming_turn_keys.clear();
+        self.camera.reset();
         self.set_dragging(false);
         self.book = Some(Box::new(loaded_book));
         self.needs_redraw = true;
@@ -393,11 +367,8 @@ impl Session {
                 .is_some()
     }
 
-    fn viewport(&self) -> Viewport {
+    fn viewport(&self) -> (u32, u32) {
         let size = self.window.winit().inner_size();
-        if size.width == 0 || size.height == 0 {
-            return Viewport::default();
-        }
         chrome::page_viewport(
             (size.width, size.height),
             self.window.winit().scale_factor(),
@@ -408,10 +379,10 @@ impl Session {
     fn set_dragging(&mut self, dragging: bool) {
         use winit::window::CursorIcon;
 
-        if self.pointer.dragging == dragging {
+        if self.dragging == dragging {
             return;
         }
-        self.pointer.dragging = dragging;
+        self.dragging = dragging;
         let icon = if dragging {
             CursorIcon::Move
         } else {
@@ -424,8 +395,8 @@ impl Session {
         if self.is_jumping() {
             return None;
         }
-        let cursor = self.pointer.position?;
-        let (width, height) = self.viewport().size();
+        let cursor = self.cursor?;
+        let (width, height) = self.viewport();
         (width > 0
             && height > 0
             && cursor.0 >= 0.0
@@ -435,17 +406,16 @@ impl Session {
         .then_some(cursor)
     }
 
-    fn zoom_at(&mut self, factor: f64, cursor: (f64, f64)) {
-        let viewport = self.viewport();
-        let Some(book) = self.book.as_deref_mut() else {
+    fn zoom_at_cursor(&mut self, factor: f64) {
+        let Some(cursor) = self.browsing_cursor() else {
             return;
         };
-        if book.reading.zoom(
-            factor,
-            cursor,
-            viewport,
-            self.pages.cache(),
-        ) {
+        let viewport = self.viewport();
+        let Some(book) = self.book.as_deref() else {
+            return;
+        };
+        let seats = book.reading.shown_seats(self.pages.cache());
+        if self.camera.zoom(factor, cursor, seats, viewport) {
             self.needs_redraw = true;
         }
     }
@@ -456,16 +426,18 @@ impl Session {
         let now = Instant::now();
         let is_skimming = !self.skimming_turn_keys.is_empty();
         let deadline = self.book.as_mut().and_then(|loaded_book| {
-            let step = loaded_book.reconcile(
+            let previous_shown = loaded_book.reading.shown();
+            let (needs_redraw, next_deadline) = loaded_book.reconcile(
                 &self.decoder,
                 &mut self.pages,
                 is_skimming,
                 now,
             );
-            if step.needs_redraw {
-                self.needs_redraw = true;
+            if loaded_book.reading.shown() != previous_shown {
+                self.camera.reset();
             }
-            step.next_deadline
+            self.needs_redraw |= needs_redraw;
+            next_deadline
         });
 
         if self.needs_redraw {
@@ -488,6 +460,7 @@ impl Session {
             pages,
             window,
             open_fault,
+            camera,
             ..
         } = self;
         let Some(frame) = window.begin_frame() else {
@@ -506,15 +479,24 @@ impl Session {
                 )
             },
             |loaded_book| {
-                loaded_book.resolve_frame(
+                let (zoom_scale, quads) = camera.place(
+                    loaded_book.reading.shown_seats(pages.cache()),
                     viewport,
+                );
+                let status = reading_status_line(
+                    &loaded_book.reading,
+                    loaded_book.book_name.as_deref(),
+                    loaded_book.source.names(),
+                    loaded_book.jump.as_ref(),
+                    (camera.active_mode(), zoom_scale),
                     open_fault.as_deref(),
                     pages.cache(),
-                )
+                );
+                (quads, status)
             },
         );
         if !quads.is_empty() {
-            pages.draw(frame.size(), viewport.size(), &quads);
+            pages.draw(frame.size(), viewport, &quads);
         }
         frame.finish(|egui_context| {
             chrome::paint(egui_context, &status, show_status_bar);
@@ -608,6 +590,19 @@ impl Session {
         }
     }
 
+    fn update_book(
+        &mut self,
+        update: impl FnOnce(&mut Reading, &mut Camera) -> bool,
+    ) {
+        let Some(book) = self.book.as_deref_mut() else {
+            return;
+        };
+        let cleared_fault = self.open_fault.take().is_some();
+        if update(&mut book.reading, &mut self.camera) || cleared_fault {
+            self.needs_redraw = true;
+        }
+    }
+
     fn dispatch(
         &mut self,
         action: Action,
@@ -615,10 +610,7 @@ impl Session {
         event_loop: &ActiveEventLoop,
     ) {
         match action {
-            Action::Quit => {
-                event_loop.exit();
-                return;
-            }
+            Action::Quit => event_loop.exit(),
             Action::Escape => {
                 if self.is_fullscreen() {
                     self.window.winit().set_fullscreen(None);
@@ -626,7 +618,6 @@ impl Session {
                 } else {
                     event_loop.exit();
                 }
-                return;
             }
             Action::ToggleFullscreen => {
                 use winit::window::Fullscreen;
@@ -635,7 +626,6 @@ impl Session {
                     .then_some(Fullscreen::Borderless(None));
                 self.window.winit().set_fullscreen(fullscreen_target);
                 self.needs_redraw = true;
-                return;
             }
             Action::SwitchBook(direction) => {
                 let Some(prepared) =
@@ -651,41 +641,41 @@ impl Session {
                 };
                 tracing::debug!(path = %prepared.path().display(), "book switch");
                 self.adopt_book(prepared);
-                return;
             }
-            Action::SelectFit(_)
-            | Action::SelectMode(_)
-            | Action::First
-            | Action::Last
-            | Action::Turn(_) => {}
-        }
-        let Some(book) = self.book.as_deref_mut() else {
-            return;
-        };
-        if let Action::Turn(turn) = action {
-            if self.open_fault.take().is_some() {
-                self.needs_redraw = true;
+            Action::Turn(turn) => {
+                self.update_book(|reading, _| {
+                    let direction = turn.direction(reading.mode());
+                    reading.turn(direction, is_repeat, Instant::now())
+                });
             }
-            let direction = turn.direction(book.reading.mode());
-            if book.reading.turn(direction, is_repeat, Instant::now()) {
-                self.needs_redraw = true;
+            Action::SelectZoomMode(mode) => {
+                self.camera.set_mode(mode);
+                if self.book.is_some() {
+                    self.open_fault = None;
+                    self.needs_redraw = true;
+                }
             }
-            return;
-        }
-        self.open_fault = None;
-        self.needs_redraw = true;
-        match action {
-            Action::SelectFit(fit_mode) => {
-                book.reading.select_fit(fit_mode);
+            Action::SelectReadingMode(mode) => {
+                self.update_book(|reading, camera| {
+                    let changed = reading.set_mode(mode);
+                    if changed {
+                        camera.reset();
+                    }
+                    changed
+                });
             }
-            Action::SelectMode(mode) => book.reading.select_mode(mode),
-            Action::First => book.reading.jump_to_first(Instant::now()),
-            Action::Last => book.reading.jump_to_last(Instant::now()),
-            Action::Quit
-            | Action::Escape
-            | Action::ToggleFullscreen
-            | Action::SwitchBook(_)
-            | Action::Turn(_) => {}
+            Action::First => {
+                self.update_book(|reading, _| {
+                    reading.jump_to_first(Instant::now());
+                    true
+                });
+            }
+            Action::Last => {
+                self.update_book(|reading, _| {
+                    reading.jump_to_last(Instant::now());
+                    true
+                });
+            }
         }
     }
 
@@ -720,27 +710,23 @@ impl Session {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let current = (position.x, position.y);
-                if let Some(previous) =
-                    self.pointer.position.replace(current)
-                    && self.pointer.dragging
+                if let Some(previous) = self.cursor.replace(current)
+                    && self.dragging
                     && !self.is_jumping()
+                    && let Some(book) = self.book.as_deref()
                 {
                     let delta =
                         (current.0 - previous.0, current.1 - previous.1);
+                    let seats =
+                        book.reading.shown_seats(self.pages.cache());
                     let viewport = self.viewport();
-                    if let Some(book) = self.book.as_deref_mut()
-                        && book.reading.pan(
-                            delta,
-                            viewport,
-                            self.pages.cache(),
-                        )
-                    {
+                    if self.camera.pan(delta, seats, viewport) {
                         self.needs_redraw = true;
                     }
                 }
             }
             WindowEvent::CursorLeft { .. } => {
-                self.pointer.position = None;
+                self.cursor = None;
             }
             WindowEvent::MouseInput {
                 state,
@@ -759,18 +745,14 @@ impl Session {
             WindowEvent::MouseWheel { delta, .. } => {
                 use crate::app::input;
 
-                if let Some(cursor) = self.browsing_cursor() {
-                    let factor = input::wheel_zoom_factor(
-                        delta,
-                        self.window.winit().scale_factor(),
-                    );
-                    self.zoom_at(factor, cursor);
-                }
+                let factor = input::wheel_zoom_factor(
+                    delta,
+                    self.window.winit().scale_factor(),
+                );
+                self.zoom_at_cursor(factor);
             }
             WindowEvent::PinchGesture { delta, .. } => {
-                if let Some(cursor) = self.browsing_cursor() {
-                    self.zoom_at(delta.exp(), cursor);
-                }
+                self.zoom_at_cursor(delta.exp());
             }
             WindowEvent::Focused(false) => {
                 self.skimming_turn_keys.clear();
@@ -902,7 +884,7 @@ mod tests {
 
     #[test]
     fn status_line_covers_unloaded_waiting_format_and_faults() {
-        use crate::app::layout::Spread;
+        use crate::app::reading::PageGroup;
         use crate::book::order::Direction;
         use crate::image::pixels::PageInfo;
         use crate::testkit;
@@ -925,7 +907,7 @@ mod tests {
         )
         .expect("non-empty test book");
         let (mut reading, _) =
-            Reading::open(&names, None, ReadingMode::Manga, FitMode::Page);
+            Reading::open(&names, None, ReadingMode::Manga);
         let mut cache = SlotTable::default();
         cache.insert(
             0,
@@ -951,15 +933,16 @@ mod tests {
             Some("vol_03.cbz"),
             &names,
             None,
-            0.75,
+            (Some(ZoomMode::Fit), 0.75),
             None,
             &cache,
         );
         let slow_reading =
             slow_turn.reading.expect("loaded reading status");
         assert_eq!(slow_reading.mode, ReadingMode::Manga);
+        assert_eq!(slow_reading.zoom_mode, Some(ZoomMode::Fit));
         assert_eq!(slow_reading.page_count, testkit::nz(6));
-        assert_eq!(slow_reading.spread, Spread::single(0));
+        assert_eq!(slow_reading.pages, PageGroup::Single(0));
         assert_eq!(slow_reading.page_dims, Some((800, 600)));
         assert_eq!(slow_reading.actual_format, Some(Format::Jxl));
         assert!(slow_turn.show_loading);
@@ -974,7 +957,7 @@ mod tests {
             Some("vol_03.cbz"),
             &names,
             Some(&jump),
-            0.75,
+            (Some(ZoomMode::Fit), 0.75),
             None,
             &cache,
         );

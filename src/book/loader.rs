@@ -1218,9 +1218,9 @@ mod tests {
         assert!(first_lookahead.cancel.load(Ordering::Relaxed));
         assert!(second_lookahead.cancel.load(Ordering::Relaxed));
         let first_current =
-            book.take_job(cpu_threads, 2).expect("current pair job 1");
+            book.take_job(cpu_threads, 2).expect("current page job 1");
         let second_current =
-            book.take_job(cpu_threads, 3).expect("current pair job 2");
+            book.take_job(cpu_threads, 3).expect("current page job 2");
         assert_eq!(
             (
                 first_current.page,

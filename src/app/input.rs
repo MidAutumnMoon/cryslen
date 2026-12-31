@@ -1,4 +1,4 @@
-//! Keyboard bindings, page-jump prompt state, pointer tracking, and wheel zoom.
+//! Keyboard bindings, page-jump prompt state, and wheel zoom.
 
 use std::num::NonZeroUsize;
 
@@ -7,50 +7,17 @@ use winit::keyboard::KeyCode;
 use winit::keyboard::ModifiersState;
 use winit::keyboard::PhysicalKey;
 
-use crate::app::layout::FitMode;
-use crate::app::layout::ReadingMode;
+use crate::app::camera::ZoomMode;
+use crate::app::reading::ReadingMode;
 use crate::book::order::Direction;
-
-#[derive(Default)]
-pub struct PointerState {
-    pub position: Option<(f64, f64)>,
-    pub dragging: bool,
-}
-
-const fn reading_mode_key(mode: ReadingMode) -> KeyCode {
-    match mode {
-        ReadingMode::Normal => KeyCode::KeyN,
-        ReadingMode::Manga => KeyCode::KeyM,
-        ReadingMode::Comic => KeyCode::KeyC,
-    }
-}
-
-const fn fit_mode_key(fit_mode: FitMode) -> KeyCode {
-    match fit_mode {
-        FitMode::Page => KeyCode::KeyR,
-        FitMode::Width => KeyCode::KeyW,
-        FitMode::Height => KeyCode::KeyH,
-        FitMode::Actual => KeyCode::Digit1,
-    }
-}
-
-fn parse_page_number(
-    digits: &str,
-    page_count: NonZeroUsize,
-) -> Option<NonZeroUsize> {
-    digits
-        .parse::<NonZeroUsize>()
-        .ok()
-        .filter(|&page| page <= page_count)
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Turn {
-    /// Page one spread toward the screen right.
+    /// Turn one step toward the screen right.
     Right,
-    /// Page one spread toward the screen left.
+    /// Turn one step toward the screen left.
     Left,
-    /// Page one spread in reading order.
+    /// Turn one step in reading order.
     ReadingOrder(Direction),
 }
 
@@ -82,12 +49,12 @@ pub enum Action {
     Quit,
     /// Leave fullscreen when fullscreen, quit otherwise.
     Escape,
-    SelectMode(ReadingMode),
+    SelectReadingMode(ReadingMode),
     ToggleFullscreen,
-    SelectFit(FitMode),
-    /// The book's first spread.
+    SelectZoomMode(ZoomMode),
+    /// The book's first page.
     First,
-    /// The book's last spread.
+    /// The book's last page.
     Last,
     /// The next or previous sibling book in the parent directory.
     SwitchBook(Direction),
@@ -110,8 +77,6 @@ impl Action {
         key_code: KeyCode,
         modifiers: ModifiersState,
     ) -> Option<Self> {
-        use strum::VariantArray as _;
-
         if modifiers.shift_key() && !has_desktop_modifier(modifiers) {
             return match key_code {
                 KeyCode::Space => Some(Self::Turn(Turn::ReadingOrder(
@@ -126,23 +91,24 @@ impl Action {
         if !modifiers.is_empty() {
             return None;
         }
-        if let Some(&mode) = ReadingMode::VARIANTS
-            .iter()
-            .find(|&&mode| reading_mode_key(mode) == key_code)
-        {
-            return Some(Self::SelectMode(mode));
-        }
-        if let Some(&fit_mode) = FitMode::VARIANTS
-            .iter()
-            .find(|&&fit_mode| fit_mode_key(fit_mode) == key_code)
-        {
-            return Some(Self::SelectFit(fit_mode));
-        }
         match key_code {
             KeyCode::KeyQ => Some(Self::Quit),
             KeyCode::Escape => Some(Self::Escape),
             KeyCode::KeyF => Some(Self::ToggleFullscreen),
             KeyCode::KeyB => Some(Self::SwitchBook(Direction::Forward)),
+            KeyCode::KeyN => {
+                Some(Self::SelectReadingMode(ReadingMode::Normal))
+            }
+            KeyCode::KeyM => {
+                Some(Self::SelectReadingMode(ReadingMode::Manga))
+            }
+            KeyCode::KeyC => {
+                Some(Self::SelectReadingMode(ReadingMode::Comic))
+            }
+            KeyCode::KeyR => Some(Self::SelectZoomMode(ZoomMode::Fit)),
+            KeyCode::KeyW => Some(Self::SelectZoomMode(ZoomMode::Width)),
+            KeyCode::KeyH => Some(Self::SelectZoomMode(ZoomMode::Height)),
+            KeyCode::Digit1 => Some(Self::SelectZoomMode(ZoomMode::Actual)),
             KeyCode::Home => Some(Self::First),
             KeyCode::End => Some(Self::Last),
             KeyCode::ArrowRight => Some(Self::Turn(Turn::Right)),
@@ -199,7 +165,10 @@ impl JumpPrompt {
         &self,
         page_count: NonZeroUsize,
     ) -> Option<NonZeroUsize> {
-        parse_page_number(&self.digits, page_count)
+        self.digits
+            .parse::<NonZeroUsize>()
+            .ok()
+            .filter(|&page| page <= page_count)
     }
 
     pub fn max_digits(page_count: NonZeroUsize) -> usize {
@@ -331,19 +300,28 @@ mod tests {
     #[test]
     fn page_number_parsing_and_digit_cap() {
         assert_eq!(
-            parse_page_number("12", testkit::nz(20)),
+            JumpPrompt::from_digits("12").target(testkit::nz(20)),
             Some(testkit::nz(12))
         );
         assert_eq!(
-            parse_page_number("20", testkit::nz(20)),
+            JumpPrompt::from_digits("20").target(testkit::nz(20)),
             Some(testkit::nz(20))
         );
-        assert_eq!(parse_page_number("21", testkit::nz(20)), None);
-        assert_eq!(parse_page_number("0", testkit::nz(20)), None);
-        assert_eq!(parse_page_number("", testkit::nz(20)), None);
+        assert_eq!(
+            JumpPrompt::from_digits("21").target(testkit::nz(20)),
+            None
+        );
+        assert_eq!(
+            JumpPrompt::from_digits("0").target(testkit::nz(20)),
+            None
+        );
+        assert_eq!(
+            JumpPrompt::from_digits("").target(testkit::nz(20)),
+            None
+        );
         let max_text = usize::MAX.to_string();
         assert_eq!(
-            parse_page_number(&max_text, NonZeroUsize::MAX),
+            JumpPrompt::from_digits(&max_text).target(NonZeroUsize::MAX),
             Some(NonZeroUsize::MAX)
         );
 

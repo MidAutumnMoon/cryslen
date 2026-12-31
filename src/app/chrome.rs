@@ -15,27 +15,30 @@ use egui::Stroke;
 use egui::TextFormat;
 use egui::text::LayoutJob;
 
-use crate::app::layout::FitMode;
-use crate::app::layout::ReadingMode;
-use crate::app::layout::Spread;
-use crate::app::layout::Viewport;
+use crate::app::camera::ZoomMode;
+use crate::app::reading::PageGroup;
+use crate::app::reading::ReadingMode;
 use crate::book::order;
 use crate::image::pixels::Format;
 
 const BAR_HEIGHT: f32 = 32.0;
 
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "float-to-u32 saturates NaN and negative values to 0; saturating_sub bounds the height"
+)]
 pub fn page_viewport(
     window_size: (u32, u32),
     scale_factor: f64,
     show_status_bar: bool,
-) -> Viewport {
-    let bar_top_px = if show_status_bar {
-        f64::from(BAR_HEIGHT)
-            .mul_add(-scale_factor, f64::from(window_size.1))
+) -> (u32, u32) {
+    let bar_height_px = if show_status_bar {
+        (f64::from(BAR_HEIGHT) * scale_factor).round() as u32
     } else {
-        f64::from(window_size.1)
+        0
     };
-    Viewport::above_bottom_bar(window_size, bar_top_px)
+    (window_size.0, window_size.1.saturating_sub(bar_height_px))
 }
 
 #[derive(Clone, Copy)]
@@ -47,12 +50,12 @@ pub struct JumpStatus<'text> {
 
 pub struct ReadingStatus<'text> {
     pub page_count: NonZeroUsize,
-    pub spread: Spread,
+    pub pages: PageGroup,
     pub mode: ReadingMode,
     pub page_dims: Option<(u32, u32)>,
     /// Set only when the decoded format differs from the filename extension.
     pub actual_format: Option<Format>,
-    pub active_fit: Option<FitMode>,
+    pub zoom_mode: Option<ZoomMode>,
     /// Placement scale, screen px per image px.
     pub zoom_scale: f64,
     pub jump: Option<JumpStatus<'text>>,
@@ -104,7 +107,7 @@ const JUMP_CARD_SHADOW: Shadow = Shadow {
 
 const BAR_SIDE_INSET: f32 = 18.0;
 const SECTION_GAP: f32 = 16.0;
-const FIT_VALUE_GAP: f32 = 5.0;
+const ZOOM_LABEL_GAP: f32 = 5.0;
 const FORMAT_TAG_GAP: f32 = 6.0;
 const STATUS_MONO_SIZE: f32 = 12.5;
 const STATUS_SANS_SIZE: f32 = 13.0;
@@ -236,7 +239,7 @@ fn paint_status_bar(
                 RAIL_TRACK,
                 Some((
                     progress_fraction(
-                        reading.spread.last() + 1,
+                        reading.pages.last() + 1,
                         reading.page_count,
                     ),
                     RAIL_FILL,
@@ -286,10 +289,10 @@ fn paint_view_group(
     }
 
     let zoom_text = format!("{:.0}%", reading.zoom_scale * 100.0);
-    let zoom_job = if let Some(fit_mode) = reading.active_fit {
+    let zoom_job = if let Some(zoom_mode) = reading.zoom_mode {
         let mut job = LayoutJob::default();
         job.append(
-            fit_mode.label(),
+            zoom_mode.label(),
             0.0,
             TextFormat::simple(
                 FontId::proportional(STATUS_SANS_SIZE),
@@ -298,7 +301,7 @@ fn paint_view_group(
         );
         job.append(
             &zoom_text,
-            FIT_VALUE_GAP,
+            ZOOM_LABEL_GAP,
             TextFormat::simple(
                 FontId::monospace(STATUS_MONO_SIZE),
                 TEXT_SECONDARY,
@@ -331,32 +334,25 @@ fn status_content_job(
     let sans = FontId::proportional(STATUS_SANS_SIZE);
 
     if let Some(reading) = &status.reading {
-        match reading.spread.seats(reading.mode) {
-            [Some(left_page), Some(right_page)] => {
-                job.append(
-                    &format!("{}", left_page + 1),
-                    0.0,
-                    primary_format(mono.clone()),
-                );
+        for (seat_index, page) in reading
+            .pages
+            .seats(reading.mode)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if seat_index > 0 {
                 job.append(
                     " | ",
                     0.0,
                     TextFormat::simple(sans.clone(), TEXT_DIM),
                 );
-                job.append(
-                    &format!("{}", right_page + 1),
-                    0.0,
-                    primary_format(mono.clone()),
-                );
             }
-            [Some(only_page), None] | [None, Some(only_page)] => {
-                job.append(
-                    &format!("{}", only_page + 1),
-                    0.0,
-                    primary_format(mono.clone()),
-                );
-            }
-            [None, None] => {}
+            job.append(
+                &format!("{}", page + 1),
+                0.0,
+                primary_format(mono.clone()),
+            );
         }
         job.append(
             &format!("/{}", reading.page_count),
@@ -435,14 +431,6 @@ fn status_content_job(
     job
 }
 
-fn jump_card_scale(page_area: Rect) -> f32 {
-    let reference_span = page_area
-        .width()
-        .min(page_area.height() * JUMP_ASPECT_WEIGHT);
-    (reference_span / JUMP_SCALE_REFERENCE_SPAN)
-        .clamp(JUMP_MIN_SCALE, JUMP_MAX_SCALE)
-}
-
 fn paint_jump_card(
     context: &Context,
     page_area: Rect,
@@ -460,7 +448,11 @@ fn paint_jump_card(
         Id::unique("page-jump"),
     ));
 
-    let scale = jump_card_scale(page_area);
+    let reference_span = page_area
+        .width()
+        .min(page_area.height() * JUMP_ASPECT_WEIGHT);
+    let scale = (reference_span / JUMP_SCALE_REFERENCE_SPAN)
+        .clamp(JUMP_MIN_SCALE, JUMP_MAX_SCALE);
     let min_width = JUMP_CARD_MIN_WIDTH * scale;
     let card_height = JUMP_CARD_HEIGHT * scale;
     let inset_x = JUMP_CARD_INSET_X * scale;
@@ -577,7 +569,7 @@ fn paint_jump_card(
                 RAIL_TRACK,
                 Some((
                     progress_fraction(
-                        reading.spread.last() + 1,
+                        reading.pages.last() + 1,
                         reading.page_count,
                     ),
                     RAIL_SUBTLE_FILL,
@@ -614,27 +606,19 @@ fn primary_format(font: FontId) -> TextFormat {
     }
 }
 
-fn paint_shadowed_galley(
-    painter: &Painter,
-    pos: Pos2,
-    galley: Arc<Galley>,
-) {
-    painter.galley_with_override_text_color(
-        pos + egui::vec2(0.0, TEXT_SHADOW_OFFSET_Y),
-        Arc::clone(&galley),
-        TEXT_SHADOW,
-    );
-    painter.galley(pos, galley, TEXT_PRIMARY);
-}
-
 fn paint_centered_galley(
     painter: &Painter,
     galley: Arc<Galley>,
     left_x: f32,
     center_y: f32,
 ) {
-    let top_y = center_y - galley.size().y / 2.0;
-    paint_shadowed_galley(painter, Pos2::new(left_x, top_y), galley);
+    let pos = Pos2::new(left_x, center_y - galley.size().y / 2.0);
+    painter.galley_with_override_text_color(
+        pos + egui::vec2(0.0, TEXT_SHADOW_OFFSET_Y),
+        Arc::clone(&galley),
+        TEXT_SHADOW,
+    );
+    painter.galley(pos, galley, TEXT_PRIMARY);
 }
 
 fn paint_horizontal_arrow(
@@ -735,9 +719,9 @@ mod tests {
     #[test]
     fn page_viewport_respects_bar_visibility() {
         let windowed = page_viewport((1000, 750), 2.0, true);
-        assert_eq!(windowed.size(), (1000, 686));
+        assert_eq!(windowed, (1000, 686));
         let fullscreen = page_viewport((1000, 750), 2.0, false);
-        assert_eq!(fullscreen.size(), (1000, 750));
+        assert_eq!(fullscreen, (1000, 750));
     }
 
     #[test]
@@ -768,14 +752,11 @@ mod tests {
         StatusLine {
             reading: Some(ReadingStatus {
                 page_count: testkit::nz(214),
-                spread: Spread {
-                    first: 11,
-                    second: Some(12),
-                },
+                pages: PageGroup::Double(11, 12),
                 mode: ReadingMode::Manga,
                 page_dims: Some((6000, 4000)),
                 actual_format: Some(Format::Jxl),
-                active_fit: Some(FitMode::Page),
+                zoom_mode: Some(ZoomMode::Fit),
                 zoom_scale: 0.866,
                 jump,
             }),
@@ -984,7 +965,7 @@ mod tests {
         let mut comic_status = sample_status(None);
         if let Some(reading) = &mut comic_status.reading {
             reading.mode = ReadingMode::Comic;
-            reading.active_fit = None;
+            reading.zoom_mode = None;
         }
         let comic_scene = render_scene(
             WIDE_SCREEN_WIDTH,
@@ -1016,7 +997,7 @@ mod tests {
         if let Some(reading) = &mut single_page_status.reading {
             reading.mode = ReadingMode::Normal;
             reading.page_count = testkit::nz(1);
-            reading.spread = Spread::single(0);
+            reading.pages = PageGroup::Single(0);
         }
         let single_page_scene = render_scene(
             WIDE_SCREEN_WIDTH,

@@ -1,23 +1,18 @@
-//! Current book reading state, spread/fit tracking, VRAM retention, and load planning.
+//! Current book reading state, page grouping, VRAM retention, and load planning.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::time::Duration;
 use std::time::Instant;
 
-use crate::app::layout;
-use crate::app::layout::Fit;
-use crate::app::layout::FitMode;
-use crate::app::layout::ReadingMode;
-use crate::app::layout::Spread;
-use crate::app::layout::Spreads;
-use crate::app::layout::Viewport;
+use strum::IntoStaticStr;
+use strum::VariantArray;
+
 use crate::book::loader::WorkPlan;
 use crate::book::order::Direction;
 use crate::book::order::PageNames;
 use crate::render::cache::Role;
 use crate::render::cache::SlotTable;
-use crate::render::frame::DrawQuad;
 
 const THUMB_FALLBACK_GRACE: Duration = Duration::from_millis(50);
 const WAIT_INDICATOR_GRACE: Duration = Duration::from_millis(150);
@@ -37,6 +32,83 @@ const _: () = {
         "PAGE_RETAIN_PAGES must cover backward lookahead"
     );
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, IntoStaticStr, VariantArray)]
+pub enum ReadingMode {
+    Normal,
+    Manga,
+    Comic,
+}
+
+impl ReadingMode {
+    pub const fn rtl(self) -> bool {
+        matches!(self, Self::Manga)
+    }
+}
+
+/// One screen's pages, 0-based: a single page or two pages side-by-side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageGroup {
+    Single(usize),
+    Double(usize, usize),
+}
+
+impl PageGroup {
+    pub const fn first(self) -> usize {
+        match self {
+            Self::Single(page) | Self::Double(page, _) => page,
+        }
+    }
+
+    pub const fn last(self) -> usize {
+        match self {
+            Self::Single(page) | Self::Double(_, page) => page,
+        }
+    }
+
+    /// Seat order as `[left, right]` under `mode`.
+    pub const fn seats(self, mode: ReadingMode) -> [Option<usize>; 2] {
+        match self {
+            Self::Single(page) => [Some(page), None],
+            Self::Double(first, second) if mode.rtl() => {
+                [Some(second), Some(first)]
+            }
+            Self::Double(first, second) => [Some(first), Some(second)],
+        }
+    }
+
+    pub fn pages(self) -> impl Iterator<Item = usize> {
+        self.seats(ReadingMode::Normal).into_iter().flatten()
+    }
+
+    pub const fn contains(self, page: usize) -> bool {
+        match self {
+            Self::Single(only) => only == page,
+            Self::Double(first, second) => first == page || second == page,
+        }
+    }
+}
+
+/// Build the double-page partition of a book (`0..page_count`). Each
+/// contiguous directory section opens on a solo cover followed by
+/// two-page groups (`1+2`, `3+4`, ...).
+fn build_double_pages(names: &PageNames) -> Vec<PageGroup> {
+    let mut groups = Vec::new();
+    let mut start = 0;
+    for section in names.dir_sections() {
+        groups.push(PageGroup::Single(start));
+        let end = start + section.len();
+        for first in (start + 1..end).step_by(2) {
+            groups.push(if first + 1 < end {
+                PageGroup::Double(first, first + 1)
+            } else {
+                PageGroup::Single(first)
+            });
+        }
+        start = end;
+    }
+    groups
+}
 
 pub struct ViewStep {
     pub next_plan: Option<WorkPlan>,
@@ -63,11 +135,12 @@ impl WaitState {
 
 pub struct Reading {
     mode: ReadingMode,
-    spreads: Spreads,
-    target_page: usize,
+    page_count: NonZeroUsize,
+    /// Double-page grouping for Manga and Comic modes; each directory section opens on a solo cover.
+    double_page_groups: Vec<PageGroup>,
+    target: PageGroup,
     direction: Direction,
-    fit: Fit,
-    shown: Option<Spread>,
+    shown: Option<PageGroup>,
     /// Sticky page faults so later uploads cannot hide a decode/upload failure.
     faults: BTreeMap<usize, String>,
     wait: Option<WaitState>,
@@ -80,23 +153,22 @@ impl Reading {
         page_names: &PageNames,
         land_on: Option<&str>,
         mode: ReadingMode,
-        fit_mode: FitMode,
     ) -> (Self, WorkPlan) {
         let target_page =
             land_on.map_or(0, |name| page_names.landing(name));
-        let spreads = Spreads::from_names(page_names);
-        let target_spread = spreads.for_page(target_page, mode);
+        let double_page_groups = build_double_pages(page_names);
         let mut reading = Self {
             mode,
-            spreads,
-            target_page: target_spread.first,
+            page_count: page_names.count(),
+            double_page_groups,
+            target: PageGroup::Single(0),
             direction: Direction::Forward,
-            fit: Fit::new(fit_mode),
             shown: None,
             faults: BTreeMap::new(),
             wait: Some(WaitState::start(Instant::now())),
             last_work_plan: WorkPlan::default(),
         };
+        reading.target = reading.group_for(target_page);
         let work = reading.build_work(false, &SlotTable::<()>::default());
         reading.last_work_plan.clone_from(&work);
         (reading, work)
@@ -104,14 +176,6 @@ impl Reading {
 
     pub const fn mode(&self) -> ReadingMode {
         self.mode
-    }
-
-    pub const fn fit_mode(&self) -> FitMode {
-        self.fit.mode()
-    }
-
-    pub const fn active_fit(&self) -> Option<FitMode> {
-        self.fit.active_mode()
     }
 
     pub fn show_loading(&self) -> bool {
@@ -124,85 +188,49 @@ impl Reading {
         })
     }
 
-    pub fn resolve_frame<Item>(
-        &self,
-        viewport: Viewport,
-        cache: &SlotTable<Item>,
-    ) -> (f64, Vec<DrawQuad>) {
-        let spread_layout = layout::layout(self.seat_dims(cache));
-        let placement = self.fit.resolve(spread_layout.total(), viewport);
-        let quads = self.shown.map_or_else(Vec::new, |spread| {
-            spread_layout.draw_quads(spread.seats(self.mode), &placement)
-        });
-        (placement.scale, quads)
-    }
-
-    pub fn zoom<Item>(
-        &mut self,
-        zoom_factor: f64,
-        cursor: (f64, f64),
-        viewport: Viewport,
-        cache: &SlotTable<Item>,
-    ) -> bool {
-        if (zoom_factor - 1.0).abs() <= f64::EPSILON {
-            return false;
-        }
-        self.adjust_fit(viewport, cache, |fit, spread_size, viewport| {
-            fit.zoom(zoom_factor, cursor, spread_size, viewport);
-        })
-    }
-
-    pub fn pan<Item>(
-        &mut self,
-        delta: (f64, f64),
-        viewport: Viewport,
-        cache: &SlotTable<Item>,
-    ) -> bool {
-        if delta == (0.0, 0.0) {
-            return false;
-        }
-        self.adjust_fit(viewport, cache, |fit, spread_size, viewport| {
-            fit.pan(delta, spread_size, viewport);
-        })
-    }
-
-    fn adjust_fit<Item>(
-        &mut self,
-        viewport: Viewport,
-        cache: &SlotTable<Item>,
-        update: impl FnOnce(&mut Fit, (f64, f64), Viewport),
-    ) -> bool {
-        let (width, height) = viewport.size();
-        if width == 0 || height == 0 {
-            return false;
-        }
-        let spread_size = layout::layout(self.seat_dims(cache)).total();
-        if spread_size.0 <= 0.0 || spread_size.1 <= 0.0 {
-            return false;
-        }
-        update(&mut self.fit, spread_size, viewport);
-        true
-    }
-
     pub const fn page_count(&self) -> NonZeroUsize {
-        self.spreads.page_count()
+        self.page_count
     }
 
-    pub const fn shown(&self) -> Option<Spread> {
+    pub const fn shown(&self) -> Option<PageGroup> {
         self.shown
     }
 
-    pub fn target_spread(&self) -> Spread {
-        self.spreads.for_page(self.target_page, self.mode)
+    pub fn on_screen(&self) -> PageGroup {
+        self.shown.unwrap_or(self.target)
     }
 
-    pub fn on_screen(&self) -> Spread {
-        self.shown.unwrap_or_else(|| self.target_spread())
+    fn group_for(&self, page: usize) -> PageGroup {
+        match self.mode {
+            ReadingMode::Normal => {
+                PageGroup::Single(page.min(self.page_count.get() - 1))
+            }
+            ReadingMode::Manga | ReadingMode::Comic => {
+                let index = self
+                    .double_page_groups
+                    .partition_point(|group| group.first() <= page)
+                    .saturating_sub(1);
+                self.double_page_groups
+                    .get(index)
+                    .copied()
+                    .unwrap_or(PageGroup::Single(0))
+            }
+        }
     }
 
-    #[cfg(test)]
-    fn is_waiting(&self) -> bool {
-        self.shown != Some(self.target_spread())
+    fn step_group(
+        &self,
+        group: PageGroup,
+        direction: Direction,
+    ) -> Option<PageGroup> {
+        let next_page = match direction {
+            Direction::Forward => {
+                let after = group.last() + 1;
+                (after < self.page_count.get()).then_some(after)?
+            }
+            Direction::Backward => group.first().checked_sub(1)?,
+        };
+        Some(self.group_for(next_page))
     }
 
     fn is_faulted(&self, page: usize) -> bool {
@@ -219,31 +247,35 @@ impl Reading {
         is_repeat: bool,
         now: Instant,
     ) -> bool {
-        let current = self.target_spread();
-        let next =
-            self.spreads.advance(current.first, direction, self.mode);
+        let next = self.step_group(self.target, direction).unwrap_or_else(
+            || match direction {
+                Direction::Forward => PageGroup::Single(0),
+                Direction::Backward => {
+                    self.group_for(self.page_count.get() - 1)
+                }
+            },
+        );
         if is_repeat {
             let Some(shown) = self.shown else {
                 return false;
             };
-            // Pace held key repeats so target stays within one spread of screen.
-            let shown_spread =
-                self.spreads.for_page(shown.first, self.mode);
-            if current != shown_spread && next != shown_spread {
+            // Pace held key repeats so target stays within one turn of screen.
+            let shown_group = self.group_for(shown.first());
+            if self.target != shown_group && next != shown_group {
                 return false;
             }
         }
-        self.move_target(next.first, direction, now);
+        self.move_target(next, direction, now);
         true
     }
 
     pub fn jump_to_first(&mut self, now: Instant) {
-        self.move_target(0, Direction::Forward, now);
+        self.move_target(PageGroup::Single(0), Direction::Forward, now);
     }
 
     pub fn jump_to_last(&mut self, now: Instant) {
         self.move_target(
-            self.spreads.last(self.mode).first,
+            self.group_for(self.page_count.get() - 1),
             Direction::Backward,
             now,
         );
@@ -254,52 +286,40 @@ impl Reading {
         page_number: NonZeroUsize,
         now: Instant,
     ) {
-        let target_page = self
-            .spreads
-            .for_page(page_number.get() - 1, self.mode)
-            .first;
-        let current_page = self.target_spread().first;
-        if target_page == current_page {
+        let next = self.group_for(page_number.get() - 1);
+        if next == self.target {
             return;
         }
-        let direction = if target_page > current_page {
+        let direction = if next.first() > self.target.first() {
             Direction::Forward
         } else {
             Direction::Backward
         };
-        self.move_target(target_page, direction, now);
+        self.move_target(next, direction, now);
     }
 
     fn move_target(
         &mut self,
-        page: usize,
+        target: PageGroup,
         direction: Direction,
         now: Instant,
     ) {
-        self.target_page = page;
+        self.target = target;
         self.direction = direction;
-        tracing::debug!(index = self.target_page, ?direction, "turn");
-        if self.shown != Some(self.target_spread()) {
+        tracing::debug!(index = target.first(), ?direction, "turn");
+        if self.shown != Some(target) {
             self.wait = Some(WaitState::start(now));
         }
     }
 
-    pub fn select_fit(&mut self, fit_mode: FitMode) {
-        self.fit.select(fit_mode);
-    }
-
-    pub fn select_mode(&mut self, next: ReadingMode) {
-        if self.mode == next {
-            return;
+    pub fn set_mode(&mut self, mode: ReadingMode) -> bool {
+        if self.mode == mode {
+            return false;
         }
-        let pairing_changed = self.mode.pairs() != next.pairs();
-        self.mode = next;
-        if pairing_changed {
-            self.target_page =
-                self.spreads.for_page(self.target_page, next).first;
-            self.fit.clear_manual();
-        }
+        self.mode = mode;
+        self.target = self.group_for(self.target.first());
         self.direction = Direction::Forward;
+        true
     }
 
     #[must_use = "returns the pages whose thumbnails are not cached yet"]
@@ -308,21 +328,13 @@ impl Reading {
         is_skimming: bool,
         cache: &SlotTable<Item>,
     ) -> Vec<usize> {
-        let target_spread = self.target_spread();
-        let next_spread = is_skimming
-            .then(|| {
-                self.spreads.step(
-                    target_spread.first,
-                    self.direction,
-                    self.mode,
-                )
-            })
+        let next_group = is_skimming
+            .then(|| self.step_group(self.target, self.direction))
             .flatten();
         let mut pages = Vec::new();
-        for spread in
-            [Some(target_spread), next_spread].into_iter().flatten()
+        for group in [Some(self.target), next_group].into_iter().flatten()
         {
-            for page in spread.seats(self.mode).into_iter().flatten() {
+            for page in group.seats(self.mode).into_iter().flatten() {
                 if self.is_faulted(page)
                     || cache.has_any(page)
                     || pages.contains(&page)
@@ -341,14 +353,21 @@ impl Reading {
         is_skimming: bool,
         now: Instant,
     ) -> ViewStep {
-        let (_shown, shown_changed, thumb_deadline) =
+        let (shown_changed, thumb_deadline) =
             self.resolve_shown(now, is_skimming, cache);
-        if shown_changed {
-            self.fit.clear_manual();
-        }
         cache.retain(|page, role| self.retains(page, role));
 
-        let next_plan = self.update_work(is_skimming, cache);
+        let plan = self.build_work(is_skimming, cache);
+        let next_plan = (plan != self.last_work_plan).then(|| {
+            tracing::debug!(
+                current = plan.current.len(),
+                lookahead = plan.lookahead.len(),
+                thumb_anchor = ?plan.thumb_anchor,
+                "sent work"
+            );
+            self.last_work_plan.clone_from(&plan);
+            plan
+        });
         let (loading_changed, loading_deadline) = self.update_wait(now);
         let playback_pages = self.playback_targets(is_skimming, cache);
         ViewStep {
@@ -370,20 +389,21 @@ impl Reading {
             Role::Page => PAGE_RETAIN_PAGES,
             Role::Thumb => THUMB_RETAIN_PAGES,
         };
-        self.spreads.page_distance(
-            page,
-            self.target_spread().first,
-            self.mode,
-        ) <= max_page_distance
+        self.group_for(page).first().abs_diff(self.target.first())
+            <= max_page_distance
     }
 
-    fn seat_dims<Item>(
+    pub fn shown_seats<Item>(
         &self,
         cache: &SlotTable<Item>,
-    ) -> [Option<(u32, u32)>; 2] {
-        self.on_screen().seats(self.mode).map(|seat| {
+    ) -> [Option<(usize, (u32, u32))>; 2] {
+        let Some(shown) = self.shown else {
+            return [None, None];
+        };
+        shown.seats(self.mode).map(|seat| {
             let page = seat?;
-            cache.page_info(page).map(|info| info.dims)
+            let info = cache.page_info(page)?;
+            Some((page, info.dims))
         })
     }
 
@@ -392,14 +412,45 @@ impl Reading {
         now: Instant,
         is_skimming: bool,
         cache: &SlotTable<Item>,
-    ) -> (Option<Spread>, bool, Option<Instant>) {
+    ) -> (bool, Option<Instant>) {
+        let can_show = |candidate: usize, allow_thumb: bool| {
+            if self.is_faulted(candidate) {
+                return true;
+            }
+            if allow_thumb {
+                cache.has_any(candidate)
+            } else {
+                cache.has(candidate, Role::Page)
+            }
+        };
         let (shown, deadline) =
-            self.choose_presented(now, is_skimming, cache);
+            if self.target.pages().all(|page| can_show(page, false)) {
+                (Some(self.target), None)
+            } else if self.target.pages().all(|page| can_show(page, true))
+            {
+                let grace_elapsed =
+                    self.wait.as_ref().is_none_or(|wait| {
+                        now.saturating_duration_since(wait.since)
+                            >= THUMB_FALLBACK_GRACE
+                    });
+                if self.shown.is_none() || is_skimming || grace_elapsed {
+                    (Some(self.target), None)
+                } else {
+                    (
+                        self.shown,
+                        self.wait
+                            .as_ref()
+                            .map(|wait| wait.since + THUMB_FALLBACK_GRACE),
+                    )
+                }
+            } else {
+                (self.shown, None)
+            };
         let previous_shown = self.shown;
         let shown_changed = shown != previous_shown;
         if shown_changed {
-            let seats = shown.map(|spread| {
-                spread.seats(self.mode).map(|seat| {
+            let seats = shown.map(|group| {
+                group.seats(self.mode).map(|seat| {
                     seat.map_or("empty", |page| {
                         cache.best_role(page).map_or("none", Into::into)
                     })
@@ -419,70 +470,7 @@ impl Reading {
             );
         }
         self.shown = shown;
-        (shown, shown_changed, deadline)
-    }
-
-    fn choose_presented<Item>(
-        &self,
-        now: Instant,
-        is_skimming: bool,
-        cache: &SlotTable<Item>,
-    ) -> (Option<Spread>, Option<Instant>) {
-        let target_spread = self.target_spread();
-        let shown = self.shown;
-        let can_show = |candidate: usize, allow_thumb: bool| {
-            if self.is_faulted(candidate) {
-                return true;
-            }
-            if allow_thumb {
-                cache.has_any(candidate)
-            } else {
-                cache.has(candidate, Role::Page)
-            }
-        };
-        let seats = target_spread.seats(self.mode);
-        if seats
-            .into_iter()
-            .flatten()
-            .all(|page| can_show(page, false))
-        {
-            return (Some(target_spread), None);
-        }
-        if seats.into_iter().flatten().all(|page| can_show(page, true)) {
-            let grace_elapsed = self.wait.as_ref().is_none_or(|wait| {
-                now.saturating_duration_since(wait.since)
-                    >= THUMB_FALLBACK_GRACE
-            });
-            if shown.is_none() || is_skimming || grace_elapsed {
-                return (Some(target_spread), None);
-            }
-            return (
-                shown,
-                self.wait
-                    .as_ref()
-                    .map(|wait| wait.since + THUMB_FALLBACK_GRACE),
-            );
-        }
-        (shown, None)
-    }
-
-    fn update_work<Item>(
-        &mut self,
-        is_skimming: bool,
-        cache: &SlotTable<Item>,
-    ) -> Option<WorkPlan> {
-        let plan = self.build_work(is_skimming, cache);
-        if plan == self.last_work_plan {
-            return None;
-        }
-        tracing::debug!(
-            current = plan.current.len(),
-            lookahead = plan.lookahead.len(),
-            thumb_anchor = ?plan.thumb_anchor,
-            "sent work"
-        );
-        self.last_work_plan.clone_from(&plan);
-        Some(plan)
+        (shown_changed, deadline)
     }
 
     fn build_work<Item>(
@@ -490,14 +478,14 @@ impl Reading {
         is_skimming: bool,
         cache: &SlotTable<Item>,
     ) -> WorkPlan {
-        let target_spread = self.target_spread();
+        let target = self.target;
         let on_screen = self.on_screen();
         let needs_page = |page: usize| {
             !self.is_faulted(page) && !cache.has(page, Role::Page)
         };
         let push_needed =
-            |pages: &mut Vec<usize>, spread: Spread, exclude: &[usize]| {
-                for page in spread.seats(self.mode).into_iter().flatten() {
+            |pages: &mut Vec<usize>, group: PageGroup, exclude: &[usize]| {
+                for page in group.seats(self.mode).into_iter().flatten() {
                     if needs_page(page)
                         && !exclude.contains(&page)
                         && !pages.contains(&page)
@@ -508,15 +496,14 @@ impl Reading {
             };
 
         if is_skimming {
-            let target_has_preview =
-                target_spread.seats(self.mode).into_iter().flatten().all(
-                    |page| self.is_faulted(page) || cache.has_any(page),
-                );
+            let target_has_preview = target.pages().all(|page| {
+                self.is_faulted(page) || cache.has_any(page)
+            });
             if target_has_preview {
                 return WorkPlan::default();
             }
             let mut current = Vec::new();
-            push_needed(&mut current, target_spread, &[]);
+            push_needed(&mut current, target, &[]);
             return WorkPlan {
                 current,
                 lookahead: Vec::new(),
@@ -525,42 +512,44 @@ impl Reading {
         }
 
         let mut current = Vec::new();
-        for spread in [target_spread, on_screen] {
-            push_needed(&mut current, spread, &[]);
+        for group in [target, on_screen] {
+            push_needed(&mut current, group, &[]);
         }
 
-        let ahead = self.spreads.walk(
-            target_spread.first,
-            self.direction,
-            self.mode,
-            LOOKAHEAD_FORWARD_PAGES,
-        );
-        let behind = self.spreads.walk(
-            target_spread.first,
-            self.direction.opposite(),
-            self.mode,
-            LOOKAHEAD_BACKWARD_PAGES,
-        );
-        let prioritized_spreads = ahead
-            .first()
-            .into_iter()
-            .chain(behind.first())
-            .chain(ahead.get(1..).into_iter().flatten())
-            .chain(behind.get(1..).into_iter().flatten());
+        let walk = |direction: Direction, max_distance: usize| {
+            use std::iter;
+
+            iter::successors(
+                self.step_group(target, direction),
+                move |&group| self.step_group(group, direction),
+            )
+            .take_while(move |group| {
+                group.first().abs_diff(target.first()) <= max_distance
+            })
+        };
+        let mut ahead = walk(self.direction, LOOKAHEAD_FORWARD_PAGES);
+        let mut behind =
+            walk(self.direction.opposite(), LOOKAHEAD_BACKWARD_PAGES);
         let mut lookahead = Vec::new();
-        for spread in prioritized_spreads {
-            push_needed(&mut lookahead, *spread, &current);
+        for group in ahead
+            .next()
+            .into_iter()
+            .chain(behind.next())
+            .chain(ahead)
+            .chain(behind)
+        {
+            push_needed(&mut lookahead, group, &current);
         }
 
         WorkPlan {
             current,
             lookahead,
-            thumb_anchor: Some((target_spread.first, self.direction)),
+            thumb_anchor: Some((target.first(), self.direction)),
         }
     }
 
     fn update_wait(&mut self, now: Instant) -> (bool, Option<Instant>) {
-        let target = self.target_spread();
+        let target = self.target;
         let previous_loading = self.show_loading();
         let loading_deadline = if self.shown == Some(target) {
             self.wait = None;
@@ -590,12 +579,10 @@ impl Reading {
         is_skimming: bool,
         cache: &SlotTable<Item>,
     ) -> [Option<usize>; 2] {
-        let settled =
-            !is_skimming && self.shown == Some(self.target_spread());
-        if !settled {
+        if is_skimming || self.shown != Some(self.target) {
             return [None, None];
         }
-        self.on_screen().seats(self.mode).map(|seat| {
+        self.target.seats(self.mode).map(|seat| {
             let page = seat?;
             if self.is_faulted(page) {
                 return None;
@@ -611,6 +598,8 @@ impl Reading {
     reason = "a panic in test code is inconsequential"
 )]
 mod tests {
+    use proptest::collection;
+
     use super::*;
     use crate::image::pixels::Format;
     use crate::image::pixels::PageInfo;
@@ -620,6 +609,11 @@ mod tests {
             dims,
             format: Format::Png,
         }
+    }
+
+    fn page_names(names: &[&str]) -> PageNames {
+        let owned = names.iter().map(|&name| String::from(name)).collect();
+        PageNames::new(owned).expect("test book is non-empty")
     }
 
     fn reading_with_pages(
@@ -632,7 +626,51 @@ mod tests {
             .collect::<Vec<_>>();
         let page_names =
             PageNames::new(names).expect("non-empty test book");
-        Reading::open(&page_names, land_on, mode, FitMode::Page)
+        Reading::open(&page_names, land_on, mode)
+    }
+
+    #[test]
+    fn directory_boundaries_start_on_cover() {
+        let volumes = build_double_pages(&page_names(&[
+            "a/01/1.jpg",
+            "a/01/2.jpg",
+            "a/01/3.jpg",
+            "a/02/1.jpg",
+            "a/02/2.jpg",
+            "a/02/3.jpg",
+            "a/02/4.jpg",
+            "a/03/1.jpg",
+            "a/03/2.jpg",
+            "a/03/3.jpg",
+        ]));
+        assert_eq!(
+            volumes,
+            [
+                PageGroup::Single(0),
+                PageGroup::Double(1, 2),
+                PageGroup::Single(3),
+                PageGroup::Double(4, 5),
+                PageGroup::Single(6),
+                PageGroup::Single(7),
+                PageGroup::Double(8, 9),
+            ]
+        );
+    }
+
+    #[test]
+    fn set_mode_snaps_target_and_reports_change() {
+        let (mut reading, _) =
+            reading_with_pages(10, Some("002.png"), ReadingMode::Normal);
+        assert!(!reading.set_mode(ReadingMode::Normal));
+
+        assert!(reading.set_mode(ReadingMode::Manga));
+        assert_eq!(reading.target, PageGroup::Double(1, 2));
+
+        assert!(reading.set_mode(ReadingMode::Comic));
+        assert_eq!(reading.target, PageGroup::Double(1, 2));
+
+        assert!(reading.set_mode(ReadingMode::Normal));
+        assert_eq!(reading.target, PageGroup::Single(1));
     }
 
     #[test]
@@ -643,50 +681,53 @@ mod tests {
         let mut cache = SlotTable::default();
         cache.insert(0, Role::Page, png((100, 100)), false, ());
         cache.insert(1, Role::Thumb, png((100, 100)), false, ());
-        reading.shown = Some(Spread::single(0));
+        reading.shown = Some(PageGroup::Single(0));
 
         let start = Instant::now();
         assert!(reading.turn(Direction::Forward, false, start));
 
-        let (shown, _, deadline) =
+        let (changed, deadline) =
             reading.resolve_shown(start, false, &cache);
-        assert_eq!(shown, Some(Spread::single(0)));
+        assert!(!changed);
+        assert_eq!(reading.shown(), Some(PageGroup::Single(0)));
         assert_eq!(deadline, Some(start + THUMB_FALLBACK_GRACE));
-        assert!(reading.is_waiting());
+        assert_ne!(reading.shown(), Some(reading.target));
 
-        let (shown_while_skimming, _, deadline_while_skimming) =
+        let (changed_while_skimming, deadline_while_skimming) =
             reading.resolve_shown(start, true, &cache);
-        assert_eq!(shown_while_skimming, Some(Spread::single(1)));
+        assert!(changed_while_skimming);
+        assert_eq!(reading.shown(), Some(PageGroup::Single(1)));
         assert_eq!(deadline_while_skimming, None);
 
-        reading.shown = Some(Spread::single(0));
-        let (shown_after_grace, _, deadline_after_grace) = reading
+        reading.shown = Some(PageGroup::Single(0));
+        let (changed_after_grace, deadline_after_grace) = reading
             .resolve_shown(start + THUMB_FALLBACK_GRACE, false, &cache);
-        assert_eq!(shown_after_grace, Some(Spread::single(1)));
+        assert!(changed_after_grace);
+        assert_eq!(reading.shown(), Some(PageGroup::Single(1)));
         assert_eq!(deadline_after_grace, None);
     }
 
     #[test]
-    fn repeat_turn_waits_for_shown_when_one_spread_ahead() {
+    fn repeat_turn_waits_for_shown_when_one_turn_ahead() {
         let mode = ReadingMode::Manga;
         let now = Instant::now();
         let (mut reading, _) =
             reading_with_pages(10, Some("001.png"), mode);
 
         assert!(!reading.turn(Direction::Forward, true, now));
-        assert_eq!(reading.target_page, 1);
+        assert_eq!(reading.target.first(), 1);
 
         assert!(reading.turn(Direction::Forward, false, now));
-        assert_eq!(reading.target_page, 3);
+        assert_eq!(reading.target.first(), 3);
 
-        reading.shown = Some(reading.target_spread());
+        reading.shown = Some(reading.target);
         assert!(reading.turn(Direction::Forward, true, now));
-        assert_eq!(reading.target_page, 5);
+        assert_eq!(reading.target.first(), 5);
         assert!(!reading.turn(Direction::Forward, true, now));
-        assert_eq!(reading.target_page, 5);
+        assert_eq!(reading.target.first(), 5);
 
         assert!(reading.turn(Direction::Backward, true, now));
-        assert_eq!(reading.target_page, 3);
+        assert_eq!(reading.target.first(), 3);
     }
 
     #[test]
@@ -701,24 +742,20 @@ mod tests {
         cache.insert(12, Role::Page, png((2, 2)), true, ());
         reading.record_fault(10, String::from("bad page"));
 
-        reading.target_page = 6;
-        reading.shown = Some(Spread::single(6));
-        assert_eq!(reading.playback_targets(false, &cache), [None, None]);
+        for (page, is_skimming) in
+            [(6, false), (8, false), (10, false), (12, true)]
+        {
+            reading.target = PageGroup::Single(page);
+            reading.shown = Some(PageGroup::Single(page));
+            assert_eq!(
+                reading.playback_targets(is_skimming, &cache),
+                [None, None],
+                "page {page} skimming {is_skimming}"
+            );
+        }
 
-        reading.target_page = 8;
-        reading.shown = Some(Spread::single(8));
-        assert_eq!(reading.playback_targets(false, &cache), [None, None]);
-
-        reading.target_page = 10;
-        reading.shown = Some(Spread::single(10));
-        assert_eq!(reading.playback_targets(false, &cache), [None, None]);
-
-        reading.target_page = 12;
-        reading.shown = Some(Spread::single(12));
-        assert_eq!(reading.playback_targets(true, &cache), [None, None]);
-
-        reading.target_page = 4;
-        reading.shown = Some(Spread::single(4));
+        reading.target = PageGroup::Single(4);
+        reading.shown = Some(PageGroup::Single(4));
         assert_eq!(
             reading.playback_targets(false, &cache),
             [Some(4), None]
@@ -741,32 +778,22 @@ mod tests {
     }
 
     #[test]
-    fn reading_reports_faults_and_resolved_quads() {
+    fn reading_reports_faults_and_shown_seats() {
         let (mut reading, _) =
             reading_with_pages(10, Some("001.png"), ReadingMode::Manga);
-        let spread = Spread {
-            first: 1,
-            second: Some(2),
-        };
-        reading.shown = Some(spread);
+        let group = PageGroup::Double(1, 2);
+        reading.shown = Some(group);
 
         assert_eq!(reading.on_screen_fault(), None);
-        assert!(!reading.is_waiting());
 
         let mut cache = SlotTable::default();
         cache.insert(1, Role::Page, png((800, 600)), false, ());
         cache.insert(2, Role::Page, png((800, 600)), false, ());
-        let (scale, quads) = reading.resolve_frame(
-            Viewport::above_bottom_bar((1600, 1200), 1200.0),
-            &cache,
+        assert_eq!(
+            reading.shown_seats(&cache),
+            [Some((2, (800, 600))), Some((1, (800, 600)))]
         );
-        assert!((scale - 1.0).abs() < f64::EPSILON);
-        assert_eq!(quads.len(), 2);
 
-        assert!(reading.turn(Direction::Forward, false, Instant::now()));
-        assert!(reading.is_waiting());
-
-        reading.target_page = 1;
         reading.record_fault(2, String::from("bad page"));
         assert_eq!(reading.on_screen_fault(), Some((2, "bad page")));
     }
@@ -775,7 +802,7 @@ mod tests {
     fn work_plan_prioritizes_lookahead_order_and_distances() {
         let (mut reading, _) =
             reading_with_pages(60, Some("010.png"), ReadingMode::Normal);
-        reading.shown = Some(Spread::single(10));
+        reading.shown = Some(PageGroup::Single(10));
 
         let mut cache = SlotTable::default();
         cache.insert(10, Role::Page, png((800, 600)), false, ());
@@ -789,10 +816,7 @@ mod tests {
 
         let (mut manga_reading, _) =
             reading_with_pages(60, Some("011.png"), ReadingMode::Manga);
-        manga_reading.shown = Some(Spread {
-            first: 11,
-            second: Some(12),
-        });
+        manga_reading.shown = Some(PageGroup::Double(11, 12));
         let manga_plan =
             manga_reading.build_work(false, &SlotTable::<()>::default());
         assert_eq!(
@@ -817,7 +841,7 @@ mod tests {
         let landing = format!("{ON_SCREEN_PAGE:03}.png");
         let (mut reading, _) =
             reading_with_pages(120, Some(&landing), ReadingMode::Normal);
-        reading.shown = Some(Spread::single(ON_SCREEN_PAGE));
+        reading.shown = Some(PageGroup::Single(ON_SCREEN_PAGE));
         assert!(reading.turn(Direction::Backward, false, Instant::now()));
 
         let mut cache = SlotTable::default();
@@ -876,5 +900,94 @@ mod tests {
         assert_eq!(cold_plan.current, vec![6, 5]);
         assert_eq!(cold_plan.lookahead, Vec::new());
         assert_eq!(cold_plan.thumb_anchor, None);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn double_page_partition_and_step_across_directory_shapes(
+            section_lengths in collection::vec(1_usize..=9, 1..=8),
+        ) {
+            use proptest::prop_assert;
+            use proptest::prop_assert_eq;
+
+            let mut raw_names = Vec::new();
+            let mut section_ranges = Vec::new();
+            let mut running_start = 0_usize;
+            for (section_index, &section_length) in
+                section_lengths.iter().enumerate()
+            {
+                section_ranges
+                    .push((running_start, running_start + section_length));
+                for page_index in 0..section_length {
+                    raw_names.push(format!("d{section_index}/{page_index:02}.png"));
+                }
+                running_start += section_length;
+            }
+            let names = PageNames::new(raw_names).expect("non-empty sections");
+            let total_pages = names.count().get();
+            let (mut reading, _) =
+                Reading::open(&names, None, ReadingMode::Normal);
+
+            let mut covered = Vec::new();
+            for &group in &reading.double_page_groups {
+                let first = group.first();
+                let &(start, end) = section_ranges
+                    .iter()
+                    .find(|&&(section_start, section_end)| {
+                        first >= section_start && first < section_end
+                    })
+                    .expect("group start lies in a section");
+                let offset_in_section = first - start;
+                prop_assert!(
+                    offset_in_section == 0 || offset_in_section % 2 == 1
+                );
+                match group {
+                    PageGroup::Single(_) => {
+                        prop_assert!(
+                            offset_in_section == 0 || first + 1 == end
+                        );
+                    }
+                    PageGroup::Double(_, second) => {
+                        prop_assert!(offset_in_section != 0);
+                        prop_assert!(second < end);
+                        prop_assert_eq!(second, first + 1);
+                    }
+                }
+                covered.extend(group.pages());
+            }
+            prop_assert_eq!(covered, (0..total_pages).collect::<Vec<_>>());
+
+            for &mode in ReadingMode::VARIANTS {
+                reading.set_mode(mode);
+                for page in 0..=(total_pages + 2) {
+                    let clamped = page.min(total_pages - 1);
+                    let group = reading.group_for(page);
+                    prop_assert!(group.contains(clamped));
+                    for &direction in Direction::VARIANTS {
+                        let next = reading.step_group(group, direction);
+                        let at_end = match direction {
+                            Direction::Forward => {
+                                group.last() + 1 == total_pages
+                            }
+                            Direction::Backward => group.first() == 0,
+                        };
+                        prop_assert_eq!(next.is_none(), at_end);
+                        if let Some(stepped) = next {
+                            prop_assert_eq!(
+                                reading.group_for(stepped.first()),
+                                stepped
+                            );
+                            prop_assert_eq!(
+                                reading.step_group(
+                                    stepped,
+                                    direction.opposite()
+                                ),
+                                Some(group)
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

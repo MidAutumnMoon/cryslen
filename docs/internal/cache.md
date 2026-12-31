@@ -3,7 +3,7 @@
 ## Roles and layout
 
 - Two VRAM roles (`Thumb`, `Page`), `WorkPlan` construction, and sliding-window retention (`Page` ±12, `Thumb` ±64) live in `src/app/reading.rs`; slot storage and `retain` live in `src/render/cache.rs` (`SlotTable<Item>`), GPU upload in `src/render/textures.rs`, rendering in `src/render/frame.rs`, and box downsampling in `src/image/resample.rs`.
-- Layout and status use `PageInfo` (`dims`, `format`), so promoting `Thumb` to `Page` keeps spread pairing unchanged.
+- Layout and status use `PageInfo` (`dims`, `format`), so promoting `Thumb` to `Page` keeps page grouping unchanged.
 - Only thumbnails persist to disk (frame 0 for animated pages).
 
 ## Thumb store
@@ -20,5 +20,5 @@
 
 ## Presentation and input
 
-- Key-repeat skims (`src/app/run.rs`, `src/app/reading.rs`) pace turns to one spread ahead of screen, show warm thumbnails immediately, and pause `Page` work while every seat has a preview so stopping sharpens on an idle CPU.
+- Key-repeat skims (`src/app/run.rs`, `src/app/reading.rs`) pace turns to one turn ahead of screen, show warm thumbnails immediately, and pause `Page` work while every seat has a preview so stopping sharpens on an idle CPU.
 - A single `WaitState` on `Reading` drives the 50 ms thumb-fallback grace, the 150 ms loading indicator, and the 250 ms hold log.

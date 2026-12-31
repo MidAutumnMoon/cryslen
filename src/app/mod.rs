@@ -1,7 +1,7 @@
-//! Windowed viewer orchestration: layout, reading session, input, chrome, and event loop.
+//! Windowed viewer orchestration: camera, reading session, input, chrome, and event loop.
 
+mod camera;
 mod chrome;
 mod input;
-mod layout;
 mod reading;
 pub mod run;
